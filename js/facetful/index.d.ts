@@ -155,8 +155,20 @@ export declare class Facetful {
   /** Start the engine (spawns the worker, instantiates wasm). */
   static open(options?: OpenOptions): Promise<Facetful>;
 
-  /** The engine build loaded: "full", "sql" or "lite". */
-  readonly build: "full" | "sql" | "lite";
+  /**
+   * Start the engine without waiting for it: returns at once, and `ready`
+   * resolves when the engine is up. Calls made meanwhile wait for the
+   * engine, except that `loadUrl` and `attach` begin their download at
+   * once, so the image arrives while the wasm is fetched and compiled.
+   * `open(options)` is `start(options).ready`.
+   */
+  static start(options?: OpenOptions): Facetful;
+
+  /** Resolves to this instance when the engine is up; rejects if it failed to start. */
+  readonly ready: Promise<Facetful>;
+
+  /** The engine build loaded: "full", "sql" or "lite"; undefined until `ready` resolves. */
+  readonly build: "full" | "sql" | "lite" | undefined;
 
   /** Load a .facetful image from an ArrayBuffer (transferred). */
   load(name: string, buffer: ArrayBuffer): Promise<LoadResult>;

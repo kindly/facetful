@@ -25,6 +25,33 @@ const step = async (name, f) => { const t0 = performance.now(); const v = await 
 const eq = (a, b, what) => { if (a !== b) throw new Error(what + ": " + JSON.stringify(a) + " != " + JSON.stringify(b)); };
 window.__smoke = (async () => {
   try {
+    // start(): the image downloads while the wasm is fetched and compiled.
+    // The server holds the wasm back 500 ms and notes when each probe
+    // request arrives and ends; the harness checks the order after.
+    const slow = (probe) => "/slow/js/facetful/facetful_wasm.wasm?probe=" + probe;
+    const s = Facetful.start({ wasmUrl: slow("start") });
+    eq(s.build, undefined, "build before ready");
+    const s1 = s.loadUrl("s1", "/spikes/facet-spike/data-200000.facetful?probe=start");
+    const s2 = s.loadUrl("s2", "/packed/spikes/facet-spike/data-200000.facetful?probe=start2");
+    eq(await s.ready, s, "ready resolves to the instance");
+    eq(s.build, "full", "build after ready");
+    const [a1, a2] = await step("start + two loadUrls", () => Promise.all([s1, s2]));
+    eq(a1.rows + a2.rows, 400000, "rows loaded while starting");
+    const both = (t) => s.query("select count(*) as n from " + t + " where capacity > 250 and country = 'country_7'", { table: t });
+    eq((await both("s1")).column("n")[0], (await both("s2")).column("n")[0], "plain and packed loaded together agree");
+    s.close();
+    const o = await Facetful.open({ wasmUrl: slow("open") });
+    eq((await o.loadUrl("o1", "/spikes/facet-spike/data-200000.facetful?probe=open")).rows, 200000, "loadUrl after open");
+    o.close();
+    let startErr = "";
+    const bad = Facetful.start({ wasmUrl: "/no/such.wasm" });
+    const queued = bad.query("select 1");
+    try { await bad.ready; } catch (e) { startErr = String(e.message); }
+    let queuedErr = "";
+    try { await queued; } catch (e) { queuedErr = String(e.message); }
+    if (!/HTTP 404/.test(startErr) || !/^engine failed to start: .*HTTP 404/.test(queuedErr)) throw new Error("a failed start: " + startErr + " / " + queuedErr);
+    bad.close();
+
     const db = await step("open", () => Facetful.open());
     const img = await (await fetch("/spikes/facet-spike/data-200000.facetful")).arrayBuffer();
     const imgCopy = img.slice(0);
@@ -204,7 +231,24 @@ function packed(file) {
 
 // ---- static server for the repo (the package resolves worker + wasm relative to index.js)
 const TYPES = { ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm", ".html": "text/html", ".csv": "text/csv", ".json": "application/json" };
+// requests with ?probe=<name>: when each arrived and when its response
+// ended, so the harness can tell which download waited for which
+const probes = [];
 const server = createServer((req, res) => {
+  const u = new URL(req.url, "http://x");
+  const probe = u.searchParams.get("probe");
+  if (probe) {
+    probes.push({ probe, path: u.pathname, at: "arrived", t: performance.now() });
+    res.on("finish", () => probes.push({ probe, path: u.pathname, at: "ended", t: performance.now() }));
+  }
+  // /slow/<path>: what follows, held back 500 ms
+  if (u.pathname.startsWith("/slow/")) {
+    req.url = u.pathname.slice(5) + u.search;
+    return setTimeout(() => serve(req, res), 500);
+  }
+  serve(req, res);
+});
+function serve(req, res) {
   const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
   if (path === "/smoke.html") { res.writeHead(200, { "content-type": "text/html" }); return res.end(PAGE); }
   // /gz/<path>: what follows, as a gzip file (facetful publish's .gz)
@@ -219,7 +263,7 @@ const server = createServer((req, res) => {
   const ext = path.slice(path.lastIndexOf("."));
   res.writeHead(200, { "content-type": TYPES[ext] ?? "application/octet-stream" });
   res.end(readFileSync(file));
-});
+}
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const url = `http://127.0.0.1:${server.address().port}/smoke.html`;
 
@@ -278,5 +322,12 @@ clearTimeout(watchdog);
 if (r.exceptionDetails) fail(r.exceptionDetails.exception?.description ?? "evaluate failed");
 const out = r.result.value;
 if (!out || !out.ok) fail(`${out?.error ?? "no result"}\n--- page console ---\n${console_.join("\n")}`);
+// start(): both images were asked for before the wasm had arrived; open():
+// the image only after it
+const when = (probe, wasm, at) => probes.find((p) => p.probe === probe && p.path.endsWith(".wasm") === wasm && p.at === at)?.t;
+for (const image of ["start", "start2"]) {
+  if (!(when(image, false, "arrived") < when("start", true, "ended"))) fail(`start(): the ${image} image was asked for only after the wasm arrived\n${JSON.stringify(probes)}`);
+}
+if (!(when("open", false, "arrived") > when("open", true, "ended"))) fail(`open(): the image was asked for before the wasm arrived\n${JSON.stringify(probes)}`);
 console.log(`browser smoke: OK (${browser}; ${out.log.join(", ")})`);
 process.exit(0);
