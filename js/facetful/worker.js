@@ -8,7 +8,16 @@ import { parquetToColumns, zstdCompressors } from "./parquet.js";
 import { udfs as builtinUdfs } from "./udfs.js";
 
 let engine = null;
+// The engine as `init` leaves it. Messages are handled as they come, so a
+// page may send a load or a query before init has finished (Facetful.start):
+// each waits here, and loadUrl and attach start their download first.
+let engineSettle;
+const engineReady = new Promise((resolve, reject) => (engineSettle = { resolve, reject }));
+engineReady.catch(() => {}); // a failed init is reported to each waiting command
+let initSent = false;
 const tables = new Map(); // name -> handle
+// loads under way (loadUrl, by name): attach to a table waits for its load
+const loading = new Map();
 // register under a name for FROM / JOIN from other tables' queries
 const setTable = (name, handle) => { tables.set(name, handle); engine.catalogRegister(name, handle); };
 let lastTable = null;
@@ -195,6 +204,9 @@ async function streamImage({ url, searchColumns, persist, expectedBytes }) {
   const out = persist ? await opfsAppender(persist) : null;
   let loaded;
   try {
+    // the download has begun: until the engine is up its bytes wait in the
+    // response stream
+    await engineReady;
     loaded = await engine.openStream(bodyChunks(stream), {
       expectedBytes,
       searchColumns,
@@ -327,18 +339,36 @@ self.onmessage = async (e) => {
   const reply = (msg, transfer = []) => postMessage({ id, ...msg }, transfer);
   try {
     if (cmd === "init") {
-      if (e.data.hyparquetUrl) hyparquetUrl = e.data.hyparquetUrl;
-      const wasmBytes = await (await fetch(e.data.wasmUrl)).arrayBuffer();
-      engine = await instantiate(wasmBytes, opfsRead);
-      // the ready-made functions (udfs.js) are on by default: they cost
-      // nothing until a query calls one, and agents expect date_trunc to exist
-      if (e.data.udfs !== false) for (const u of builtinUdfs) engine.registerFunction(u.name, u.signature, u.fn);
-      if (e.data.maxHandles != null) {
-        if (!Number.isInteger(e.data.maxHandles) || e.data.maxHandles < 1) throw new Error(`maxHandles must be a whole number of 1 or more, not ${e.data.maxHandles}`);
-        maxHandles = e.data.maxHandles;
+      if (initSent) throw new Error("the engine is already started: one init per worker");
+      initSent = true;
+      try {
+        if (e.data.maxHandles != null && (!Number.isInteger(e.data.maxHandles) || e.data.maxHandles < 1)) {
+          throw new Error(`maxHandles must be a whole number of 1 or more, not ${e.data.maxHandles}`);
+        }
+        if (e.data.maxHandles != null) maxHandles = e.data.maxHandles;
+        if (e.data.hyparquetUrl) hyparquetUrl = e.data.hyparquetUrl;
+        const r = await fetch(e.data.wasmUrl);
+        if (!r.ok) throw new Error(`fetch ${e.data.wasmUrl}: HTTP ${r.status}`);
+        const started = await instantiate(await r.arrayBuffer(), opfsRead);
+        // the ready-made functions (udfs.js) are on by default: they cost
+        // nothing until a query calls one, and agents expect date_trunc to exist
+        if (e.data.udfs !== false) for (const u of builtinUdfs) started.registerFunction(u.name, u.signature, u.fn);
+        engine = started;
+        engineSettle.resolve(engine);
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        engineSettle.reject(new Error(`engine failed to start: ${msg}`));
+        throw err;
       }
       reply({ ok: true, build: engine.build });
-    } else if (cmd === "load") {
+      return;
+    }
+    // loadUrl and attach wait inside streamImage, after their fetch starts
+    if (cmd !== "loadUrl" && cmd !== "attach") await engineReady;
+    // a call naming a table that is still loading (its loadUrl sent just
+    // before) waits for it; attach waits inside, after its fetch starts
+    if (cmd !== "loadUrl" && cmd !== "attach" && e.data.table) await loading.get(e.data.table);
+    if (cmd === "load") {
       const { handle, rows } = engine.openTable(e.data.buffer);
       setTable(e.data.name, handle);
       lastTable = handle;
@@ -348,7 +378,15 @@ self.onmessage = async (e) => {
       // built a row group at a time meanwhile, and with `persist` the bytes
       // go to OPFS as they come
       const t0 = performance.now();
-      const loaded = await streamImage(e.data);
+      const load = streamImage(e.data);
+      const mine = load.catch(() => {});
+      loading.set(e.data.name, mine);
+      let loaded;
+      try {
+        loaded = await load;
+      } finally {
+        if (loading.get(e.data.name) === mine) loading.delete(e.data.name);
+      }
       setTable(e.data.name, loaded.handle);
       lastTable = loaded.handle;
       reply({
@@ -362,17 +400,22 @@ self.onmessage = async (e) => {
       if (loaded.indexLeft > 0) finishIndexLater(loaded.handle);
     } else if (cmd === "attach" || cmd === "attachOpfs") {
       // the other part of a split image, streamed in (indexed as it comes)
-      // or reopened from OPFS, appended to the table's columns
-      const handle = e.data.table ? tables.get(e.data.table) : lastTable;
-      if (!handle) throw new Error("no table loaded");
+      // or reopened from OPFS, appended to the table's columns. The part's
+      // download starts at once; the table it joins may still be loading
+      // (its loadUrl sent just before) and is waited for.
       const t0 = performance.now();
-      const part = cmd === "attach" ? await streamImage(e.data) : await opfsOpenHandle(e.data.path, e.data.cacheBytes);
+      const part = cmd === "attach" ? streamImage(e.data) : opfsOpenHandle(e.data.path, e.data.cacheBytes);
+      part.catch(() => {});
+      await (e.data.table ? loading.get(e.data.table) : Promise.all(loading.values()));
+      const handle = e.data.table ? tables.get(e.data.table) : lastTable;
+      if (!handle) throw new Error(e.data.table ? `no table '${e.data.table}' loaded to attach to` : "no table loaded to attach to");
+      const p = await part;
       // finishes any index build under way on either part, then merges them
-      engine.attach(handle, part.handle);
+      engine.attach(handle, p.handle);
       reply({
         ok: true,
         columns: engine.describe(handle).columns.length,
-        persisted: !!part.persisted,
+        persisted: !!p.persisted,
         elapsedMs: performance.now() - t0,
       });
     } else if (cmd === "searchReady") {

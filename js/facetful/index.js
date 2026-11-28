@@ -9,7 +9,19 @@
 //   [...r.rows()]              // row objects, materialized lazily
 
 export class Facetful {
-  static async open({ build = "full", wasmUrl, workerUrl, hyparquetUrl, udfs = true, maxHandles } = {}) {
+  /** Start the engine and wait for it: `start(options)` then `ready`. */
+  static async open(options) {
+    return Facetful.start(options).ready;
+  }
+
+  /**
+   * Start the engine without waiting for it. Returns at once; `db.ready`
+   * resolves (to `db`) when the engine is up, and sets `db.build`. Calls
+   * made meanwhile wait for the engine in the worker, except that
+   * `loadUrl` and `attach` start their download straight away, so the
+   * image arrives while the wasm is still being fetched and compiled.
+   */
+  static start({ build = "full", wasmUrl, workerUrl, hyparquetUrl, udfs = true, maxHandles } = {}) {
     // each build a literal `new URL(...)`, so bundlers copy all three and
     // a page downloads only the one it asks for
     if (!wasmUrl) {
@@ -25,15 +37,17 @@ export class Facetful {
       ? new Worker(workerUrl, { type: "module" })
       : new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     const db = new Facetful(worker);
-    const { build: loaded } = await db._call({
-      cmd: "init",
-      wasmUrl: String(wasmUrl),
-      hyparquetUrl,
-      udfs,
-      maxHandles,
-    });
-    /** the build loaded: "full", "sql" or "lite" */
-    db.build = loaded;
+    /** the build loaded, "full", "sql" or "lite": undefined until `ready` */
+    db.build = undefined;
+    db.ready = db
+      ._call({ cmd: "init", wasmUrl: String(wasmUrl), hyparquetUrl, udfs, maxHandles })
+      .then(({ build: loaded }) => {
+        db.build = loaded;
+        return db;
+      });
+    // a page that never awaits ready hears of a failed start from its
+    // other calls, which fail with the same error
+    db.ready.catch(() => {});
     return db;
   }
 

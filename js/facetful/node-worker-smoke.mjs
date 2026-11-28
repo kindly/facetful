@@ -333,4 +333,80 @@ if (e.ok || !/no table loaded: 'nope'/.test(e.error)) throw new Error(`missing t
 e = await send({ cmd: "query", sql: "select contry from t" });
 if (e.ok || !e.isQueryError || !/unknown column 'contry'/.test(e.error)) throw new Error(`query error: ${e.error}`);
 
-console.log("worker smoke: OK (load, query, materialize, join, loadCsv, dictText, registerFunction, result handles, errors)");
+// ---- calls sent before init has finished (Facetful.start) ----
+// Each block runs in a fresh copy of worker.js (its own engine): init and
+// the loads go in back to back, nothing awaited between them.
+{
+  const { instantiate } = await import("./core.js");
+  const cli = await instantiate(fs.readFileSync(new URL("facetful_cli.wasm", here)));
+  const img = cli.imageFrom(image);
+  const packedBytes = cli.packImage(img);
+  cli.freeImage(img);
+  const tmp = (name) => path.join(os.tmpdir(), `facetful-early-${process.pid}-${name}`);
+  const files = { packed: tmp("packed.facetful"), gz: tmp("packed.facetful.gz") };
+  fs.writeFileSync(files.packed, packedBytes);
+  fs.writeFileSync(files.gz, zlib.gzipSync(packedBytes, { level: 9 }));
+  let copies = 0;
+  const fresh = () => import(`./worker.js?early=${++copies}`);
+  const count = (table, where = "") => send({ cmd: "query", table, sql: `select count(*) as n from ${table} ${where}` });
+  const n = (r, what) => {
+    if (!r.ok) throw new Error(`${what}: ${r.error}`);
+    return r.result.columns[0].values[0];
+  };
+  const want = (await ok({ cmd: "query", table: "t", sql: "select count(*) as n from t where capacity > 250 and country = 'country_7'" })).result.columns[0].values[0];
+  try {
+    // plain, packed and a .gz of the packed image, all at once, then a
+    // query and a split image's attach sent before any load is done
+    await fresh();
+    const init = send({ cmd: "init", wasmUrl: new URL("facetful_wasm.wasm", here).href });
+    const loads = [
+      send({ cmd: "loadUrl", name: "plain", url: new URL("data-200000.facetful", spike).href, searchColumns: ["country"] }),
+      send({ cmd: "loadUrl", name: "packed", url: pathToFileURL(files.packed).href }),
+      send({ cmd: "loadUrl", name: "gz", url: pathToFileURL(files.gz).href }),
+      send({ cmd: "loadUrl", name: "p1", url: new URL("data-200000.part1.facetful", spike).href }),
+    ];
+    const attach = send({ cmd: "attach", table: "p1", url: new URL("data-200000.part2.facetful", spike).href });
+    const early = count("plain");
+    const started = await init;
+    if (!started.ok || started.build !== "full") throw new Error(`early init: ${JSON.stringify(started)}`);
+    for (const r of await Promise.all(loads)) if (!r.ok || r.rows !== 200000) throw new Error(`an early loadUrl: ${JSON.stringify(r)}`);
+    const at = await attach;
+    if (!at.ok || at.columns !== 8) throw new Error(`attach before its table loaded: ${JSON.stringify(at)}`);
+    if (n(await early, "a query sent before init") !== 200000) throw new Error("a query sent before init counts wrong");
+    const where = "where capacity > 250 and country = 'country_7'";
+    for (const t of ["plain", "packed", "gz", "p1"]) {
+      if (n(await count(t, where), t) !== want) throw new Error(`${t}, loaded early: counts wrong`);
+    }
+    // the search index built while it loaded
+    await ok({ cmd: "searchReady", table: "plain" });
+    // (packed has no index: its search() scans, and must agree)
+    const s = "where search('country_7', country)";
+    const [ix, scan] = [n(await count("plain", s), "search"), n(await count("packed", s), "search, scanned")];
+    if (!(ix > 0) || ix !== scan) throw new Error(`search on an early load: ${ix} with the index, ${scan} scanned`);
+    // attach to a table that is not loading: a clear error
+    const lone = await send({ cmd: "attach", table: "nope", url: new URL("data-200000.part2.facetful", spike).href });
+    if (lone.ok || !/no table 'nope' loaded to attach to/.test(lone.error)) throw new Error(`attach to nothing: ${JSON.stringify(lone)}`);
+    // one init per worker
+    const again = await send({ cmd: "init", wasmUrl: new URL("facetful_wasm.wasm", here).href });
+    if (again.ok || !/already started/.test(again.error)) throw new Error(`a second init: ${JSON.stringify(again)}`);
+    if (n(await count("gz"), "after a refused init") !== 200000) throw new Error("a refused second init broke the engine");
+
+    // an engine that fails to start: what waits on it fails with its error
+    await fresh();
+    const bad = send({ cmd: "init", wasmUrl: pathToFileURL(tmp("missing.wasm")).href });
+    const queued = [
+      send({ cmd: "loadUrl", name: "x", url: new URL("data-200000.facetful", spike).href }),
+      count("x"),
+      send({ cmd: "load", name: "y", buffer: toBuffer(image) }),
+    ];
+    const b = await bad;
+    if (b.ok) throw new Error("init with a missing wasm succeeded");
+    for (const r of await Promise.all(queued)) {
+      if (r.ok || !/^engine failed to start: /.test(r.error)) throw new Error(`a call queued behind a failed init: ${JSON.stringify(r)}`);
+    }
+  } finally {
+    for (const f of Object.values(files)) fs.rmSync(f, { force: true });
+  }
+}
+
+console.log("worker smoke: OK (load, query, calls before init, materialize, join, loadCsv, dictText, registerFunction, result handles, errors)");

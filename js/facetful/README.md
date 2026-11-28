@@ -134,6 +134,27 @@ such as `search() is not in this build (sql): use the full build`. Bundlers
 copy all three files, since each is written as its own `new URL(...)`; pass
 `wasmUrl` instead to serve one from elsewhere.
 
+## Loading while the engine starts: `start`
+
+`open()` resolves once the worker has fetched and compiled the wasm, so a
+`loadUrl` after it begins its download only then. `start()` returns at
+once instead, and the image downloads while the engine starts:
+
+```js
+const db = Facetful.start({ build: "sql" });
+const core = db.loadUrl("core", "data/core.facetful.gz"); // the download starts now
+const regions = db.loadUrl("regions", "data/regions.facetful");
+await Promise.all([db.ready, core, regions]);              // db.ready sets db.build
+```
+
+`loadUrl` and `attach` fetch at once and open the image when the engine
+is up; every other call waits for the engine. If it fails to start,
+`ready` and every waiting call reject with `engine failed to start: …`.
+Several `loadUrl`s may run at once. A call naming a table whose `loadUrl`
+is still under way (`{ table: "core" }`, or `attach`'s `table`) waits for
+it; a table that SQL reaches only through `FROM` or `JOIN` does not, so
+await those loads first.
+
 ## The ways in
 
 | method | use when |
