@@ -143,8 +143,8 @@ impl ColState {
     }
     fn see(&mut self, v: &str) {
         self.rows += 1;
-        // dictionary candidates: every value including "" (a text column keeps
-        // "" as a value, matching compile's whole-column behaviour)
+        // dictionary candidates: every value including "" (the slot under a
+        // NULL, matching compile's whole-column behaviour)
         if let Some((index, dict)) = &mut self.distinct {
             if !index.contains_key(v) {
                 if dict.len() >= DICT_CAP {
@@ -380,11 +380,17 @@ impl Encoder {
                     b.push(if empty { 0 } else { crate::time::parse_timestamp(v).ok_or_else(|| bad("a timestamp", v))? });
                     self.valids[ci].push(!empty);
                 }
+                // an empty cell is NULL in a text column too (as in a number
+                // column); the slot keeps "" underneath, as compile's does
                 Buf::Codes(b) => {
                     let (index, _) = self.plan.dicts[ci].as_ref().expect("dict column has a dictionary");
                     b.push(*index.get(v.as_str()).ok_or_else(|| bad("in the dictionary", v))?);
+                    self.valids[ci].push(!empty);
                 }
-                Buf::Text(b) => b.push(v.clone()),
+                Buf::Text(b) => {
+                    b.push(v.clone());
+                    self.valids[ci].push(!empty);
+                }
             }
         }
         self.in_group += 1;
@@ -594,7 +600,8 @@ mod tests {
                 } else if !non_empty.is_empty() && non_empty.iter().all(|v| crate::time::parse_date(v).is_some()) {
                     InCol::Date { v: values.iter().map(|s| crate::time::parse_date(s).unwrap_or(0) as i32).collect(), valid: valids() }
                 } else {
-                    InCol::Text { v: values, valid: None }
+                    let valid = valids();
+                    InCol::Text { v: values, valid }
                 }
             })
             .collect();

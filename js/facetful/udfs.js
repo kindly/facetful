@@ -99,6 +99,54 @@ export const udfs = [
       };
     })(),
   },
+  // json_type(x[, path]) -> text, SQLite's: 'null' 'true' 'false' 'integer' 'real' 'text'
+  // 'array' 'object'; NULL where the path is not there. Malformed JSON is an error, as in
+  // SQLite (a date is text there, so it is malformed too). A nested number is 'integer'
+  // when it is whole: JSON.parse does not keep '1.0' apart from '1'.
+  {
+    name: "json_type",
+    signature: { params: ["any", "text"], returns: "text", optional: 1 },
+    fn: (() => {
+      const paths = new Map();
+      const parsePath = (p) => {
+        let keys = paths.get(p);
+        if (!keys) {
+          if (!/^\$/.test(p)) throw new Error(`bad JSON path: ${p}`);
+          keys = [];
+          for (const m of p.replace(/^\$\.?/, "").matchAll(/([^.[\]]+)|\[(\d+)\]/g)) keys.push(m[2] !== undefined ? Number(m[2]) : m[1]);
+          paths.set(p, keys);
+        }
+        return keys;
+      };
+      const typeOf = (v, raw) =>
+        v === null ? "null"
+        : v === true ? "true"
+        : v === false ? "false"
+        : Array.isArray(v) ? "array"
+        : typeof v === "object" ? "object"
+        : typeof v === "string" ? "text"
+        : (raw !== undefined ? /^\s*-?\d+\s*$/.test(raw) : Number.isInteger(v)) ? "integer"
+        : "real";
+      return (args, len, out) => {
+        const [x, path] = args;
+        const keys = path ? parsePath(path.values[0]) : [];
+        for (let i = 0; i < len; i++) {
+          const j = x.broadcast ? 0 : i;
+          if (x.valid && !((x.valid[j >> 3] >> (j & 7)) & 1)) { out.values[i] = null; continue; }
+          const s = x.values[j];
+          if (x.kind === "int" || x.kind === "bool" || x.kind === "float") {
+            out.values[i] = keys.length ? null : x.kind === "float" ? "real" : "integer";
+            continue;
+          }
+          if (x.kind !== "text") throw new Error("malformed JSON");
+          let v;
+          try { v = JSON.parse(s); } catch { throw new Error("malformed JSON"); }
+          for (const k of keys) { v = v !== null && typeof v === "object" && Object.hasOwn(v, k) ? v[k] : undefined; if (v === undefined) break; }
+          out.values[i] = v === undefined ? null : typeOf(v, keys.length ? undefined : s);
+        }
+      };
+    })(),
+  },
   // --- time zones and the temporal long tail -------------------------------
   // to_tz(ts, 'America/New_York') -> text "YYYY-MM-DD HH:MM:SS" in that zone (Intl's IANA tables)
   {

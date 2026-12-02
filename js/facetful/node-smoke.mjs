@@ -212,6 +212,16 @@ try {
   const ref = readFileSync(new URL("spikes/facet-spike/data-200000.facetful", root));
   if (rows !== 200000 || bytes.byteLength !== ref.byteLength || Buffer.compare(Buffer.from(bytes), ref) !== 0) throw new Error(`convertCsv: ${rows} rows, ${bytes.byteLength} bytes, differs from the CLI image`);
   if (schema.length !== 8 || schema[6].kind !== "float64") throw new Error(`convertCsv schema: ${JSON.stringify(schema)}`);
+  // an empty cell is NULL in text columns (plain and dictionary) as in number ones
+  {
+    const csv = "name,kind,n\nalpha,x,1\n,x,\nbeta,,3\ngamma,x,4\ndelta,y,5\neps,x,6\nzeta,x,7\neta,y,8\n"; // kind: 3 values over 8 rows, a dictionary
+    const { bytes } = await engine.convertCsv(() => (async function* () { yield new TextEncoder().encode(csv); })());
+    const { handle: h } = engine.openTable(bytes);
+    if (!engine.describe(h).columns.find((c) => c.name === "kind").kind.includes("dict")) throw new Error(`kind should be a dictionary: ${JSON.stringify(engine.describe(h))}`);
+    const r = engine.query(h, "select count(*) - count(name), count(*) - count(kind), count(*) - count(n), sum(case when name = '' or kind = '' then 1 else 0 end) from t");
+    const got = r.columns.map((c) => c.values[0]).join(",");
+    if (got !== "1,1,1,0") throw new Error(`empty CSV cells must be NULL: ${got}`);
+  }
   let bad = false;
   try { await engine.convertCsv(() => (async function* () { yield new TextEncoder().encode("a,b\n1,2,3\n"); })()); } catch (e) { bad = /row 2 has 3 cells/.test(e.message); }
   if (!bad) throw new Error("convertCsv must report ragged rows");
@@ -226,6 +236,16 @@ try {
   const one = (sql) => { const r = engine.query(handle, sql + " from t limit 1"); const c = r.columns[0]; return c.kind === "text" ? text(c, 0) : c.values[0]; };
   const checks = [
     ["select json_extract('{\"a\":{\"b\":[10,20]}}', '$.a.b[1]')", "20"],
+    ["select json_type('[1, 2]')", "array"],
+    ["select json_type('{\"a\": {\"b\": 1.5}}', '$.a.b')", "real"],
+    ["select json_type('{\"a\": [true]}', '$.a[0]')", "true"],
+    ["select json_type('{\"a\": 1}', '$.b')", undefined],
+    ["select json_type(' 3 ')", "integer"],
+    ["select json_type('3.0')", "real"],
+    ["select json_type('\"x\"')", "text"],
+    ["select json_type(id)", "integer"],
+    ["select json_type(capacity * 1.0)", "real"],
+    ["select json_type(nullif(country, country))", undefined],
     ["select to_tz(timestamp('2024-07-01 12:00:00'), 'America/New_York')", "2024-07-01 08:00:00"],
     ["select date_trunc('quarter', timestamp('2024-08-15 10:30:00'))", Date.UTC(2024, 6, 1)],
     ["select date_add(date('2024-01-31'), 1, 'month')", Date.UTC(2024, 1, 29) / 86400000],
@@ -256,6 +276,12 @@ try {
     const r = engine.query(handle, sql + " from t limit 1");
     const isNull = !((r.columns[0].validity[0]) & 1);
     if (want === undefined ? !isNull : got !== want) throw new Error(`${sql}: got ${isNull ? "NULL" : JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+  }
+  // json_type over text that is no JSON fails the query, as in SQLite
+  {
+    let failed = false;
+    try { engine.query(handle, "select json_type(country) from t limit 1"); } catch (e) { failed = /malformed JSON/.test(e.message); }
+    if (!failed) throw new Error("json_type of text that is no JSON must fail");
   }
   // a text-returning UDF in GROUP BY, over a dictionary column (one call per dictionary)
   const r = engine.query(handle, "select unaccent(upper(country)) as c, count(*) as n from t group by c order by n desc limit 2");

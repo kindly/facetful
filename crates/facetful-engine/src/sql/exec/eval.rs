@@ -982,6 +982,19 @@ fn udf_call_vec(id: u32, strict: bool, args: &[Bound], ty: Ty, ctx: &GroupCtx) -
             Data::Const(Val::Null) => None,
             Data::Const(_) => None,
             _ if over_dict && Some(ai) != dict_arg => None,
+            // the dictionary itself: an entry is present when a row that is
+            // not NULL uses it (a NULL row's slot holds an entry — often "" —
+            // that is no value, and the rows' bitmap is in row space)
+            Data::Codes { codes, dict } if over_dict => {
+                let mut used = vec![0u8; dict.len().div_ceil(8)];
+                for (i, &c) in codes.iter().enumerate() {
+                    if v.is_valid(i) && (c as usize) < dict.len() {
+                        used[c as usize / 8] |= 1 << (c % 8);
+                    }
+                }
+                valids.push(used);
+                Some(valids.len() - 1)
+            }
             _ => v.valid.as_ref().map(|b| {
                 valids.push(b.to_vec());
                 valids.len() - 1

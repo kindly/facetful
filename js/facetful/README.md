@@ -229,7 +229,8 @@ facetful check-url https://…/file.facetful [--origin https://your.site]
 encoding), row groups written as they finish, memory bounded by the distinct
 values plus one row group — a 200 MB / 3M-row CSV converts in ~4 s at ~70 MB
 of process memory (Node included). Types: int (narrowed), float, ISO date and
-datetime, text; repeated text is dictionary-encoded. `query` without SQL is a
+datetime, text; repeated text is dictionary-encoded. An empty cell is NULL
+in every column, text included (`loadCsv` reads CSV the same way). `query` without SQL is a
 REPL; tables open lazily, so large files don't load into memory. The
 ready-made functions are registered; a `--udf` module's default export adds
 your own, as an array of `{ name, signature, fn }`.
@@ -375,7 +376,7 @@ await db.registerFunction("mw_to_gw", { params: ["float"], returns: "float", per
 **Ready-made functions**, registered by default (`Facetful.open({ udfs: false })`
 opts out; the list is importable from `facetful/udfs`): `regexp(s, pattern[, flags])`,
 `regexp_extract(s, pattern[, group])`, `regexp_replace(s, pattern, replacement)`,
-`json_extract(doc, '$.a.b[0]')`, `to_tz(ts, 'Europe/London')`
+`json_extract(doc, '$.a.b[0]')`, `json_type(x[, path])`, `to_tz(ts, 'Europe/London')`
 (Intl's time-zone tables — hundreds of KB the wasm never has to carry),
 `date_trunc('month', ts)`, `date_add(d, 1, 'month')`, `weekday`, `quarter`,
 `country_name('DE')`, `format_number(x, 'en-US:compact')`, `unaccent('Zürich')`,
@@ -484,9 +485,9 @@ await db.query("select * from t where country = :c and capacity > :min order by 
   outer query instead of being materialized, so a facet over a filtered table
   shares the table's masks. This works in the lite build too.
 
-Not there: `DISTINCT` together with `GROUP BY`, `json_*` functions,
-`PRAGMA`, `sqlite_master` and `EXPLAIN`. Get a
-table's columns with `db.describe()` instead. A `FROM` name that is no CTE and
+Not there: `DISTINCT` together with `GROUP BY`; `json_*` functions other
+than the ready-made `json_extract` and `json_type`, and `json_each` (a table
+function); `PRAGMA`, `sqlite_master` and `EXPLAIN`. Get a table's columns with `db.describe()` instead. A `FROM` name that is no CTE and
 no loaded table reads the query's own table, whatever it is called.
 
 ## Building the wasm from source

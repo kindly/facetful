@@ -192,3 +192,44 @@ fn errors_and_registry() {
         assert_eq!(Kind::of(kind.ty()), kind);
     }
 }
+
+/// Over a dictionary, an entry counts as a value only when a row that is not
+/// NULL uses it: a NULL row's slot ("" here) is no value, and the rows'
+/// validity bitmap is no guide to which entries are used.
+#[test]
+fn dictionary_entries_used_only_by_null_rows_are_not_values() {
+    struct Picky(u32);
+    impl Host for Picky {
+        fn call(&mut self, id: u32, args: &[Arg], len: usize, out: &mut Output) -> Result<(), String> {
+            assert_eq!(id, self.0);
+            let Out::Text { offsets, bytes } = &mut out.out else { unreachable!() };
+            for i in 0..len {
+                if valid(&args[0], i) {
+                    let s = text(&args[0], i);
+                    if s.is_empty() {
+                        return Err("called on the slot under a NULL".into());
+                    }
+                    bytes.extend_from_slice(s.to_uppercase().as_bytes());
+                }
+                offsets[i + 1] = bytes.len() as u32;
+            }
+            Ok(())
+        }
+    }
+    // dictionary "", "a", "b"; rows: NULL(""), a, NULL(""), b
+    let schema = Schema { columns: vec![ColumnDef { name: "name".into(), ty: ColumnType::Utf8, flags: flags::DICTIONARY | flags::CODES_U8 }] };
+    let dicts = vec![Some(DictData { offsets: vec![0, 0, 1, 2], bytes: b"ab".to_vec() })];
+    let mut w = Writer::new(schema, vec![], 4, &dicts);
+    let codes: [u8; 4] = [0, 1, 0, 2];
+    let name_valid: [u8; 1] = [0b0000_1010];
+    w.write_group(4, &[ColumnChunk { data: SegmentData::Codes8(&codes), validity: Some(&name_valid), null_count: 2 }]);
+    let mut t = Table::open(w.finish()).unwrap();
+    let id = udf::register("picky", &[Ty::Text], Ty::Text, true, false, 0).unwrap();
+    udf::set_host(Box::new(Picky(id)));
+    assert_eq!(q(&mut t, "select picky(name) as p, count(*) as n from t group by p order by p"), [
+        ["Null", "Int(2)"],
+        ["Text(\"A\")", "Int(1)"],
+        ["Text(\"B\")", "Int(1)"],
+    ]);
+    udf::unregister("picky");
+}
