@@ -15,7 +15,7 @@ fn derived_tables_are_refused() {
     assert_eq!(r.rows.len(), 3);
     for sql in [
         "with x as (select country from t) select count(*) from x",
-        "select count(*) from (select country from t where capacity > 100)",
+        "select count(*) from (select country from t where capacity > 100 limit 10)",
         "select count(*) from t where country in (select country from t where capacity > 290)",
         "select count(*) from t where not exists (select 1 from t u where u.id = t.id and u.capacity > 290)",
         "select count(*) from t join t u on t.id = u.id",
@@ -23,6 +23,10 @@ fn derived_tables_are_refused() {
         let Err(d) = run_query(&mut t, sql) else { panic!("{sql} ran in the lite build") };
         assert!(d.render(sql).contains("not in this build (lite)"), "{sql}: {}", d.render(sql));
     }
+    // a FROM subquery that only filters is the outer query's own WHERE
+    let mut r = run_query(&mut t, "select count(*) from (select country from t where capacity > 100) where country = 'country_1'").unwrap();
+    r.ensure_rows();
+    assert_eq!(r.rows.len(), 1);
 }
 
 /// Retained results are in the lite build: rows of the table and grouped

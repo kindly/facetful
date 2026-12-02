@@ -164,8 +164,8 @@ export class Facetful {
    * The SQL may name other loaded tables in FROM and JOIN, so a joined,
    * persisted table is `materialize("x", "select … from t join dims d using (k)")`.
    */
-  async materialize(name, sql, { table, persist } = {}) {
-    return this._call({ cmd: "materialize", name, sql, table, persist });
+  async materialize(name, sql, { table, persist, params } = {}) {
+    return this._call({ cmd: "materialize", name, sql, table, persist, params });
   }
 
   /**
@@ -304,13 +304,13 @@ export class Facetful {
    *  on `columnRaw` — true for the image's dictionary columns (free), "all"
    *  for any text column where that pays (a hash pass); rows()/column() still
    *  return strings. */
-  async query(sql, { table, dictText } = {}) {
+  async query(sql, { table, dictText, params } = {}) {
     if (Array.isArray(sql)) {
       // a batch: one message, one engine call; facet-shaped statements fuse
-      const { results } = await this._call({ cmd: "queryBatch", sqls: sql, table, dictText });
+      const { results } = await this._call({ cmd: "queryBatch", sqls: sql, table, dictText, params });
       return results.map((r) => new Result(r));
     }
-    const { result } = await this._call({ cmd: "query", sql, table, dictText });
+    const { result } = await this._call({ cmd: "query", sql, table, dictText, params });
     return new Result(result);
   }
 
@@ -323,8 +323,8 @@ export class Facetful {
    * gathers each page from the table; a grouped or joined result is kept
    * whole. `dictText` is the default for its pages. See ResultHandle.
    */
-  async prepare(sql, { table, dictText } = {}) {
-    const { handle, rows, columns, kind, elapsedMs } = await this._call({ cmd: "prepare", sql, table });
+  async prepare(sql, { table, dictText, params } = {}) {
+    const { handle, rows, columns, kind, elapsedMs } = await this._call({ cmd: "prepare", sql, table, params });
     const h = new ResultHandle(this, { handle, rows, columns, kind, elapsedMs, dictText });
     forgotten?.register(h, { db: this, handle, sql }, h);
     return h;

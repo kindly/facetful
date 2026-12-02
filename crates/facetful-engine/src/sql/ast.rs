@@ -92,6 +92,9 @@ pub enum SortDir {
 pub struct OrderItem {
     pub expr: Expr,
     pub dir: SortDir,
+    /// NULLS FIRST under DESC, NULLS LAST under ASC: the binder sorts on
+    /// whether the value is NULL first (NULLs are otherwise the smallest)
+    pub nulls_flipped: bool,
 }
 
 /// `WITH name AS (query)`: a named derived table, materialized once and
@@ -155,4 +158,10 @@ pub struct Query {
     /// where ORDER BY starts in the text (LIMIT without one, else the end):
     /// what a retained result's `sort` replaces
     pub tail: usize,
+    /// no FROM (`select 1`): no columns in scope, and one row — the
+    /// table's first, read for nothing but its existence
+    pub no_from: bool,
+    /// where the statement wrote a "double-quoted" name: one that is no
+    /// column reads as the string, as in SQLite
+    pub dq: Vec<(Span, String)>,
 }

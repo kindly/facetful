@@ -125,9 +125,9 @@ db.build; // "lite"
 
 | build | gzipped | has |
 |---|---|---|
-| `full` | about 390 KB | everything |
-| `sql` | about 300 KB | all but `search()`, `search_rank()` and the word index |
-| `lite` | about 250 KB | single-table queries over images, result handles, functions you register; no joins, CTEs, subqueries, `materialize`, Parquet or CSV |
+| `full` | about 400 KB | everything |
+| `sql` | about 310 KB | all but `search()`, `search_rank()` and the word index |
+| `lite` | about 260 KB | single-table queries over images, result handles, functions you register; no joins, CTEs, subqueries (except a `FROM (select …)` that only filters), `materialize`, Parquet or CSV |
 
 Calling what a build leaves out is an error naming the build that has it,
 such as `search() is not in this build (sql): use the full build`. Bundlers
@@ -437,6 +437,57 @@ nullif), temporal (year, month, day, hour, minute, second, date, timestamp,
 strftime). `GROUP BY` and `ORDER BY` accept select aliases or 1-based
 positions. Numbers may use exponents (`1e6`). Quote column names with spaces:
 `"Capacity (MW)"`.
+
+## SQL written for SQLite
+
+Queries written for SQLite, such as the ones Datasette generates, run as they
+are. All of it is settled when the statement binds, so it costs nothing per
+row and filters keep their cached masks:
+
+```js
+await db.query("select * from t where country = :c and capacity > :min order by rowid limit 101", {
+  params: { c: "Kenya", min: "50" }, // a value from a URL is text, and that's fine
+});
+```
+
+- **Parameters**: `:name`, `@name`, `$name`, `?`, `?NNN`, passed as `params`
+  to `query`, `prepare` and `materialize`. Each becomes the literal written in
+  its place.
+- **Text compared with numbers** works as SQLite's column affinity does:
+  `capacity > '50'` compares with 50; `year = 2020` on a text column compares
+  with `'2020'`; text that is no number sorts after every number, so
+  `capacity = 'abc'` is false and `capacity < 'abc'` true (NULL stays NULL).
+  The same goes for `IN` lists and `BETWEEN`. A date or timestamp column
+  compares with `'2020-01-31'` / `'2020-01-31 10:00'`, and a bool with 0 and 1.
+- **`rowid`** (also `_rowid_`, `oid`), when no column has the name: the row's
+  position in its table, from 1.
+- **`LIKE … ESCAPE '\'`**, **`GLOB`** (case-sensitive, `*` `?` `[a-z]`
+  `[^…]`), `char(92)`, `typeof(x)`, `CAST(x AS NUMERIC)`.
+- **`ORDER BY x NULLS FIRST | LAST`**.
+- **SQLite's spellings**: `[name]` and `` `name` `` as well as `"name"`; a
+  trailing `;`; `select 1` or `select date('now')` with no `FROM` (one row);
+  a constant beside aggregates (`select 'all', count(*) from t`); and, as in
+  SQLite, a `"double-quoted"` name that is no column reads as a string
+  (`glob "????-??-*"`). `[ ]` and backticks never do, so a misspelt
+  `[name]` is still an error.
+- **`SELECT DISTINCT`** (it is `GROUP BY` the select list, so it runs on the
+  grouping fast paths), and **a select alias in `WHERE`**
+  (`select country as value … where value is not null`), read as its
+  expression; a column of the same name wins, as in SQLite.
+- **A date or timestamp cast to text** is ISO, as SQLite stores it:
+  `2024-03-05`, `2024-03-05 10:11:12`.
+- **Dates as text**: `date(x)`, `timestamp(x)` and `strftime(fmt, x)` read
+  `YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS[.fff]]` with a `T` or a space, and a `Z`
+  or `±HH:MM` offset; `'now'` is the page's clock, read once per statement.
+- **`select … from (select … from t where …)`**: a subquery that only filters
+  (its own columns or `*`, no grouping, LIMIT or joins) is merged into the
+  outer query instead of being materialized, so a facet over a filtered table
+  shares the table's masks. This works in the lite build too.
+
+Not there: `DISTINCT` together with `GROUP BY`, `json_*` functions,
+`PRAGMA`, `sqlite_master` and `EXPLAIN`. Get a
+table's columns with `db.describe()` instead. A `FROM` name that is no CTE and
+no loaded table reads the query's own table, whatever it is called.
 
 ## Building the wasm from source
 

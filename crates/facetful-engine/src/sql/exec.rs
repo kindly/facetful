@@ -102,9 +102,14 @@ pub fn has_aggregate(b: &Bound) -> bool {
     !aggs.is_empty()
 }
 
+/// The lane key `rowid` reads: the row's position in the table, from 1,
+/// computed as the group loads (no column has an index this high).
+pub(super) const ROWID_LANE: usize = usize::MAX;
+
 fn collect_columns(b: &Bound, out: &mut Vec<usize>) {
     match b {
         Bound::Column { index, .. } => out.push(*index),
+        Bound::Call { func, .. } if func.name == "rowid" => out.push(ROWID_LANE),
         Bound::Call { args, .. } => args.iter().for_each(|a| collect_columns(a, out)),
         Bound::Unary { expr, .. } => collect_columns(expr, out),
         Bound::Binary { lhs, rhs, .. } => {
@@ -281,6 +286,13 @@ fn load_columns<S: ReadAt>(
         if cols.contains_key(&c) {
             continue;
         }
+        if c == ROWID_LANE {
+            let start: usize = (0..g).map(|i| table.group_rows(i)).sum();
+            let n = table.group_rows(g).min(cap) as i64;
+            let ids: Vec<i64> = (0..n).map(|i| start as i64 + i + 1).collect();
+            cols.insert(c, (GroupCol::I64(Rc::new(ids)), None));
+            continue;
+        }
         let (cty, is_dict) = {
             let def = &table.catalog().schema.columns[c];
             (def.ty, def.is_dict())
@@ -384,7 +396,7 @@ impl<'q> Shared<'q> {
         }
         let mut dicts: Dicts = HashMap::default();
         for &c in &needed {
-            if table.catalog().schema.columns[c].is_dict() && !dicts.contains_key(&c) {
+            if table.catalog().schema.columns.get(c).is_some_and(|d| d.is_dict()) && !dicts.contains_key(&c) {
                 dicts.insert(c, table.dictionary_rc(c)?);
             }
         }

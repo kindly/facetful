@@ -58,6 +58,29 @@ thread_local! {
     static SEARCH_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+static CLOCK: std::sync::OnceLock<fn() -> i64> = std::sync::OnceLock::new();
+
+/// Where 'now' comes from (ms since the epoch): the browser's clock, set by
+/// the wasm layer once. Without one, the system clock (none on wasm: 0).
+pub fn set_clock(f: fn() -> i64) {
+    let _ = CLOCK.set(f);
+}
+
+/// The time 'now' means in SQL, read once per statement by the binder.
+pub(crate) fn now_ms() -> i64 {
+    if let Some(f) = CLOCK.get() {
+        return f();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// Changes whenever any table's word index is installed, replaced or
 /// removed: part of the key of anything cached from query results, so a
 /// result search() gave before is not served after.

@@ -331,7 +331,53 @@ pub(super) fn like_rec(p: &[char], s: &[char]) -> bool {
         None => s.is_empty(),
         Some('%') => (0..=s.len()).any(|k| like_rec(&p[1..], &s[k..])),
         Some('_') => !s.is_empty() && like_rec(&p[1..], &s[1..]),
-        Some(c) => !s.is_empty() && s[0] == *c && like_rec(&p[1..], &s[1..]),
+        Some(c) => !s.is_empty() && s[0] == unmark(*c) && like_rec(&p[1..], &s[1..]),
+    }
+}
+
+/// An escaped wildcard of LIKE … ESCAPE (binder::LIKE_LIT_*) as the literal
+/// character it matches.
+#[inline]
+pub(super) fn unmark(c: char) -> char {
+    match c {
+        crate::sql::binder::LIKE_LIT_PCT => '%',
+        crate::sql::binder::LIKE_LIT_US => '_',
+        c => c,
+    }
+}
+
+/// SQLite GLOB: case-sensitive; `*` any run, `?` one character, `[…]` one
+/// of a set (`a-z` ranges, `^` negates, a leading `]` is literal).
+pub(super) fn glob_match(p: &[char], s: &[char]) -> bool {
+    match p.first() {
+        None => s.is_empty(),
+        Some('*') => (0..=s.len()).any(|k| glob_match(&p[1..], &s[k..])),
+        Some('?') => !s.is_empty() && glob_match(&p[1..], &s[1..]),
+        Some('[') => {
+            let Some(&c) = s.first() else { return false };
+            let neg = p.get(1) == Some(&'^');
+            let mut i = 1 + neg as usize;
+            let (mut hit, mut first) = (false, true);
+            loop {
+                let Some(&x) = p.get(i) else { return false }; // unclosed: matches nothing
+                if x == ']' && !first {
+                    break;
+                }
+                first = false;
+                match (p.get(i + 1), p.get(i + 2)) {
+                    (Some('-'), Some(&y)) if y != ']' => {
+                        hit |= (x..=y).contains(&c);
+                        i += 3;
+                    }
+                    _ => {
+                        hit |= x == c;
+                        i += 1;
+                    }
+                }
+            }
+            hit != neg && glob_match(&p[i + 1..], &s[1..])
+        }
+        Some(&c) => s.first() == Some(&c) && glob_match(&p[1..], &s[1..]),
     }
 }
 
@@ -407,11 +453,13 @@ pub(super) fn classify_like(p: &str) -> LikeShape {
     if inner_has_wildcard(core) || core.is_empty() {
         return LikeShape::General;
     }
+    // an escaped wildcard is its literal character in a needle
+    let needle = like_fold_str(core).chars().map(unmark).collect();
     match (starts, ends) {
-        (true, true) => LikeShape::Contains(like_fold_str(core)),
-        (true, false) => LikeShape::Suffix(like_fold_str(core)),
-        (false, true) => LikeShape::Prefix(like_fold_str(core)),
-        (false, false) => LikeShape::Exact(like_fold_str(core)),
+        (true, true) => LikeShape::Contains(needle),
+        (true, false) => LikeShape::Suffix(needle),
+        (false, true) => LikeShape::Prefix(needle),
+        (false, false) => LikeShape::Exact(needle),
     }
 }
 
@@ -476,6 +524,30 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
         "search" => super::search::eval_search(args, ctx),
         #[cfg(feature = "search")]
         "search_rank" => super::search::eval_rank(args, ctx),
+        "rowid" => ctx.column(super::ROWID_LANE),
+        "glob" => {
+            let a = eval_vec(&args[0], ctx);
+            let pat = eval_vec(&args[1], ctx);
+            if let Data::Const(Val::Text(p)) = &pat.data {
+                let p: Vec<char> = p.chars().collect();
+                let matches = |s: &str| glob_match(&p, &s.chars().collect::<Vec<_>>()) as u8;
+                if let Data::Codes { codes, dict } = &a.data {
+                    let table: Vec<u8> = dict.iter().map(|s| matches(s)).collect();
+                    let out: Vec<u8> = codes.iter().map(|&c| table[c as usize]).collect();
+                    return VV { data: Data::Bool(Rc::new(out)), valid: a.valid.clone() };
+                }
+            }
+            let valid = valid_and(rows, &a, &pat);
+            let mut out = vec![0u8; rows];
+            for (i, o) in out.iter_mut().enumerate() {
+                if bit(&valid, i) {
+                    if let (Some(s), Some(p)) = (a.text_at(i), pat.text_at(i)) {
+                        *o = glob_match(&p.chars().collect::<Vec<_>>(), &s.chars().collect::<Vec<_>>()) as u8;
+                    }
+                }
+            }
+            VV { data: Data::Bool(Rc::new(out)), valid }
+        }
         "isnull" => {
             let a = eval_vec(&args[0], ctx);
             let out: Vec<u8> = (0..rows).map(|i| !a.is_valid(i) as u8).collect();

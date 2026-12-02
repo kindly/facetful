@@ -13,6 +13,10 @@ pub enum Tok {
     Ident(String),
     /// "quoted" identifier — never a keyword
     QuotedIdent(String),
+    /// a parameter: `:name`, `@name`, `$name`, `?NNN` or `?` (numbered
+    /// after the highest so far), by its name without the sigil; replaced by
+    /// a literal before parsing (`bind_params`)
+    Param(String),
     // punctuation / operators
     LParen,
     RParen,
@@ -116,11 +120,20 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
+    let mut last_param = 0u32;
+    // a statement may end in `;` (SQLite's, pasted from elsewhere); where
+    // the first one was, and how many tokens came before it
+    let mut semi: Option<(usize, usize)> = None;
     while i < b.len() {
         let c = b[i];
         let start = i;
         match c {
             b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+                continue;
+            }
+            b';' => {
+                semi.get_or_insert((i, out.len()));
                 i += 1;
                 continue;
             }
@@ -142,6 +155,27 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                 push1(&mut out, Tok::Minus, &mut i)
             }
             b'=' => push1(&mut out, Tok::Eq, &mut i),
+            b'?' | b':' | b'@' | b'$' => {
+                let mut j = i + 1;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                let name = &src[i + 1..j];
+                let name = if c == b'?' {
+                    if !name.bytes().all(|d| d.is_ascii_digit()) {
+                        return Err(Diagnostic::new("a '?' parameter is '?' or '?' and a number", Span::new(i, j)));
+                    }
+                    let n = if name.is_empty() { last_param + 1 } else { name.parse().unwrap_or(u32::MAX) };
+                    last_param = last_param.max(n);
+                    n.to_string()
+                } else if name.is_empty() {
+                    return Err(Diagnostic::new(format!("expected a parameter name after '{}'", c as char), Span::new(i, j)));
+                } else {
+                    name.to_string()
+                };
+                out.push(SpannedTok { tok: Tok::Param(name), span: Span::new(i, j) });
+                i = j;
+            }
             b'|' => {
                 if b.get(i + 1) == Some(&b'|') {
                     out.push(SpannedTok { tok: Tok::Concat, span: Span::new(i, i + 2) });
@@ -213,7 +247,10 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                 }
                 out.push(SpannedTok { tok: Tok::Str(s), span: Span::new(start, i) });
             }
-            b'"' => {
+            // "name", and SQLite's [name] and `name`: a doubled " or ` stands
+            // for itself; [ ] has no escape (a name with ] uses "…")
+            b'"' | b'[' | b'`' => {
+                let close = if b[i] == b'[' { b']' } else { b[i] };
                 let mut s = String::new();
                 i += 1;
                 loop {
@@ -224,7 +261,11 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                                 Span::new(start, src.len()),
                             ))
                         }
-                        Some(b'"') => {
+                        Some(&c) if c == close && close != b']' && b.get(i + 1) == Some(&close) => {
+                            s.push(close as char);
+                            i += 2;
+                        }
+                        Some(&c) if c == close => {
                             i += 1;
                             break;
                         }
@@ -299,6 +340,12 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                     Span::new(i, i + ch_len),
                 ));
             }
+        }
+    }
+    if let Some((at, n)) = semi {
+        if out.len() > n {
+            return Err(Diagnostic::new("one statement at a time: this ';' ends the query", Span::new(at, at + 1))
+                .with_hint("several statements go to a batch, one string each"));
         }
     }
     out.push(SpannedTok { tok: Tok::Eof, span: Span::new(src.len(), src.len()) });

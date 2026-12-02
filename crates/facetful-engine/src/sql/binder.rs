@@ -209,7 +209,15 @@ pub static FUNCS: &[FuncDef] = &[
     // (keyset.rs); the set argument cannot be written in SQL
     FuncDef { name: "in_set", kind: FuncKind::Scalar, arity: (2, Some(2)), sig: Sig::ComparableToBool },
     FuncDef { name: "exists_set", kind: FuncKind::Scalar, arity: (2, Some(2)), sig: Sig::ComparableToBool },
-    FuncDef { name: "like", kind: FuncKind::Scalar, arity: (2, Some(2)), sig: Sig::ComparableToBool },
+    FuncDef { name: "like", kind: FuncKind::Scalar, arity: (2, Some(3)), sig: Sig::ComparableToBool },
+    // glob(x, pattern): case-sensitive, `*` `?` `[a-z]` `[^…]` (eval.rs)
+    FuncDef { name: "glob", kind: FuncKind::Scalar, arity: (2, Some(2)), sig: Sig::ComparableToBool },
+    // the row's position in its table, from 1: what `rowid` binds to
+    FuncDef { name: "rowid", kind: FuncKind::Scalar, arity: (0, Some(0)), sig: Sig::Any(Ty::Int) },
+    // folded at bind time (see `sqlite_call`); never reach the executor
+    FuncDef { name: "char", kind: FuncKind::Scalar, arity: (1, None), sig: Sig::Any(Ty::Text) },
+    FuncDef { name: "typeof", kind: FuncKind::Scalar, arity: (1, Some(1)), sig: Sig::Any(Ty::Text) },
+    FuncDef { name: "numeric", kind: FuncKind::Scalar, arity: (1, Some(1)), sig: Sig::Any(Ty::Float) },
     FuncDef { name: "isnull", kind: FuncKind::Scalar, arity: (1, Some(1)), sig: Sig::Any(Ty::Bool) },
     // search('q', col, …): every word of q in one of the columns (exec/search.rs)
     #[cfg(feature = "search")]
@@ -256,20 +264,40 @@ fn lookup_func(name: &str) -> Option<&'static FuncDef> {
     FUNCS.iter().find(|f| f.name == name).or_else(|| crate::udf::lookup(name))
 }
 
+/// No column and no per-row function in it: the same value on every row.
+fn is_constant(b: &Bound) -> bool {
+    match b {
+        Bound::Number(..) | Bound::Str(_) | Bound::Null => true,
+        Bound::Column { .. } | Bound::Set(_) => false,
+        Bound::Call { func, args, .. } => func.name != "rowid" && args.iter().all(is_constant),
+        Bound::Unary { expr, .. } => is_constant(expr),
+        Bound::Binary { lhs, rhs, .. } => is_constant(lhs) && is_constant(rhs),
+    }
+}
+
 // ---------------- binder ----------------
 
 pub struct Binder<'a> {
     schema: &'a Schema,
+    /// binding a query without FROM: no column is in scope
+    no_from: std::cell::Cell<bool>,
+    /// the query's "double-quoted" names (Query::dq)
+    dq: std::cell::RefCell<Vec<(Span, String)>>,
 }
 
 impl<'a> Binder<'a> {
     pub fn new(schema: &'a Schema) -> Self {
-        Self { schema }
+        Self { schema, no_from: std::cell::Cell::new(false), dq: Default::default() }
     }
 
     pub fn bind_query(&self, q: &Query) -> Result<BoundQuery, Diagnostic> {
+        self.no_from.set(q.no_from);
+        *self.dq.borrow_mut() = q.dq.clone();
         let filter = match &q.filter {
             Some(e) => {
+                // SQLite reads a select alias in WHERE as its expression (a
+                // column of the same name wins)
+                let e = &self.where_aliases(e, &q.select);
                 // bind permissively so the WHERE-specific message below wins
                 let b = self.bind(e, true)?;
                 if contains_aggregate(&b) {
@@ -288,6 +316,21 @@ impl<'a> Binder<'a> {
                 Some(b)
             }
             None => None,
+        };
+        // no FROM: the one row is the table's first (SQLite's single empty row)
+        let filter = if q.no_from {
+            let first = Bound::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(Bound::Call { func: lookup_func("rowid").expect("registered"), args: Vec::new(), ty: Ty::Int }),
+                rhs: Box::new(Bound::Number(1.0, false)),
+                ty: Ty::Bool,
+            };
+            Some(match filter {
+                Some(f) => Bound::Binary { op: BinOp::And, lhs: Box::new(f), rhs: Box::new(first), ty: Ty::Bool },
+                None => first,
+            })
+        } else {
+            filter
         };
 
         let mut select = Vec::new();
@@ -316,6 +359,13 @@ impl<'a> Binder<'a> {
         // expression. Bound after the select list so aliases are known.
         let mut group_by = Vec::new();
         for e in &q.group_by {
+            // `select distinct *`: every column
+            if let Expr::Star(sp) = e {
+                for c in &self.schema.columns {
+                    group_by.push(self.bind(&Expr::Column(c.name.clone(), *sp), false)?);
+                }
+                continue;
+            }
             let b = match e {
                 Expr::Column(name, span)
                     if !self.schema.columns.iter().any(|c| &c.name == name)
@@ -356,7 +406,8 @@ impl<'a> Binder<'a> {
             for (bound, span) in select.iter().zip(&select_spans) {
                 // bound comparison — Bound carries no spans, so `country` in the
                 // select list equals `country` in GROUP BY
-                if !bound.aggregated && !group_by.iter().any(|g| g == &bound.expr) {
+                // a constant (`select 'x', count(*)`) is the same in every group
+                if !bound.aggregated && !group_by.iter().any(|g| g == &bound.expr) && !is_constant(&bound.expr) {
                     return Err(Diagnostic::new(
                         format!(
                             "'{}' must appear in GROUP BY or be inside an aggregate function",
@@ -387,6 +438,11 @@ impl<'a> Binder<'a> {
                 }
                 e => self.bind(e, true)?,
             };
+            // whether it is NULL, sorted first in the same direction: false
+            // then true ascending, true then false descending
+            if o.nulls_flipped {
+                order_by.push((call("int", vec![call("isnull", vec![b.clone()], Ty::Bool)], Ty::Int), o.dir));
+            }
             order_by.push((b, o.dir));
         }
 
@@ -423,6 +479,10 @@ impl<'a> Binder<'a> {
             .with_hint("write the subquery as a CTE or JOIN to use it elsewhere")),
             Expr::Unary { op, expr, span } => {
                 let b = self.bind(expr, allow_aggregate)?;
+                // `-5` is a literal: it folds, types and compares as one
+                if let (UnOp::Neg, Bound::Number(n, f)) = (op, &b) {
+                    return Ok(Bound::Number(-n, *f));
+                }
                 let ty = match op {
                     UnOp::Neg => {
                         if !b.ty().numeric() {
@@ -448,6 +508,11 @@ impl<'a> Binder<'a> {
             Expr::Binary { op, lhs, rhs, span } => {
                 let l = self.bind(lhs, allow_aggregate)?;
                 let r = self.bind(rhs, allow_aggregate)?;
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                    if let Some(b) = loosen_cmp(*op, &l, &r) {
+                        return Ok(b);
+                    }
+                }
                 let ty = self.binary_type(*op, &l, &r, *span)?;
                 Ok(Bound::Binary { op: *op, lhs: Box::new(l), rhs: Box::new(r), ty })
             }
@@ -455,11 +520,44 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// `e` with each name that is no column but a select alias replaced by
+    /// the aliased expression (SQLite's resolution of aliases in WHERE).
+    fn where_aliases(&self, e: &Expr, select: &[crate::sql::ast::SelectItem]) -> Expr {
+        let map = |x: &Expr| self.where_aliases(x, select);
+        match e {
+            Expr::Column(name, _)
+                if !self.schema.columns.iter().any(|c| &c.name == name) && !matches!(name.as_str(), "rowid" | "_rowid_" | "oid") =>
+            {
+                match select.iter().find(|i| i.alias.as_ref() == Some(name)) {
+                    // an alias of itself (`select x as x`) is the column, unknown
+                    Some(i) if !matches!(&i.expr, Expr::Column(n, _) if *n == *name) => i.expr.clone(),
+                    _ => e.clone(),
+                }
+            }
+            Expr::Call { name, args, span } => Expr::Call { name: name.clone(), args: args.iter().map(map).collect(), span: *span },
+            Expr::Unary { op, expr, span } => Expr::Unary { op: *op, expr: Box::new(map(expr)), span: *span },
+            Expr::Binary { op, lhs, rhs, span } => {
+                Expr::Binary { op: *op, lhs: Box::new(map(lhs)), rhs: Box::new(map(rhs)), span: *span }
+            }
+            Expr::Row(items, span) => Expr::Row(items.iter().map(map).collect(), *span),
+            _ => e.clone(),
+        }
+    }
+
     fn bind_column(&self, name: &str, span: Span) -> Result<Bound, Diagnostic> {
-        match self.schema.columns.iter().position(|c| c.name == name) {
+        if self.no_from.get() && !self.dq.borrow().iter().any(|(s, _)| *s == span) {
+            return Err(Diagnostic::new(format!("no such column '{name}': this query has no FROM"), span));
+        }
+        match self.schema.columns.iter().position(|c| c.name == name && !self.no_from.get()) {
             Some(index) => {
                 Ok(Bound::Column { index, ty: Ty::of_column(self.schema.columns[index].ty) })
             }
+            // SQLite's row id, when no column has the name
+            None if matches!(name, "rowid" | "_rowid_" | "oid") => {
+                Ok(Bound::Call { func: lookup_func("rowid").expect("registered"), args: Vec::new(), ty: Ty::Int })
+            }
+            // SQLite reads a "double-quoted" name that is no column as a string
+            None if self.dq.borrow().iter().any(|(s, _)| *s == span) => Ok(Bound::Str(name.to_string())),
             None => {
                 let mut d = Diagnostic::new(format!("unknown column '{name}'"), span);
                 if let Some(s) = suggest(name, self.schema.columns.iter().map(|c| c.name.as_str()))
@@ -537,6 +635,10 @@ impl<'a> Binder<'a> {
         if matches!(func.name, "in_set" | "exists_set") != matches!(bound_args.get(1), Some(Bound::Set(_))) {
             return Err(Diagnostic::new(format!("unknown function '{name}'"), span));
         }
+        let mut bound_args = match sqlite_call(func, bound_args, args, span)? {
+            Ok(args) => args,
+            Err(done) => return Ok(done),
+        };
         let ty = self.check_sig(func, &bound_args, args, span)?;
         // a long literal list is a set: one lookup per row, not a scan of the list
         if func.name == "in" && bound_args.len() > IN_LIST_AS_SET {
@@ -799,5 +901,321 @@ fn default_name(e: &Expr, i: usize) -> String {
         Expr::Column(name, _) => name.clone(),
         Expr::Call { name, .. } => name.clone(),
         _ => format!("column{}", i + 1),
+    }
+}
+
+// ---------------- SQLite compatibility, at bind time ----------------
+//
+// What SQLite does with dynamic typing, done once per statement: a literal
+// compared with a typed expression takes that type (its affinity), casts and
+// char() of literals fold, typeof() is known from the type. The executor only
+// sees typed comparisons against literals, the shapes its fast paths and the
+// mask cache know.
+
+/// LIKE … ESCAPE: an escaped `%` or `_` stands in the pattern as one of these
+/// private-use characters, which match only the literal character.
+pub const LIKE_LIT_PCT: char = '\u{E025}';
+pub const LIKE_LIT_US: char = '\u{E05F}';
+
+fn is_literal(b: &Bound) -> bool {
+    matches!(b, Bound::Number(..) | Bound::Str(_) | Bound::Null)
+}
+
+fn comparable(a: Ty, b: Ty) -> bool {
+    a.coerces_to(b) || b.coerces_to(a)
+}
+
+fn call(name: &str, args: Vec<Bound>, ty: Ty) -> Bound {
+    Bound::Call { func: lookup_func(name).expect("registered"), args, ty }
+}
+
+/// Text that spells a number, as that number (SQLite's numeric affinity).
+fn sql_number(s: &str) -> Option<Bound> {
+    let t = s.trim();
+    if !t.bytes().any(|c| c.is_ascii_digit()) || !t.bytes().all(|c| c.is_ascii_digit() || b"+-.eE".contains(&c)) {
+        return None;
+    }
+    if let Ok(i) = t.parse::<i64>() {
+        return Some(Bound::Number(i as f64, false));
+    }
+    t.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| Bound::Number(f, true))
+}
+
+/// A number as SQLite writes it as text: `2`, `2.5`, `2.0`.
+fn number_text(n: f64, is_float: bool) -> String {
+    if is_float && n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{n:.1}")
+    } else {
+        format!("{n}")
+    }
+}
+
+/// An expression as text, the way SQLite would match or compare it.
+fn as_text(e: Bound) -> Bound {
+    match e {
+        Bound::Number(n, f) => Bound::Str(number_text(n, f)),
+        e => match e.ty() {
+            Ty::Date => call("strftime", vec![Bound::Str("%Y-%m-%d".into()), e], Ty::Text),
+            Ty::Timestamp => call("strftime", vec![Bound::Str("%Y-%m-%d %H:%M:%S".into()), e], Ty::Text),
+            Ty::Bool => call("text", vec![call("int", vec![e], Ty::Int)], Ty::Text),
+            _ => call("text", vec![e], Ty::Text),
+        },
+    }
+}
+
+/// What a literal becomes compared with an expression of type `want`; Err
+/// for text no number equals (text sorts after every number).
+fn loosen(want: Ty, lit: &Bound) -> Result<Bound, ()> {
+    match (want, lit) {
+        (Ty::Int | Ty::Float, Bound::Str(s)) => sql_number(s).ok_or(()),
+        (Ty::Date, Bound::Str(s)) => facetful_format::time::parse_date(s.trim()).map(|d| Bound::Number(d as f64, false)).ok_or(()),
+        (Ty::Timestamp, Bound::Str(s)) => parse_when(s).map(|ms| Bound::Number(ms as f64, false)).ok_or(()),
+        (Ty::Text, Bound::Number(n, f)) => Ok(Bound::Str(number_text(*n, *f))),
+        _ => Ok(lit.clone()),
+    }
+}
+
+/// `e` against a literal it can never equal: TRUE (`truth`) or FALSE, and
+/// NULL where `e` is NULL (`e = e` / `e <> e`).
+fn constant_unless_null(e: Bound, truth: bool) -> Bound {
+    let op = if truth { BinOp::Eq } else { BinOp::Ne };
+    Bound::Binary { op, lhs: Box::new(e.clone()), rhs: Box::new(e), ty: Ty::Bool }
+}
+
+/// A bool compared with a number compares as the number it is (0 or 1).
+fn numeric_bool(e: Bound) -> Bound {
+    if e.ty() == Ty::Bool { call("int", vec![e], Ty::Int) } else { e }
+}
+
+/// A comparison of an expression with a literal of another type, with the
+/// literal converted; None when the types already compare (or nothing can).
+fn loosen_cmp(op: BinOp, l: &Bound, r: &Bound) -> Option<Bound> {
+    if comparable(l.ty(), r.ty()) {
+        return None;
+    }
+    let (e, lit, op) = if is_literal(r) && !is_literal(l) {
+        (l, r, op)
+    } else if is_literal(l) && !is_literal(r) {
+        let m = match op {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Le => BinOp::Ge,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Ge => BinOp::Le,
+            o => o,
+        };
+        (r, l, m)
+    } else {
+        return None;
+    };
+    let e = numeric_bool(e.clone());
+    match loosen(e.ty(), lit) {
+        Ok(lit) if comparable(e.ty(), lit.ty()) => {
+            Some(Bound::Binary { op, lhs: Box::new(e), rhs: Box::new(lit), ty: Ty::Bool })
+        }
+        Ok(_) => None,
+        Err(()) => Some(constant_unless_null(e, matches!(op, BinOp::Ne | BinOp::Lt | BinOp::Le))),
+    }
+}
+
+/// SQLite's date-time text: `YYYY-MM-DD`, optionally `[ T]HH:MM[:SS[.f…]]`
+/// and `Z` or `±HH:MM`, as ms since the epoch (UTC).
+pub(crate) fn parse_when(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if !s.is_ascii() {
+        return None;
+    }
+    let s = s.strip_suffix(['Z', 'z']).unwrap_or(s);
+    let (s, off) = match s.len().checked_sub(6).filter(|&i| i > 10) {
+        Some(i) if matches!(s.as_bytes()[i], b'+' | b'-') && s.as_bytes()[i + 3] == b':' => {
+            let (h, m): (i64, i64) = (s[i + 1..i + 3].parse().ok()?, s[i + 4..].parse().ok()?);
+            let sign = if s.as_bytes()[i] == b'-' { -1 } else { 1 };
+            (&s[..i], sign * (h * 60 + m) * 60_000)
+        }
+        _ => (s, 0),
+    };
+    let (s, frac) = if s.len() > 19 && s.as_bytes()[19] == b'.' {
+        let f = &s[20..];
+        if f.is_empty() || !f.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        (&s[..19], format!("{:0<3}", &f[..f.len().min(3)]).parse::<i64>().ok()?)
+    } else {
+        (s, 0)
+    };
+    Some(facetful_format::time::parse_timestamp(s)? + frac - off)
+}
+
+/// `'now'` or date-time text, as ms since the epoch.
+fn when(s: &str) -> Option<i64> {
+    if s.trim().eq_ignore_ascii_case("now") {
+        Some(crate::now_ms())
+    } else {
+        parse_when(s)
+    }
+}
+
+/// The SQLite-shaped calls, rewritten before their signature is checked:
+/// Ok(args) to carry on with, or Err(the whole call's replacement).
+fn sqlite_call(
+    func: &'static FuncDef,
+    mut args: Vec<Bound>,
+    exprs: &[Expr],
+    span: Span,
+) -> Result<Result<Vec<Bound>, Bound>, Diagnostic> {
+    let arg_err = |i: usize, what: &str| Diagnostic::new(format!("{}() {what}", func.name), exprs.get(i).map_or(span, |e| e.span()));
+    match func.name {
+        // x IN (literals of other types): each converted; one no value of
+        // x's type can equal drops out
+        "in" if !is_literal(&args[0]) => {
+            let needle = numeric_bool(args[0].clone());
+            let want = needle.ty();
+            let mut kept = vec![needle];
+            for a in &args[1..] {
+                if comparable(want, a.ty()) || !is_literal(a) {
+                    kept.push(a.clone());
+                } else if let Ok(l) = loosen(want, a) {
+                    kept.push(l);
+                }
+            }
+            if kept.len() == 1 {
+                return Ok(Err(constant_unless_null(kept.swap_remove(0), false)));
+            }
+            Ok(Ok(kept))
+        }
+        "between" if !is_literal(&args[0]) => {
+            let x = core::mem::replace(&mut args[0], Bound::Null);
+            args[0] = numeric_bool(x);
+            let want = args[0].ty();
+            for i in 1..3 {
+                if comparable(want, args[i].ty()) || !is_literal(&args[i]) {
+                    continue;
+                }
+                match loosen(want, &args[i]) {
+                    Ok(l) => args[i] = l,
+                    // text is above every number: x >= it never holds, x <= it always does
+                    Err(()) if i == 1 => return Ok(Err(constant_unless_null(args.swap_remove(0), false))),
+                    Err(()) if comparable(want, args[1].ty()) => {
+                        let lo = args.swap_remove(1);
+                        let x = args.swap_remove(0);
+                        return Ok(Err(Bound::Binary { op: BinOp::Ge, lhs: Box::new(x), rhs: Box::new(lo), ty: Ty::Bool }));
+                    }
+                    Err(()) => {}
+                }
+            }
+            Ok(Ok(args))
+        }
+        // a number (or date) matches as its text; ESCAPE folds into the pattern
+        "like" | "glob" => {
+            if !matches!(args[0].ty(), Ty::Text | Ty::Null) {
+                args[0] = as_text(args[0].clone());
+            }
+            if let Bound::Number(n, f) = args[1] {
+                args[1] = Bound::Str(number_text(n, f));
+            }
+            if args.len() == 3 {
+                let (Bound::Str(p), Bound::Str(esc)) = (&args[1], &args[2]) else {
+                    return Err(arg_err(2, "escape needs a literal pattern and a literal escape character"));
+                };
+                let mut ec = esc.chars();
+                let (Some(e), None) = (ec.next(), ec.next()) else {
+                    return Err(arg_err(2, "escape must be one character"));
+                };
+                let mut out = String::with_capacity(p.len());
+                let mut it = p.chars();
+                while let Some(c) = it.next() {
+                    out.push(if c != e {
+                        c
+                    } else {
+                        match it.next() {
+                            Some('%') => LIKE_LIT_PCT,
+                            Some('_') => LIKE_LIT_US,
+                            Some(x) => x,
+                            None => c,
+                        }
+                    });
+                }
+                args.truncate(1);
+                args.push(Bound::Str(out));
+            }
+            Ok(Ok(args))
+        }
+        // casts of literals fold, the way SQLite casts
+        "int" | "float" | "text" | "numeric" if is_literal(&args[0]) => {
+            let num = |n: f64| match func.name {
+                "int" => Bound::Number(n.trunc(), false),
+                "float" => Bound::Number(n, true),
+                _ => Bound::Number(n, n.fract() != 0.0),
+            };
+            Ok(Err(match (&args[0], func.name) {
+                (Bound::Null, _) => Bound::Null,
+                (Bound::Str(s), "text") => Bound::Str(s.clone()),
+                (Bound::Number(n, f), "text") => Bound::Str(number_text(*n, *f)),
+                (Bound::Str(s), _) => match sql_number(s) {
+                    Some(Bound::Number(n, _)) => num(n),
+                    _ => Bound::Null,
+                },
+                (Bound::Number(n, _), _) => num(*n),
+                _ => unreachable!("a literal"),
+            }))
+        }
+        // a date or timestamp as text is how SQLite stores it: ISO
+        "text" if matches!(args[0].ty(), Ty::Date | Ty::Timestamp) => {
+            let fmt = if args[0].ty() == Ty::Date { "%Y-%m-%d" } else { "%Y-%m-%d %H:%M:%S" };
+            let x = args.swap_remove(0);
+            Ok(Err(call("strftime", vec![Bound::Str(fmt.into()), x], Ty::Text)))
+        }
+        // cast(x as numeric): a number stays as it is, anything else is a float
+        "numeric" => Ok(Err(match args[0].ty() {
+            Ty::Int | Ty::Float | Ty::Date | Ty::Timestamp => args.swap_remove(0),
+            _ => call("float", args, Ty::Float),
+        })),
+        "char" => {
+            let mut out = String::new();
+            for (i, a) in args.iter().enumerate() {
+                match a {
+                    Bound::Number(n, false) if *n >= 0.0 && char::from_u32(*n as u32).is_some() => {
+                        out.push(char::from_u32(*n as u32).expect("checked"))
+                    }
+                    _ => return Err(arg_err(i, "takes literal code points")),
+                }
+            }
+            Ok(Err(Bound::Str(out)))
+        }
+        "typeof" => {
+            let name = match args[0].ty() {
+                Ty::Int | Ty::Bool => "integer",
+                Ty::Float => "real",
+                Ty::Text | Ty::Date | Ty::Timestamp => "text",
+                Ty::Null => return Ok(Err(Bound::Str("null".into()))),
+            };
+            let x = args.swap_remove(0);
+            let isnull = call("isnull", vec![x], Ty::Bool);
+            Ok(Err(call("case", vec![isnull, Bound::Str("null".into()), Bound::Str(name.into())], Ty::Text)))
+        }
+        // date('now'), date('2020-01-02 10:00'): read once, here
+        "date" | "timestamp" => {
+            if let Bound::Str(s) = &args[0] {
+                let Some(ms) = when(s) else { return Ok(Err(Bound::Null)) };
+                let v = if func.name == "date" { ms.div_euclid(facetful_format::time::MS_PER_DAY) } else { ms };
+                args[0] = Bound::Number(v as f64, false);
+            }
+            Ok(Ok(args))
+        }
+        // strftime(fmt, text): the text read as a timestamp
+        "strftime" => {
+            match &args[1] {
+                Bound::Str(s) => match when(s) {
+                    Some(ms) => args[1] = call("timestamp", vec![Bound::Number(ms as f64, false)], Ty::Timestamp),
+                    None => return Ok(Err(Bound::Null)),
+                },
+                b if b.ty() == Ty::Text => {
+                    let x = args.remove(1);
+                    args.push(call("timestamp", vec![x], Ty::Timestamp));
+                }
+                _ => {}
+            }
+            Ok(Ok(args))
+        }
+        _ => Ok(Ok(args)),
     }
 }

@@ -60,6 +60,13 @@ export interface RawColumn {
 
 export type CellValue = number | string | boolean | null;
 
+/** One parameter's value: written into the statement as the SQL literal it
+ *  is (booleans as 1/0, a Date as ISO text). */
+export type ParamValue = string | number | bigint | boolean | null | Date;
+/** Named parameters (`:name`, `@name`, `$name`) by name, or `?` / `?NNN`
+ *  parameters in order from 1. */
+export type Params = Record<string, ParamValue> | ParamValue[];
+
 export interface TableInfo {
   version: number;
   rows: number;
@@ -239,7 +246,7 @@ export declare class Facetful {
   materialize(
     name: string,
     sql: string,
-    options?: { table?: string; persist?: string },
+    options?: { table?: string; persist?: string; params?: Params },
   ): Promise<{ rows: number; bytes: number; elapsedMs: number }>;
   storeOpfs(path: string, buffer: ArrayBuffer): Promise<{ bytes: number }>;
   /**
@@ -350,8 +357,15 @@ export declare class Facetful {
    * over 1.5M rows: 62 MB → 38 MB). `rows()`, `column()` and `dictionary()`
    * decode either; existing `columnRaw` readers only see a change when they
    * pass the option.
+   *
+   * `params`: values for the statement's parameters, as SQLite takes them —
+   * an object for `:name` / `@name` / `$name`, an array for `?` and `?NNN`
+   * (from 1). Each becomes the SQL literal written in its place (strings
+   * quoted, numbers as written, booleans 1/0, a Date as ISO text, null), so a
+   * parameter types, compares and caches exactly like that literal, and a
+   * value is never read as SQL. A parameter with no value is an error.
    */
-  query(sql: string, options?: { table?: string; dictText?: boolean | "all" }): Promise<Result>;
+  query(sql: string, options?: { table?: string; dictText?: boolean | "all"; params?: Params }): Promise<Result>;
   /**
    * Several statements in one call: one worker message, one engine call, and
    * the statements a facet UI sends run fused — single table, at most one
@@ -371,7 +385,7 @@ export declare class Facetful {
    * latency-critical — a grid's first page — should be sent alone, just
    * before the batch, rather than wait for the batch's slowest member.
    */
-  query(sqls: string[], options?: { table?: string; dictText?: boolean | "all" }): Promise<Result[]>;
+  query(sqls: string[], options?: { table?: string; dictText?: boolean | "all"; params?: Params }): Promise<Result[]>;
 
   /**
    * Run SQL and keep its result in the worker, for a grid over a result of
@@ -396,7 +410,7 @@ export declare class Facetful {
    * `console.warn`, but collection can come late, so don't lean on it.
    * `dictText` is the default for the handle's pages.
    */
-  prepare(sql: string, options?: { table?: string; dictText?: boolean | "all" }): Promise<ResultHandle>;
+  prepare(sql: string, options?: { table?: string; dictText?: boolean | "all"; params?: Params }): Promise<ResultHandle>;
 
   /** Terminate the worker. */
   close(): void;

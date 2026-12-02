@@ -11,7 +11,7 @@ use super::span::{Diagnostic, Span};
 
 pub fn parse_query(src: &str) -> Result<Query, Diagnostic> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser::new(src, toks);
     let q = p.query()?;
     p.expect_eof()?;
     Ok(q)
@@ -20,7 +20,7 @@ pub fn parse_query(src: &str) -> Result<Query, Diagnostic> {
 /// Parse a bare expression (used by tests and later by materialize options).
 pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
     let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser::new(src, toks);
     let e = p.expr(0)?;
     p.expect_eof()?;
     Ok(e)
@@ -29,6 +29,21 @@ pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
 struct Parser {
     toks: Vec<SpannedTok>,
     pos: usize,
+    /// the "double-quoted" names, for SQLite's fallback to a string
+    dq: Vec<(Span, String)>,
+}
+
+impl Parser {
+    fn new(src: &str, toks: Vec<SpannedTok>) -> Self {
+        let dq = toks
+            .iter()
+            .filter_map(|t| match &t.tok {
+                Tok::QuotedIdent(s) if src.as_bytes().get(t.span.start) == Some(&b'"') => Some((t.span, s.clone())),
+                _ => None,
+            })
+            .collect();
+        Parser { toks, pos: 0, dq }
+    }
 }
 
 // Binding powers (higher binds tighter). OR < AND < NOT < cmp < || < +- < */% < unary.
@@ -105,78 +120,95 @@ impl Parser {
             }
         }
         self.expect(Tok::Select, "to start the query")?;
+        let distinct = self.peek() == &Tok::Distinct;
+        let distinct_span = self.peek_span();
+        if distinct {
+            self.next();
+        }
         let mut select = vec![self.select_item()?];
         while self.eat(&Tok::Comma) {
             select.push(self.select_item()?);
         }
-        self.expect(Tok::From, "after the select list")
-            .map_err(|d| d.with_hint("multiple select expressions are separated by ','"))?;
-        // FROM name, or FROM (subquery) [AS] alias
-        let (from, from_span, from_subquery) = if let Tok::LParen = self.peek() {
-            let open = self.next().span;
-            let sub = Box::new(self.query()?);
-            let close = self.expect(Tok::RParen, "to close the subquery")?;
-            let alias = if self.eat(&Tok::As) {
-                Some(self.ident("after 'as'")?.0)
-            } else if let Tok::Ident(_) | Tok::QuotedIdent(_) = self.peek() {
-                Some(self.ident("as the subquery alias")?.0)
-            } else {
-                None
-            };
-            (alias.unwrap_or_default(), Span::new(open.start, close.end), Some(sub))
+        // SQLite's `select 1`, `select date('now')`: no FROM, one row
+        let no_from = matches!(self.peek(), Tok::Eof | Tok::Where | Tok::Order | Tok::Limit | Tok::RParen);
+        if no_from {
+            if let Some(item) = select.iter().find(|i| matches!(i.expr, Expr::Star(_))) {
+                return Err(Diagnostic::new("'*' needs a table: add from …", item.expr.span()));
+            }
+        }
+        let (from, from_span, from_alias, from_subquery, joins) = if no_from {
+            (String::new(), self.peek_span(), None, None, Vec::new())
         } else {
-            let (f, s) = self.table_name()?;
-            (f, s, None)
-        };
-        let from_alias = self.table_alias()?;
-        let mut joins = Vec::new();
-        loop {
-            let start = self.peek_span().start;
-            let kind = match self.peek() {
-                Tok::Join => JoinKind::Inner,
-                Tok::Inner => {
-                    self.next();
-                    JoinKind::Inner
-                }
-                Tok::Left => {
-                    self.next();
-                    self.eat(&Tok::Outer);
-                    JoinKind::Left
-                }
-                _ => break,
-            };
-            self.expect(Tok::Join, "after the join kind")?;
-            let source = if let Tok::LParen = self.peek() {
+            self.expect(Tok::From, "after the select list")
+                .map_err(|d| d.with_hint("multiple select expressions are separated by ','"))?;
+            // FROM name, or FROM (subquery) [AS] alias
+            let (from, from_span, from_subquery) = if let Tok::LParen = self.peek() {
                 let open = self.next().span;
                 let sub = Box::new(self.query()?);
-                let close = self.expect(Tok::RParen, "to close the joined subquery")?;
-                JoinSource::Subquery(sub, Span::new(open.start, close.end))
+                let close = self.expect(Tok::RParen, "to close the subquery")?;
+                let alias = if self.eat(&Tok::As) {
+                    Some(self.ident("after 'as'")?.0)
+                } else if let Tok::Ident(_) | Tok::QuotedIdent(_) = self.peek() {
+                    Some(self.ident("as the subquery alias")?.0)
+                } else {
+                    None
+                };
+                (alias.unwrap_or_default(), Span::new(open.start, close.end), Some(sub))
             } else {
-                JoinSource::Table(self.ident("as the joined table name")?.0)
+                let (f, s) = self.table_name()?;
+                (f, s, None)
             };
-            let alias = self.table_alias()?;
-            let on = if self.eat(&Tok::Using) {
-                self.expect(Tok::LParen, "after 'using'")?;
-                let mut cols = Vec::new();
-                loop {
-                    let (name, sp) = self.ident("as a column name in using (…)")?;
-                    cols.push((Expr::Column(name.clone(), sp), Expr::Column(name, sp)));
-                    if !self.eat(&Tok::Comma) {
-                        break;
+            let from_alias = self.table_alias()?;
+            let mut joins = Vec::new();
+            loop {
+                let start = self.peek_span().start;
+                let kind = match self.peek() {
+                    Tok::Join => JoinKind::Inner,
+                    Tok::Inner => {
+                        self.next();
+                        JoinKind::Inner
                     }
-                }
-                self.expect(Tok::RParen, "to close using (…)")?;
-                cols
-            } else {
-                self.expect(Tok::On, "after the joined table (on a.k = b.k, or using (k))")?;
-                let cond = self.expr(0)?;
-                let mut pairs = Vec::new();
-                flatten_equalities(cond, &mut pairs)?;
-                pairs
-            };
-            let end = self.toks[self.pos.saturating_sub(1)].span.end;
-            joins.push(Join { kind, source, alias, on, span: Span::new(start, end) });
-        }
+                    Tok::Left => {
+                        self.next();
+                        self.eat(&Tok::Outer);
+                        JoinKind::Left
+                    }
+                    _ => break,
+                };
+                self.expect(Tok::Join, "after the join kind")?;
+                let source = if let Tok::LParen = self.peek() {
+                    let open = self.next().span;
+                    let sub = Box::new(self.query()?);
+                    let close = self.expect(Tok::RParen, "to close the joined subquery")?;
+                    JoinSource::Subquery(sub, Span::new(open.start, close.end))
+                } else {
+                    JoinSource::Table(self.ident("as the joined table name")?.0)
+                };
+                let alias = self.table_alias()?;
+                let on = if self.eat(&Tok::Using) {
+                    self.expect(Tok::LParen, "after 'using'")?;
+                    let mut cols = Vec::new();
+                    loop {
+                        let (name, sp) = self.ident("as a column name in using (…)")?;
+                        cols.push((Expr::Column(name.clone(), sp), Expr::Column(name, sp)));
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(Tok::RParen, "to close using (…)")?;
+                    cols
+                } else {
+                    self.expect(Tok::On, "after the joined table (on a.k = b.k, or using (k))")?;
+                    let cond = self.expr(0)?;
+                    let mut pairs = Vec::new();
+                    flatten_equalities(cond, &mut pairs)?;
+                    pairs
+                };
+                let end = self.toks[self.pos.saturating_sub(1)].span.end;
+                joins.push(Join { kind, source, alias, on, span: Span::new(start, end) });
+            }
+            (from, from_span, from_alias, from_subquery, joins)
+        };
 
         let filter = if self.eat(&Tok::Where) { Some(self.expr(0)?) } else { None };
 
@@ -186,6 +218,19 @@ impl Parser {
             group_by.push(self.expr(0)?);
             while self.eat(&Tok::Comma) {
                 group_by.push(self.expr(0)?);
+            }
+        }
+        // SELECT DISTINCT: one row per distinct select list, which is GROUP
+        // BY the select list; with aggregates and no GROUP BY there is one
+        // row already
+        if distinct {
+            let aggregated = select.iter().any(|i| has_aggregate(&i.expr));
+            if !group_by.is_empty() {
+                return Err(Diagnostic::new("DISTINCT together with GROUP BY is not supported", distinct_span)
+                    .with_hint("group by the columns you select instead"));
+            }
+            if !aggregated {
+                group_by = select.iter().map(|i| i.expr.clone()).collect();
             }
         }
 
@@ -201,7 +246,20 @@ impl Parser {
                     self.eat(&Tok::Asc);
                     SortDir::Asc
                 };
-                order_by.push(OrderItem { expr, dir });
+                // NULLS FIRST / LAST: NULLs sort as the smallest value, so
+                // only ASC NULLS LAST and DESC NULLS FIRST change the order
+                let mut nulls_flipped = false;
+                if matches!(self.peek(), Tok::Ident(w) if w == "nulls") {
+                    self.next();
+                    let (w, sp) = self.ident("after 'nulls'")?;
+                    let first = match w.as_str() {
+                        "first" => true,
+                        "last" => false,
+                        _ => return Err(Diagnostic::new("expected 'first' or 'last' after 'nulls'", sp)),
+                    };
+                    nulls_flipped = first == (dir == SortDir::Desc);
+                }
+                order_by.push(OrderItem { expr, dir, nulls_flipped });
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
@@ -233,6 +291,8 @@ impl Parser {
             limit,
             offset,
             tail,
+            no_from,
+            dq: self.dq.clone(),
         })
     }
 
@@ -310,10 +370,13 @@ impl Parser {
                 Tok::Star | Tok::Slash | Tok::Percent if BP_MUL >= min_bp => (BP_MUL, false),
                 // idiom sugar operates at comparison precedence
                 Tok::In | Tok::Is | Tok::Between | Tok::Like if BP_CMP >= min_bp => (BP_CMP, false),
+                // GLOB is a word only here, so it stays a usable name
+                Tok::Ident(w) if w == "glob" && BP_CMP >= min_bp => (BP_CMP, false),
                 Tok::Not if BP_CMP >= min_bp => {
-                    // `x NOT IN …`, `x NOT LIKE …`, `x NOT BETWEEN …`
+                    // `x NOT IN …`, `x NOT LIKE …`, `x NOT BETWEEN …`, `x NOT GLOB …`
                     match &self.toks.get(self.pos + 1).map(|t| t.tok.clone()) {
                         Some(Tok::In) | Some(Tok::Like) | Some(Tok::Between) => (BP_CMP, true),
+                        Some(Tok::Ident(w)) if w == "glob" => (BP_CMP, true),
                         _ => break,
                     }
                 }
@@ -416,8 +479,20 @@ impl Parser {
             }
             Tok::Like => {
                 let pat = self.expr(BP_CMP + 1)?;
+                // `x like p escape e`: the binder folds e into the pattern
+                if matches!(self.peek(), Tok::Ident(w) if w == "escape") {
+                    self.next();
+                    let esc = self.expr(BP_CMP + 1)?;
+                    let span = lhs.span().to(esc.span());
+                    return Ok(wrap_not(Expr::call("like", vec![lhs, pat, esc], span)));
+                }
                 let span = lhs.span().to(pat.span());
                 Ok(wrap_not(Expr::call("like", vec![lhs, pat], span)))
+            }
+            Tok::Ident(w) if w == "glob" => {
+                let pat = self.expr(BP_CMP + 1)?;
+                let span = lhs.span().to(pat.span());
+                Ok(wrap_not(Expr::call("glob", vec![lhs, pat], span)))
             }
             Tok::Between => {
                 // the middle operand parses above AND so `between a and b` terminates
@@ -514,6 +589,8 @@ impl Parser {
                 }
             }
             Tok::QuotedIdent(name) => Ok(Expr::Column(name, t.span)),
+            Tok::Param(_) => Err(Diagnostic::new("this parameter has no value", t.span)
+                .with_hint("pass parameters with the query: params: { name: value } or [first, second, …]")),
             other => Err(Diagnostic::new(
                 format!("expected an expression, found {}", describe(&other)),
                 t.span,
@@ -577,7 +654,9 @@ impl Parser {
         let (ty, ty_span) = self.ident("as the cast target type")?;
         let fname = match ty.as_str() {
             "int" | "integer" | "bigint" | "smallint" => "int",
-            "float" | "double" | "real" | "numeric" | "decimal" => "float",
+            "float" | "double" | "real" => "float",
+            // SQLite: a whole number stays an integer
+            "numeric" | "decimal" => "numeric",
             "text" | "varchar" | "string" | "char" => "text",
             other => {
                 return Err(Diagnostic::new(
@@ -598,6 +677,7 @@ fn describe(t: &Tok) -> String {
         Tok::Str(s) => format!("the string '{s}'"),
         Tok::Ident(s) => format!("'{s}'"),
         Tok::QuotedIdent(s) => format!("\"{s}\""),
+        Tok::Param(s) => format!("the parameter '{s}'"),
         Tok::Eof => "the end of the query".into(),
         Tok::LParen => "'('".into(),
         Tok::RParen => "')'".into(),
@@ -637,5 +717,19 @@ fn flatten_equalities(e: Expr, out: &mut Vec<(Expr, Expr)>) -> Result<(), Diagno
             other.span(),
         )
         .with_hint("filters on the joined table belong in WHERE")),
+    }
+}
+
+/// An aggregate call anywhere in the expression (not inside a subquery).
+fn has_aggregate(e: &Expr) -> bool {
+    match e {
+        Expr::Call { name, args, .. } => {
+            super::binder::FUNCS.iter().any(|f| f.name == name && f.kind == super::binder::FuncKind::Aggregate)
+                || args.iter().any(has_aggregate)
+        }
+        Expr::Unary { expr, .. } => has_aggregate(expr),
+        Expr::Binary { lhs, rhs, .. } => has_aggregate(lhs) || has_aggregate(rhs),
+        Expr::Row(items, _) => items.iter().any(has_aggregate),
+        _ => false,
     }
 }

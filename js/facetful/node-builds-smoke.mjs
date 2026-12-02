@@ -58,6 +58,13 @@ for (const build of ["lite", "sql", "full"]) {
   if (page.rowCount !== 5) fail(`${build}: a handle's page gave ${page.rowCount} rows`);
   await h.close();
   const want = await count(db, "select count(*) as n from t where capacity > 290");
+  // SQL written for SQLite runs in every build: parameters, text compared
+  // with numbers, rowid, glob, like … escape, and a filtering FROM subquery
+  const sqlite = await db.query(
+    "select count(*) as n from (select rowid, * from t where capacity > :min) where country glob ? and country like :pat escape '\\' and rowid > 0",
+    { table: "t", params: { min: "290", 1: "country_*", pat: "country\\_%" } },
+  );
+  if (sqlite.column("n")[0] !== want) fail(`${build}: the SQLite-shaped query counts ${sqlite.column("n")[0]}, not ${want}`);
 
   if (build === "lite") {
     await refuses("lite: a join", db.query(join, { table: "t" }), "not in this build (lite): use the sql or full build");

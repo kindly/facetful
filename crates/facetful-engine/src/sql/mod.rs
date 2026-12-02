@@ -11,6 +11,40 @@ pub mod span;
 
 pub use parser::{parse_expr, parse_query};
 
+/// The statement with each parameter (`:name`, `@name`, `$name`, `?NNN`,
+/// `?`) replaced by the SQL literal its name maps to in `values` (bare `?`s
+/// are numbered from 1). The literal is SQL text the caller formats —
+/// `'it''s'`, `42`, `(-1.5)`, `null` — so a parameter is exactly the literal
+/// written in its place: it types, folds and caches like one.
+pub fn bind_params(src: &str, values: &[(&str, &str)]) -> Result<String, Diagnostic> {
+    let toks = lexer::lex(src)?;
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    for t in &toks {
+        if let lexer::Tok::Param(name) = &t.tok {
+            let Some((_, lit)) = values.iter().find(|(n, _)| n == name) else {
+                return Err(Diagnostic::new(format!("no value for the parameter '{}'", &src[t.span.start..t.span.end]), t.span));
+            };
+            // one literal and nothing else: a value never becomes SQL
+            let lit_toks = lexer::lex(lit).map(|v| v.into_iter().map(|t| t.tok).collect::<Vec<_>>());
+            use lexer::Tok as T;
+            let one_literal = match lit_toks.as_deref() {
+                Ok([T::Number(..) | T::Str(_) | T::Null, T::Eof]) => true,
+                Ok([T::LParen, T::Minus, T::Number(..), T::RParen, T::Eof]) => true,
+                _ => false,
+            };
+            if !one_literal {
+                return Err(Diagnostic::new(format!("the value of '{name}' is not one SQL literal"), t.span));
+            }
+            out.push_str(&src[at..t.span.start]);
+            out.push_str(lit);
+            at = t.span.end;
+        }
+    }
+    out.push_str(&src[at..]);
+    Ok(out)
+}
+
 use crate::format::read::ReadAt;
 use crate::Table;
 
@@ -94,7 +128,7 @@ pub fn run_batch_with<S: ReadAt>(
     let mut bound: Vec<(usize, binder::BoundQuery, span::Span)> = Vec::new();
     for (i, src) in srcs.iter().enumerate() {
         let q = match parse_query(src) {
-            Ok(q) => q,
+            Ok(q) => flatten_from(&q).unwrap_or(q),
             Err(d) => {
                 out[i] = Some(Err(d));
                 continue;
@@ -275,6 +309,8 @@ fn resolve<S: ReadAt>(
     scope: &Scope,
     cat: &mut dyn Catalog<S>,
 ) -> Result<(Target, ast::Query), Diagnostic> {
+    let flat = flatten_from(q);
+    let q = flat.as_ref().unwrap_or(q);
     let mut scope: Vec<(String, String)> = scope.to_vec();
     for cte in &q.with {
         let key = derive(table, &cte.query, cte.body_span, src, &scope, cat)?;
@@ -1222,6 +1258,104 @@ fn strip_own_alias(q: &ast::Query) -> Option<ast::Query> {
     }
     rq.filter.iter_mut().chain(rq.group_by.iter_mut()).chain(rq.order_by.iter_mut().map(|o| &mut o.expr)).for_each(|e| strip(e, &own));
     Some(rq)
+}
+
+/// `select … from (select <columns> from t where …) [alias] …` as one query
+/// over t: the subquery's WHERE joins the outer one, so nothing is
+/// materialized and each condition stays a mask of t (what Datasette's facet
+/// and count queries over a filtered table need). Only for a subquery that
+/// is a plain filter: its own columns or `*`, no grouping, joins, CTEs,
+/// LIMIT or OFFSET. Its ORDER BY carries over when the outer query is a
+/// plain select of its own. None when it does not apply.
+fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
+    use ast::Expr;
+    let sub = q.from_subquery.as_deref()?;
+    let nested = flatten_from(sub);
+    let sub = nested.as_ref().unwrap_or(sub);
+    let stripped = strip_own_alias(sub);
+    let sub = stripped.as_ref().unwrap_or(sub);
+    if !sub.with.is_empty() || !sub.joins.is_empty() || sub.from_subquery.is_some() || !sub.group_by.is_empty()
+        || sub.limit.is_some() || sub.offset.is_some() || !q.joins.is_empty()
+    {
+        return None;
+    }
+    // the subquery's columns: `*`, or names as they are (no renames, no expressions)
+    let mut names: Vec<String> = Vec::new();
+    let mut star = false;
+    for item in &sub.select {
+        match &item.expr {
+            Expr::Star(_) => star = true,
+            Expr::Column(n, _) if !n.contains('.') && item.alias.as_ref().is_none_or(|a| a == n) => names.push(n.clone()),
+            _ => return None,
+        }
+    }
+    let mut inner_names = Vec::new();
+    sub.filter.iter().chain(sub.order_by.iter().map(|o| &o.expr)).for_each(|e| collect_names(e, &mut inner_names));
+    if inner_names.iter().any(|n| n.contains('.')) {
+        return None;
+    }
+    // everything the outer query names must be one of those columns (or
+    // its own select alias), as the alias qualifies it or bare
+    let outer_alias = (!q.from.is_empty()).then(|| q.from.clone());
+    let own: Vec<&str> = q.select.iter().filter_map(|s| s.alias.as_deref()).collect();
+    let mut outer_names = Vec::new();
+    for e in q.select.iter().map(|s| &s.expr).chain(q.filter.iter()).chain(q.group_by.iter()).chain(q.order_by.iter().map(|o| &o.expr)) {
+        collect_names(e, &mut outer_names);
+    }
+    for n in &outer_names {
+        let col = match split_qualified(n) {
+            (Some(a), c) if Some(a) == outer_alias.as_deref() => c,
+            (Some(_), _) => return None,
+            (None, c) => c,
+        };
+        // a "double-quoted" name that is no column is a string (SQLite)
+        if !star && !names.iter().any(|x| x == col) && !own.contains(&col) && !q.dq.iter().any(|(_, s)| s == col) {
+            return None;
+        }
+    }
+    let mut out = q.clone();
+    // the outer `*` is the subquery's columns
+    if !star || sub.select.len() > 1 {
+        out.select = q
+            .select
+            .iter()
+            .flat_map(|s| match s.expr {
+                Expr::Star(_) => sub.select.clone(),
+                _ => vec![s.clone()],
+            })
+            .collect();
+    }
+    out.from = sub.from.clone();
+    out.from_span = sub.from_span;
+    out.from_alias = outer_alias;
+    out.from_subquery = None;
+    out.filter = match (sub.filter.clone(), q.filter.clone()) {
+        (Some(a), Some(b)) => Some(Expr::Binary { op: ast::BinOp::And, lhs: Box::new(a), rhs: Box::new(b), span: q.span }),
+        (a, b) => a.or(b),
+    };
+    let aggregates = q.select.iter().any(|s| {
+        let mut calls = false;
+        fn walk(e: &Expr, hit: &mut bool) {
+            match e {
+                Expr::Call { name, args, .. } => {
+                    *hit |= binder::FUNCS.iter().any(|f| f.name == name && f.kind == binder::FuncKind::Aggregate);
+                    args.iter().for_each(|a| walk(a, hit));
+                }
+                Expr::Unary { expr, .. } => walk(expr, hit),
+                Expr::Binary { lhs, rhs, .. } => {
+                    walk(lhs, hit);
+                    walk(rhs, hit);
+                }
+                _ => {}
+            }
+        }
+        walk(&s.expr, &mut calls);
+        calls
+    });
+    if q.order_by.is_empty() && q.group_by.is_empty() && !aggregates {
+        out.order_by = sub.order_by.clone();
+    }
+    Some(out)
 }
 
 fn split_qualified(name: &str) -> (Option<&str>, &str) {

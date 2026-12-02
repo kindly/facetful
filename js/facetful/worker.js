@@ -467,7 +467,7 @@ self.onmessage = async (e) => {
       const src = e.data.table ? tables.get(e.data.table) : lastTable;
       if (!src) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
       const t0 = performance.now();
-      const img = engine.materialize(src, e.data.sql);
+      const img = engine.materialize(src, engine.bind(e.data.sql, e.data.params));
       let bytes = 0;
       if (e.data.persist) {
         const image = engine.imageBytes(img);
@@ -594,10 +594,11 @@ self.onmessage = async (e) => {
         throw new Error(`${handles.size} result handles are open and maxHandles is ${maxHandles}: close() one before preparing another. Open:${open}`);
       }
       const t0 = performance.now();
-      const { handle: h, rows, columns, kind } = engine.prepare(table, e.data.sql);
+      const sql = engine.bind(e.data.sql, e.data.params);
+      const { handle: h, rows, columns, kind } = engine.prepare(table, sql);
       const elapsedMs = performance.now() - t0;
       const handle = nextHandle++;
-      handles.set(handle, { h, sql: e.data.sql });
+      handles.set(handle, { h, sql });
       reply({ ok: true, handle, rows, columns, kind, elapsedMs });
     } else if (cmd === "page") {
       const { h } = useHandle(e.data.handle);
@@ -621,7 +622,7 @@ self.onmessage = async (e) => {
       const handle = e.data.table ? tables.get(e.data.table) : lastTable;
       if (!handle) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
       const t0 = performance.now();
-      const results = engine.queryBatch(handle, e.data.sqls, { dictText: e.data.dictText ?? false });
+      const results = engine.queryBatch(handle, e.data.sqls.map((s) => engine.bind(s, e.data.params)), { dictText: e.data.dictText ?? false });
       // the batch's time on every result: the statements run interleaved,
       // so there is no per-statement time (index.d.ts says not to sum them)
       const elapsedMs = performance.now() - t0;
@@ -631,7 +632,7 @@ self.onmessage = async (e) => {
       const handle = e.data.table ? tables.get(e.data.table) : lastTable;
       if (!handle) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
       const t0 = performance.now();
-      const result = engine.query(handle, e.data.sql, { dictText: e.data.dictText ?? false });
+      const result = engine.query(handle, engine.bind(e.data.sql, e.data.params), { dictText: e.data.dictText ?? false });
       result.elapsedMs = performance.now() - t0;
       reply({ ok: true, result }, transferables(result));
     } else {

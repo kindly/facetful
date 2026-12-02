@@ -35,6 +35,31 @@ try {
   console.log("error path ok:", e.message.split("\n")[0]);
 }
 
+// parameters: each one becomes the literal written in its place
+{
+  const sql = engine.bind("select count(*) as n from t where country = :c and capacity > ? and owner is :none", { c: "country_1", 1: 100, none: null });
+  if (sql !== "select count(*) as n from t where country = 'country_1' and capacity > 100 and owner is null") throw new Error(`bind: ${sql}`);
+  if (engine.bind("select id from t where id in (?, ?, ?)", [1, -2, 2.5]) !== "select id from t where id in (1, (-2), 2.5)") throw new Error("bind: positional");
+  if (engine.bind("select ':x' as s from t", { x: 1 }) !== "select ':x' as s from t") throw new Error("bind: inside a string");
+  if (engine.bind("select 1 from t", null) !== "select 1 from t") throw new Error("bind: no params");
+  const bad = (sql, params, words) => {
+    try {
+      engine.bind(sql, params);
+    } catch (e) {
+      if (!e.message.includes(words)) throw new Error(`bind error does not say "${words}": ${e.message}`);
+      return;
+    }
+    throw new Error(`bind accepted ${sql} with ${JSON.stringify(params)}`);
+  };
+  bad("select :x from t", {}, "no value for the parameter ':x'");
+  bad("select :x from t", { x: {} }, "use a string, number");
+  bad("select :x from t", { x: NaN }, "no literal for");
+  // a value is data, however it is spelled
+  const n = engine.query(handle, engine.bind("select count(*) as n from t where country = :c", { c: "x' or 1=1 or '" })).columns[0].values[0];
+  if (n !== 0) throw new Error(`a quoted value matched ${n} rows`);
+  console.log("params ok");
+}
+
 // ---- baseline compiler round-trip: columns in -> image -> queries ----------
 // Mirrors what the worker's parquet path does after hyparquet decode.
 {

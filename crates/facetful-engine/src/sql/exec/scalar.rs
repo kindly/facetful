@@ -50,11 +50,11 @@ pub(super) fn temporal_fn(name: &str, aty: Ty, args: &[Val]) -> Val {
             })
         }
         "date" => match x {
-            Val::Text(s) => time::parse_date(s).map(Val::Int).unwrap_or(Val::Null),
+            Val::Text(s) => crate::sql::binder::parse_when(s).map(|ms| Val::Int(ms.div_euclid(time::MS_PER_DAY))).unwrap_or(Val::Null),
             _ => days_of(x).map(Val::Int).unwrap_or(Val::Null),
         },
         "timestamp" => match x {
-            Val::Text(s) => time::parse_timestamp(s).map(Val::Int).unwrap_or(Val::Null),
+            Val::Text(s) => crate::sql::binder::parse_when(s).map(Val::Int).unwrap_or(Val::Null),
             _ => ms_of(x).map(Val::Int).unwrap_or(Val::Null),
         },
         "strftime" => {
@@ -182,6 +182,12 @@ pub(super) fn scalar_fn(name: &str, mut args: Vec<Val>) -> Val {
                     && x.cmp_sql(&hi) != core::cmp::Ordering::Greater,
             )
         }
+        "glob" => match (&args[0], &args[1]) {
+            (Val::Text(s), Val::Text(p)) => {
+                Val::Bool(super::eval::glob_match(&p.chars().collect::<Vec<_>>(), &s.chars().collect::<Vec<_>>()))
+            }
+            _ => Val::Null,
+        },
         "like" => match (&args[0], &args[1]) {
             (Val::Text(s), Val::Text(p)) => Val::Bool(like_match(p, s)),
             _ => Val::Null,
@@ -263,7 +269,8 @@ pub(super) fn scalar_fn(name: &str, mut args: Vec<Val>) -> Val {
         "int" => match &args[0] {
             Val::Int(i) => Val::Int(*i),
             Val::Float(f) => Val::Int(*f as i64),
-            Val::Text(s) => s.trim().parse::<i64>().map(Val::Int).unwrap_or(Val::Null),
+            // SQLite: '2.7' is 2
+            Val::Text(s) => s.trim().parse::<i64>().ok().or_else(|| s.trim().parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64)).map(Val::Int).unwrap_or(Val::Null),
             Val::Bool(b) => Val::Int(*b as i64),
             Val::Null => Val::Null,
         },

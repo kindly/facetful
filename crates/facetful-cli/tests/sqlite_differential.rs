@@ -52,6 +52,38 @@ const QUERIES: &[&str] = &[
     "select count(*) as n from t where id in (0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60)",
     "select count(*) as n from t where id not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, null)",
     "select fuel, count(*) as n from t where country in ('country_0', 'country_2', 'country_4', 'country_6', 'country_8', 'country_10', 'country_12', 'country_14', 'country_16', 'country_18', 'country_20', 'country_22', 'country_24', 'country_26', 'country_28', 'country_30', 'country_32', 'country_34', 'country_36', 'country_38') group by fuel order by fuel",
+    // SQL written for SQLite: affinity at comparisons, rowid, glob, like …
+    // escape, typeof, nulls first, casts, a filtering FROM subquery
+    "select count(*) as n from t where capacity > '250'",
+    "select count(*) as n from t where id = '12' or id in ('13', 14, 'x')",
+    "select count(*) as n from t where year = 2020 or year > 2010",
+    "select count(*) as n from t where capacity < 'abc'",
+    "select count(*) as n from t where not (capacity = 'abc')",
+    "select count(*) as n from t where capacity between '100' and 'zzz'",
+    "select count(*) as n from t where country glob 'country_1*' and fuel not glob '*[0-3]'",
+    "select count(*) as n from t where country like 'country\\_1%' escape '\\'",
+    "select rowid, id from t where rowid between 1000 and 1004 order by rowid",
+    "select typeof(id) as a, typeof(capacity) as b, typeof(country) as c from t where capacity is null limit 1",
+    "select id, capacity from t order by capacity desc nulls first, id limit 3",
+    "select id, capacity from t order by capacity nulls last, id limit 3 offset 199995",
+    "select country as value, count(*) as count from (select * from t where capacity > 200) \
+     where country is not null group by country order by count desc, value limit 5",
+    "select count(*) as n from (select rowid, country, fuel from t where fuel = 'fuel_1') where country like '%1%'",
+    "select cast('12.7' as integer) as a, cast('3' as numeric) as b, char(72, 105) as c from t limit 1",
+    // Datasette's spellings: [names], `names`, a trailing ;, no FROM,
+    // constants beside aggregates ("text" as a string is in the engine's
+    // sqlite_compat tests: this sqlite3 is built without that fallback)
+    "select [country], `fuel`, count(*) as n from [t] where [capacity] > 250 group by [country], `fuel` order by n desc, [country], fuel limit 5;",
+    "select 1 as a, 'x' || 'y' as b, 2 * 3 as c",
+    "select 'all' as k, count(*) as n, 1 + 1 as two from t",
+    // SELECT DISTINCT, and select aliases in WHERE (Datasette's facet suggestions)
+    "select distinct status from t order by status",
+    "select distinct country, fuel from t where capacity > 290 order by country, fuel limit 20",
+    "select count(*) as n from (select distinct country, status from t where capacity > 100)",
+    "select distinct typeof(capacity) as ty from t order by ty",
+    "select fuel as value, count(*) as n from (select country, fuel, capacity from t) \
+     where value is not null group by value order by n desc, value limit 31",
+    "select capacity * 2 as c2, id from t where c2 > 595 order by c2 desc, id",
     // JOINs: a cached materialization here, a hash join in SQLite — same answers
     "select t.country, d.country_rows, count(*) as n, sum(t.capacity) as mw \
      from t left join dim d on t.country = d.country \

@@ -138,7 +138,8 @@ function cell(c, i) {
 function printResult(r, ms) {
   const rows = [];
   for (let i = 0; i < r.rowCount; i++) rows.push(r.columns.map((c) => cell(c, i)));
-  const widths = r.columns.map((c, j) => Math.max(c.name.length, ...rows.map((row) => row[j].length)));
+  // a loop, not Math.max(...rows): spreading 100K+ rows overflows the stack
+  const widths = r.columns.map((c, j) => rows.reduce((w, row) => Math.max(w, row[j].length), c.name.length));
   const line = (cells) => cells.map((s, j) => s.padEnd(widths[j])).join("  ");
   console.log(line(r.columns.map((c) => c.name)));
   console.log(widths.map((w) => "-".repeat(w)).join("  "));

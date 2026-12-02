@@ -10,12 +10,13 @@ const KINDS = { 1: "int", 2: "float", 3: "bool", 4: "text", 5: "date", 6: "times
 // Re-interpret as unsigned before building any view over memory.
 const u32 = (n) => n >>> 0;
 
-// The wasm module declares two imports. env.opfs_read(fileId, offset, len,
+// The wasm module declares three imports. env.opfs_read(fileId, offset, len,
 // destPtr) -> bytes read: the browser worker supplies a real implementation
 // over OPFS sync access handles; environments without OPFS (Node smoke test)
 // get a stub that fails any read (memory-backed tables never call it).
 // env.udf_call(id, argc, argsPtr, outPtr, len) evaluates a registered
 // user-defined function over whole lanes (see Engine.registerFunction).
+// env.now_ms() is the clock SQL's 'now' reads.
 export async function instantiate(wasmBytes, opfsRead) {
   let engine = null;
   const env = {
@@ -25,6 +26,7 @@ export async function instantiate(wasmBytes, opfsRead) {
       return opfsRead(fileId, offset, new Uint8Array(engine.mem(), u32(destPtr), u32(len)));
     },
     udf_call: (id, argc, argsPtr, outPtr, len) => engine._udfCall(id, argc, u32(argsPtr), u32(outPtr), len),
+    now_ms: () => Date.now(),
   };
   const { instance } = await WebAssembly.instantiate(wasmBytes, { env });
   engine = new Engine(instance.exports);
@@ -38,6 +40,21 @@ const ANY = 6;
 const KIND_NAMES = Object.keys(KIND);
 // descriptor words: see facetful-wasm `WasmHost`
 const D_KIND = 0, D_LEN = 1, D_FLAGS = 2, D_DATA = 3, D_AUX = 4, D_VALID = 5, D_BYTES = 6, D_ERR = 7, D_WORDS = 8;
+
+/** One parameter value as the SQL literal written in its place. */
+function sqlLiteral(name, v) {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "boolean") return v ? "1" : "0";
+  if (typeof v === "bigint") return v < 0n ? `(${v})` : String(v);
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new Error(`params: '${name}' is ${v}, which SQL has no literal for`);
+    const s = String(v);
+    return v < 0 || Object.is(v, -0) ? `(-${s.replace(/^-/, "")})` : s;
+  }
+  if (v instanceof Date) v = v.toISOString();
+  if (typeof v === "string") return `'${v.replaceAll("'", "''")}'`;
+  throw new Error(`params: '${name}' is ${typeof v}: use a string, number, bigint, boolean, null or Date`);
+}
 
 export class Engine {
   constructor(exports) {
@@ -812,6 +829,30 @@ export class Engine {
   }
 
   /** A string's UTF-8 bytes in wasm memory: [pointer, length] (dealloc after). */
+  /** `sql` with its parameters replaced by `params` as SQL literals:
+   *  an object for named ones (`:name`, `@name`, `$name`), an array for
+   *  `?` / `?NNN` (from 1). Values: string, number, bigint, boolean (1/0),
+   *  null, Date (ISO text). Unchanged when `params` is null. */
+  bind(sql, params) {
+    if (params == null) return sql;
+    if (typeof params !== "object") throw new Error(`params: expected an object or an array, got ${typeof params}`);
+    const entries = Array.isArray(params) ? params.map((v, i) => [String(i + 1), v]) : Object.entries(params);
+    const parts = [];
+    for (const [name, v] of entries) parts.push(String(name).replace(/^[:@$?]/, ""), sqlLiteral(name, v));
+    const [sp, sn] = this._put(sql);
+    const [vp, vn] = this._put(parts.join("\0"));
+    const r = this.w.sql_bind(sp, sn, vp, vn) >>> 0;
+    this.w.dealloc(sp, sn);
+    this.w.dealloc(vp, vn);
+    const len = r & 0x7fffffff;
+    const out = u32(this.w.alloc(Math.max(len, 1)));
+    this.w.sql_bind_copy(out);
+    const text = this.dec.decode(new Uint8Array(this.mem(), out, len).slice());
+    this.w.dealloc(out, Math.max(len, 1));
+    if (r & 0x80000000) throw new QueryError(text);
+    return text;
+  }
+
   _put(text) {
     const bytes = this.enc.encode(text);
     const p = u32(this.w.alloc(bytes.byteLength));

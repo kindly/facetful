@@ -10,7 +10,7 @@ use facetful_engine::format::FormatError;
 use facetful_engine::Table;
 use std::mem;
 
-// The module's ONE import: a synchronous positional read served by the JS
+// The module's imports. The first: a synchronous positional read served by the JS
 // worker over an OPFS sync access handle. Offset travels as f64 (exact to
 // 2^53) to keep BigInt out of the boundary.
 #[cfg(target_arch = "wasm32")]
@@ -23,6 +23,19 @@ extern "C" {
     /// `WasmHost`). Returns 0, or -n with an n-byte error message the JS side
     /// allocated (its pointer in the out descriptor's ERR field).
     fn udf_call(id: u32, argc: u32, args: *const u32, out: *mut u32, len: u32) -> i32;
+    /// Date.now(): what SQL's 'now' means
+    fn now_ms() -> f64;
+}
+
+/// The engine's clock is the page's.
+fn clock() -> i64 {
+    unsafe { now_ms() as i64 }
+}
+
+/// Natively, the system clock.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
 }
 
 /// Native builds (tests, CLI linkage) never call these; stubs keep them linking.
@@ -1031,6 +1044,40 @@ fn columnize(mut r: QueryResult, keep_dict: bool, encode: bool) -> Outcome {
     Outcome::Ok { cols, rows, scanned: 0, total: 0 }
 }
 
+/// The last `sql_bind` result: the statement, or the rendered error.
+static mut BOUND: String = String::new();
+
+/// Replace the parameters of the statement at `sql_ptr` with literals:
+/// `vals_ptr..vals_len` holds name, NUL, SQL literal, NUL, … Returns the
+/// result's byte length, with the top bit set when it is an error message;
+/// `sql_bind_copy` copies it out.
+#[no_mangle]
+pub extern "C" fn sql_bind(sql_ptr: *const u8, sql_len: usize, vals_ptr: *const u8, vals_len: usize) -> u32 {
+    let sql = unsafe { core::slice::from_raw_parts(sql_ptr, sql_len) };
+    let vals = unsafe { core::slice::from_raw_parts(vals_ptr, vals_len) };
+    let (out, err) = match (core::str::from_utf8(sql), core::str::from_utf8(vals)) {
+        (Ok(sql), Ok(vals)) => {
+            let parts: Vec<&str> = if vals.is_empty() { Vec::new() } else { vals.split('\0').collect() };
+            let pairs: Vec<(&str, &str)> = parts.chunks(2).map(|c| (c[0], c.get(1).copied().unwrap_or(""))).collect();
+            match facetful_engine::sql::bind_params(sql, &pairs) {
+                Ok(s) => (s, false),
+                Err(d) => (d.render(sql), true),
+            }
+        }
+        _ => ("query is not valid UTF-8".to_string(), true),
+    };
+    let n = out.len() as u32 | if err { 1 << 31 } else { 0 };
+    unsafe { *core::ptr::addr_of_mut!(BOUND) = out };
+    n
+}
+
+/// Copy the last `sql_bind` result into `out` (its length bytes).
+#[no_mangle]
+pub extern "C" fn sql_bind_copy(out: *mut u8) {
+    let s = unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(BOUND)) };
+    unsafe { core::slice::from_raw_parts_mut(out, s.len()) }.copy_from_slice(s.as_bytes());
+}
+
 /// Run SQL against a table handle. Always returns an Outcome handle;
 /// check `outcome_is_err` before reading columns. Dictionary text columns
 /// come expanded to per-row offsets/bytes.
@@ -1046,6 +1093,7 @@ pub extern "C" fn query_run(t: usize, sql_ptr: *const u8, sql_len: usize) -> usi
 /// so the `col_*` getters never grow the memory under a JS view of it.
 #[no_mangle]
 pub extern "C" fn query_run_opts(t: usize, sql_ptr: *const u8, sql_len: usize, flags: u32) -> usize {
+    facetful_engine::set_clock(clock);
     let keep_dict = flags & 1 != 0;
     let encode_text = flags & 2 != 0;
     let t_handle = t;
@@ -1076,6 +1124,7 @@ pub extern "C" fn query_run_opts(t: usize, sql_ptr: *const u8, sql_len: usize, f
 /// caller frees with `outcome_free`), then `batch_free`.
 #[no_mangle]
 pub extern "C" fn query_batch(t: usize, sql_ptr: *const u8, sql_len: usize, flags: u32) -> usize {
+    facetful_engine::set_clock(clock);
     let keep_dict = flags & 1 != 0;
     let encode_text = flags & 2 != 0;
     let t_handle = t;
@@ -1138,6 +1187,7 @@ pub extern "C" fn table_materialize(
     sql_len: usize,
     group_target: u32,
 ) -> usize {
+    facetful_engine::set_clock(clock);
     let t_handle = t;
     let t = unsafe { &mut *(t as *mut T) };
     let sql = unsafe { core::slice::from_raw_parts(sql_ptr, sql_len) };
@@ -1336,6 +1386,7 @@ fn prepared_table(h: &PreparedH) -> Result<&'static mut T, String> {
 
 #[no_mangle]
 pub extern "C" fn prepared_run(t: usize, sql_ptr: *const u8, sql_len: usize) -> usize {
+    facetful_engine::set_clock(clock);
     let table = unsafe { &mut *(t as *mut T) };
     let sql = unsafe { core::slice::from_raw_parts(sql_ptr, sql_len) };
     let out: PreparedOutcome = match core::str::from_utf8(sql) {
