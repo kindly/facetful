@@ -444,9 +444,9 @@ positions. Numbers may use exponents (`1e6`). Quote column names with spaces:
 
 ## SQL written for SQLite
 
-Queries written for SQLite, such as the ones Datasette generates, run as they
-are. All of it is settled when the statement binds, so it costs nothing per
-row and filters keep their cached masks:
+Queries written for SQLite run as they are. All of it is settled when the
+statement binds, so it costs nothing per row and filters keep their cached
+masks:
 
 ```js
 await db.query("select * from t where country = :c and capacity > :min order by rowid limit 101", {
@@ -490,8 +490,14 @@ await db.query("select * from t where country = :c and capacity > :min order by 
 
 Not there: `DISTINCT` together with `GROUP BY`; `json_*` functions other
 than the ready-made `json_extract` and `json_type`, and `json_each` (a table
-function); `PRAGMA`, `sqlite_master` and `EXPLAIN`. Get a table's columns with `db.describe()` instead. A `FROM` name that is no CTE and
-no loaded table reads the query's own table, whatever it is called.
+function); `PRAGMA`, `sqlite_master` and `EXPLAIN`. Get a table's columns
+with `db.describe()` instead.
+
+Table names ignore case, as in SQLite: `from GIP` reads the table loaded as
+`gip`. A `FROM` name that is no CTE and no loaded table reads the query's own
+table, whatever it is called, so `from t` always works. With
+`Facetful.open({ strictTables: true })` such a name is an error instead,
+which catches a misspelt table in SQL that names several.
 
 ## Building the wasm from source
 

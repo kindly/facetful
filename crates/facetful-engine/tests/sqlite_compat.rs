@@ -1,4 +1,4 @@
-//! SQLite compatibility for SQL written for SQLite (Datasette's): parameters,
+//! SQLite compatibility for SQL written for SQLite: parameters,
 //! affinity at comparisons, rowid, LIKE … ESCAPE, GLOB, typeof, NULLS
 //! FIRST/LAST, dates written as text and 'now', and the flattening of a
 //! filtering FROM subquery into the outer query.
@@ -197,7 +197,7 @@ fn a_subquery_that_is_more_than_a_filter_still_materializes() {
     assert!(!t.derived_keys().is_empty());
 }
 
-/// Datasette's spellings: [bracket] and `backtick` names, "double""quotes",
+/// SQLite's spellings: [bracket] and `backtick` names, "double""quotes",
 /// a trailing `;` and a select without FROM. A "double-quoted" name is always
 /// a name: SQLite's fallback to a string is not here.
 #[test]
@@ -221,8 +221,7 @@ fn sqlite_spellings() {
         let Err(d) = run_query(&mut table(), sql) else { panic!("{sql} ran") };
         assert!(d.render(sql).contains("did you mean 'region'"), "{}", d.render(sql));
     }
-    // Datasette's date-facet suggestion (its "????-??-*" written as a string),
-    // which still flattens
+    // a date-facet suggestion over a filtered table, which still flattens
     let sql = "select date(region) from (select region, year from t) where region glob '????-??-*' limit 100;";
     let mut t = table();
     let mut r = run_query(&mut t, sql).unwrap_or_else(|d| panic!("{}", d.render(sql)));
@@ -262,7 +261,7 @@ fn aliases_in_where() {
     assert_eq!(col("select capacity * 2 as c2 from t where c2 > 15 order by c2"), ["16.0", "18.0", "20.0"]);
     // `year` is a column: the alias does not hide it
     assert_eq!(col("select capacity as year from t where year = 2003 order by year"), ["4.0", "9.0"]);
-    // Datasette's facet suggestion, flattened
+    // a facet suggestion over a filtered table, flattened
     let sql = "select region as value, count(*) as n from (select region, capacity, year from t) where value is not null group by value limit 31";
     let mut t = table();
     let mut r = run_query(&mut t, sql).unwrap_or_else(|d| panic!("{}", d.render(sql)));
@@ -275,7 +274,7 @@ fn aliases_in_where() {
 }
 
 /// SQLite matches column names whatever their case, quoted or not, and the
-/// output takes the table's spelling (Datasette writes `select Type` bare).
+/// output takes the table's spelling (`select type` reads column `Type`).
 #[test]
 fn column_names_ignore_case() {
     let csv = "Type,Country/area,Capacity (MW),kind,KIND\ncoal,India,10,a,x\nwind,Chile,2.5,b,y\ncoal,Chile,4,a,z\n";

@@ -21,7 +21,7 @@ export class Facetful {
    * `loadUrl` and `attach` start their download straight away, so the
    * image arrives while the wasm is still being fetched and compiled.
    */
-  static start({ build = "full", wasmUrl, workerUrl, hyparquetUrl, udfs = true, maxHandles } = {}) {
+  static start({ build = "full", wasmUrl, workerUrl, hyparquetUrl, udfs = true, maxHandles, strictTables = false } = {}) {
     // each build a literal `new URL(...)`, so bundlers copy all three and
     // a page downloads only the one it asks for
     if (!wasmUrl) {
@@ -40,7 +40,7 @@ export class Facetful {
     /** the build loaded, "full", "sql" or "lite": undefined until `ready` */
     db.build = undefined;
     db.ready = db
-      ._call({ cmd: "init", wasmUrl: String(wasmUrl), hyparquetUrl, udfs, maxHandles })
+      ._call({ cmd: "init", wasmUrl: String(wasmUrl), hyparquetUrl, udfs, maxHandles, strictTables })
       .then(({ build: loaded }) => {
         db.build = loaded;
         return db;

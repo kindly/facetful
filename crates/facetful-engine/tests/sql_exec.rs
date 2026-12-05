@@ -1147,8 +1147,8 @@ fn cached_conjuncts_skip_groups_they_empty() {
 }
 
 /// date() of a date and timestamp() of a timestamp are the value itself
-/// (Datasette's date facet groups by date(column)); date() of a timestamp
-/// still truncates.
+/// (a date facet groups by date(column)); date() of a timestamp still
+/// truncates.
 #[test]
 fn date_of_a_date_is_the_date() {
     let by_fn = tq("select date(d) as v, count(*) as c from t where date(d) is not null group by date(d) order by c desc, v");

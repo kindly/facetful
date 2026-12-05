@@ -28,6 +28,9 @@ export interface OpenOptions {
   /** how many `prepare` results may be open at once (default 5): when that
    *  many are, `prepare` rejects until one is closed */
   maxHandles?: number;
+  /** a FROM or JOIN name that is no CTE and no loaded table is an error
+   *  (default false: it reads the queried table, whatever it is called) */
+  strictTables?: boolean;
 }
 
 export interface QueryStats {

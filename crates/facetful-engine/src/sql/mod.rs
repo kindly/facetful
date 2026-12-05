@@ -60,6 +60,13 @@ pub trait Catalog<S: ReadAt> {
     fn is_self(&self, _name: &str) -> bool {
         false
     }
+    /// Whether the query's own table is in the catalog under a name. Then
+    /// every FROM and JOIN name must be a CTE or a catalog table, and any
+    /// other name is an error; otherwise an unknown name is taken to be
+    /// another spelling of the query's own table.
+    fn names_self(&self) -> bool {
+        false
+    }
 }
 
 /// No other tables.
@@ -134,7 +141,7 @@ pub fn run_batch_with<S: ReadAt>(
                 continue;
             }
         };
-        let base = q.with.is_empty() && q.from_subquery.is_none() && q.joins.is_empty() && resolve_name(&q.from, &[], cat) == Target::Base;
+        let base = q.with.is_empty() && q.from_subquery.is_none() && q.joins.is_empty() && resolve_name(&q.from, &[], cat) == Some(Target::Base);
         // an IN that becomes a value set leaves a plain single-table query,
         // which fuses like any other; one that needs a join runs alone
         let q = if base && q.filter.as_ref().is_some_and(has_in) {
@@ -318,7 +325,7 @@ fn resolve<S: ReadAt>(
     }
     let target = match &q.from_subquery {
         Some(sub) => Target::Derived(derive(table, sub, q.from_span, src, &scope, cat)?),
-        None => resolve_name(&q.from, &scope, cat),
+        None => resolve_name(&q.from, &scope, cat).ok_or_else(|| unknown_table(&q.from, q.from_span))?,
     };
     // `IN (select …)` in WHERE becomes a synthetic LEFT JOIN + IS [NOT] NULL
     let expanded = expand_in_subqueries(table, q, src, &mut scope, cat)?;
@@ -511,14 +518,24 @@ impl Prepared {
 
 /// A FROM / JOIN name: a CTE in scope first, then another loaded table, else
 /// the query's own table (whatever it is called).
-fn resolve_name<S: ReadAt>(name: &str, scope: &Scope, cat: &mut dyn Catalog<S>) -> Target {
+/// What a FROM or JOIN name reads; None for a name the catalog says is no
+/// table (see `Catalog::names_self`).
+fn resolve_name<S: ReadAt>(name: &str, scope: &Scope, cat: &mut dyn Catalog<S>) -> Option<Target> {
     if let Some((_, k)) = scope.iter().rev().find(|(n, _)| n == name) {
-        return Target::Derived(k.clone());
+        return Some(Target::Derived(k.clone()));
     }
-    if !cat.is_self(name) && cat.table(name).is_some() {
-        return Target::Catalog(name.to_string());
+    if cat.is_self(name) {
+        return Some(Target::Base);
     }
-    Target::Base
+    if cat.table(name).is_some() {
+        return Some(Target::Catalog(name.to_string()));
+    }
+    (!cat.names_self()).then_some(Target::Base)
+}
+
+fn unknown_table(name: &str, span: span::Span) -> Diagnostic {
+    Diagnostic::new(format!("unknown table '{name}'"), span)
+        .with_hint("FROM and JOIN read CTEs of this query and tables loaded under a name")
 }
 
 #[cfg(feature = "write")]
@@ -574,11 +591,8 @@ fn resolve_joins<S: ReadAt>(
                     ));
                 }
                 match resolve_name(name, scope, cat) {
-                    Target::Base => {
-                        return Err(Diagnostic::new(format!("unknown table '{name}'"), j.span)
-                            .with_hint("joinable tables are CTEs of this query and tables loaded under a name"))
-                    }
-                    t => t,
+                    Some(Target::Base) | None => return Err(unknown_table(name, j.span)),
+                    Some(t) => t,
                 }
             }
         };
@@ -1262,8 +1276,8 @@ fn strip_own_alias(q: &ast::Query) -> Option<ast::Query> {
 
 /// `select … from (select <columns> from t where …) [alias] …` as one query
 /// over t: the subquery's WHERE joins the outer one, so nothing is
-/// materialized and each condition stays a mask of t (what Datasette's facet
-/// and count queries over a filtered table need). Only for a subquery that
+/// materialized and each condition stays a mask of t (what facet and count
+/// queries over a filtered table need). Only for a subquery that
 /// is a plain filter: its own columns or `*`, no grouping, joins, CTEs,
 /// LIMIT or OFFSET. Its ORDER BY carries over when the outer query is a
 /// plain select of its own. None when it does not apply.
@@ -1458,7 +1472,8 @@ fn derive<S: ReadAt>(
 ) -> Result<String, Diagnostic> {
     let parent = match &q.from_subquery {
         Some(_) => String::new(), // its own key covers the nested body text
-        None => target_key(&resolve_name(&q.from, scope, cat), cat),
+        // an unknown name errors when the body itself resolves
+        None => target_key(&resolve_name(&q.from, scope, cat).unwrap_or(Target::Base), cat),
     };
     // canonical form = the token stream re-spelled from its spans: whitespace
     // vanishes, keywords and bare identifiers lowercase, string literals and

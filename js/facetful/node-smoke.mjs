@@ -159,6 +159,22 @@ try {
   const r = engine.query(joined.handle, "select count(*) as n, count(n_rows) as m from t");
   if (r.columns[0].values[0] !== 200000 || r.columns[1].values[0] !== 200000) throw new Error("materialized join lost rows");
   console.log("sql join: OK (materialized join", joined.rows, "rows)");
+  // table names ignore case; with strict table names, an unknown FROM name
+  // is an error once the queried table is registered
+  if (engine.query(handle, "select count(*) from t join DIM d using (country)").columns[0].values[0] !== 200000) throw new Error("DIM must find dim");
+  const unknown = "select count(*) from plants";
+  if (engine.query(handle, unknown).columns[0].values[0] !== 200000) throw new Error("an unknown FROM name must read the queried table");
+  engine.setStrictTables(true);
+  if (engine.query(handle, unknown).columns[0].values[0] !== 200000) throw new Error("strict, but the queried table has no name: must still read it");
+  engine.catalogRegister("data", handle);
+  let strict = false;
+  try { engine.query(handle, unknown); } catch (e) { strict = e instanceof QueryError && /unknown table 'plants'/.test(e.message); }
+  if (!strict) throw new Error("strict table names: an unknown FROM name must be a QueryError");
+  for (const sql of ["select count(*) from data", "select count(*) from DATA", "with c as (select country from data) select count(*) from c"]) {
+    if (engine.query(handle, sql).columns[0].values[0] !== 200000) throw new Error(`strict: ${sql} must read the table`);
+  }
+  engine.setStrictTables(false);
+  console.log("strict table names: OK");
 }
 
 // user-defined functions (design.sv d49): regexp() vectorized over lanes with a

@@ -353,6 +353,7 @@ self.onmessage = async (e) => {
         // the ready-made functions (udfs.js) are on by default: they cost
         // nothing until a query calls one, and agents expect date_trunc to exist
         if (e.data.udfs !== false) for (const u of builtinUdfs) started.registerFunction(u.name, u.signature, u.fn);
+        if (e.data.strictTables) started.setStrictTables(true);
         engine = started;
         engineSettle.resolve(engine);
       } catch (err) {

@@ -1253,7 +1253,7 @@ fn sqlite_call(
         // date('now'), date('2020-01-02 10:00'): read once, here
         "date" | "timestamp" => {
             // date() of a date, timestamp() of a timestamp: the value itself
-            // (Datasette's date facet groups by date(column)), so the column
+            // (a date facet groups by date(column)), so the column
             // stays a plain column for grouping and filtering
             let same = if func.name == "date" { Ty::Date } else { Ty::Timestamp };
             if args[0].ty() == same {

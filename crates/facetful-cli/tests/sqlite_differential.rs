@@ -5,9 +5,10 @@
 //!
 //! Skips (with a note) when sqlite3 or the spike dataset isn't available.
 
+use facetful_engine::sql::binder::Ty;
 use facetful_engine::sql::exec::Val;
 use facetful_engine::materialize::materialize;
-use facetful_engine::sql::{run_query_with, TableSet};
+use facetful_engine::sql::{bind_params, run_query_with, TableSet};
 use facetful_engine::Table;
 use std::path::PathBuf;
 use std::process::Command;
@@ -70,13 +71,12 @@ const QUERIES: &[&str] = &[
      where country is not null group by country order by count desc, value limit 5",
     "select count(*) as n from (select rowid, country, fuel from t where fuel = 'fuel_1') where country like '%1%'",
     "select cast('12.7' as integer) as a, cast('3' as numeric) as b, char(72, 105) as c from t limit 1",
-    // Datasette's spellings: [names], `names`, a trailing ;, no FROM,
-    // constants beside aggregates ("text" as a string is in the engine's
-    // sqlite_compat tests: this sqlite3 is built without that fallback)
+    // SQLite's spellings: [names], `names`, a trailing ;, no FROM,
+    // constants beside aggregates
     "select [country], `fuel`, count(*) as n from [t] where [capacity] > 250 group by [country], `fuel` order by n desc, [country], fuel limit 5;",
     "select 1 as a, 'x' || 'y' as b, 2 * 3 as c",
     "select 'all' as k, count(*) as n, 1 + 1 as two from t",
-    // SELECT DISTINCT, and select aliases in WHERE (Datasette's facet suggestions)
+    // SELECT DISTINCT, and select aliases in WHERE (a facet suggestion's query)
     "select distinct status from t order by status",
     "select distinct country, fuel from t where capacity > 290 order by country, fuel limit 20",
     "select count(*) as n from (select distinct country, status from t where capacity > 100)",
@@ -182,7 +182,6 @@ fn facetful_matches_sqlite() {
 
     // Build the SQLite db with matching types + NULL semantics ('' -> NULL).
     let db = std::env::temp_dir().join(format!("facetful-diff-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&db);
     let setup = format!(
         "create table t (country TEXT, status TEXT, fuel TEXT, region TEXT, owner TEXT, \
          year TEXT, capacity REAL, id INTEGER);\n\
@@ -191,19 +190,7 @@ fn facetful_matches_sqlite() {
          create table dim as select country, count(*) as country_rows, sum(capacity) as country_mw from t group by country;",
         csv.display()
     );
-    let mut child = Command::new("sqlite3")
-        .arg(&db)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn sqlite3");
-    {
-        use std::io::Write;
-        child.stdin.as_mut().unwrap().write_all(setup.as_bytes()).unwrap();
-    }
-    let out = child.wait_with_output().expect("run sqlite3 setup");
-    assert!(out.status.success(), "sqlite setup failed: {}", String::from_utf8_lossy(&out.stderr));
+    sqlite_setup(&db, &setup);
 
     let bytes = std::fs::read(&facetful_file).unwrap();
     let mut table = Table::open(bytes).unwrap();
@@ -213,50 +200,168 @@ fn facetful_matches_sqlite() {
     let mut set = TableSet { tables: vec![("dim".to_string(), dim)] };
 
     for sql in QUERIES {
-        // facetful — twice: cold, then with the filter-mask cache primed by
-        // the first run. Both must agree with SQLite (cache-correctness).
-        table.masks().clear();
-        let run = |table: &mut _, set: &mut TableSet<Vec<u8>>| -> Vec<Vec<String>> {
-            let mut r = run_query_with(table, sql, set).unwrap_or_else(|d| panic!("{}", d.render(sql)));
-            r.ensure_rows();
-            r.rows.iter().map(|row| row.iter().map(render_val).collect()).collect()
-        };
-        let ours = run(&mut table, &mut set);
-        let cached = run(&mut table, &mut set);
-        assert_eq!(ours, cached, "mask-cached rerun differs on: {sql}");
-
-        // sqlite
-        let out = Command::new("sqlite3")
-            .arg("-csv")
-            .arg(&db)
-            .arg(sql)
-            .output()
-            .expect("run sqlite3");
-        assert!(
-            out.status.success(),
-            "sqlite failed on: {sql}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let theirs = parse_csv(&String::from_utf8_lossy(&out.stdout));
-
-        assert_eq!(
-            ours.len(),
-            theirs.len(),
-            "row count mismatch on: {sql}\nfacetful={ours:?}\nsqlite={theirs:?}"
-        );
-        for (r, (a, b)) in ours.iter().zip(&theirs).enumerate() {
-            assert_eq!(a.len(), b.len(), "column count mismatch on: {sql} row {r}");
-            for (c, (x, y)) in a.iter().zip(b).enumerate() {
-                if !cells_equal(x, y) {
-                    panic!(
-                        "cell mismatch on: {sql}\nrow {r} col {c}: facetful='{x}' sqlite='{y}'"
-                    );
-                }
-            }
-        }
+        agree(&mut table, &mut set, &db, sql);
     }
     let _ = std::fs::remove_file(&db);
     eprintln!("differential: {} queries agree with SQLite", QUERIES.len());
+}
+
+/// Run `sql` through facetful (cold, then with the filter-mask cache primed
+/// by the first run) and through sqlite3 on `db`; the answers must agree
+/// cell for cell.
+fn agree(table: &mut Table<Vec<u8>>, set: &mut TableSet<Vec<u8>>, db: &std::path::Path, sql: &str) {
+    table.masks().clear();
+    let mut run = || -> Vec<Vec<String>> {
+        let mut r = run_query_with(table, sql, set).unwrap_or_else(|d| panic!("{}", d.render(sql)));
+        r.ensure_rows();
+        // dates and timestamps as SQLite holds them: ISO text
+        r.rows.iter().map(|row| row.iter().zip(&r.col_types).map(|(v, ty)| match (ty, v) {
+            (Ty::Date, Val::Int(d)) => facetful_engine::format::time::format_date(*d),
+            (Ty::Timestamp, Val::Int(ms)) => facetful_engine::format::time::format_timestamp(*ms),
+            _ => render_val(v),
+        }).collect()).collect()
+    };
+    let ours = run();
+    let cached = run();
+    assert_eq!(ours, cached, "mask-cached rerun differs on: {sql}");
+
+    let out = Command::new("sqlite3").arg("-csv").arg(db).arg(sql).output().expect("run sqlite3");
+    assert!(out.status.success(), "sqlite failed on: {sql}\n{}", String::from_utf8_lossy(&out.stderr));
+    let theirs = parse_csv(&String::from_utf8_lossy(&out.stdout));
+
+    assert_eq!(ours.len(), theirs.len(), "row count mismatch on: {sql}\nfacetful={ours:?}\nsqlite={theirs:?}");
+    for (r, (a, b)) in ours.iter().zip(&theirs).enumerate() {
+        assert_eq!(a.len(), b.len(), "column count mismatch on: {sql} row {r}");
+        for (c, (x, y)) in a.iter().zip(b).enumerate() {
+            assert!(cells_equal(x, y), "cell mismatch on: {sql}\nrow {r} col {c}: facetful='{x}' sqlite='{y}'");
+        }
+    }
+}
+
+fn sqlite_setup(db: &std::path::Path, script: &str) {
+    let _ = std::fs::remove_file(db);
+    let mut child = Command::new("sqlite3")
+        .arg(db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sqlite3");
+    {
+        use std::io::Write;
+        child.stdin.as_mut().unwrap().write_all(script.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().expect("run sqlite3 setup");
+    assert!(out.status.success(), "sqlite setup failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The SQL a browsing UI over a SQLite table generates: names quoted (or
+/// not, in any case) with spaces and punctuation, every filter value a text
+/// parameter (so a number filter compares by the column's affinity),
+/// LIKE-built contains/starts-with, facet counts over a filtered subquery,
+/// date facets, keyset pagination on (sort column, rowid), and row pages.
+/// Each entry is the SQL and its parameters, as SQL literals.
+const GENERATED: &[(&str, &[(&str, &str)])] = &[
+    // a table page: sorted, filtered, one row past the page
+    (r#"select rowid, * from gip where "Type" = :p0 order by "Capacity (MW)" desc, rowid limit 21"#, &[("p0", "'coal'")]),
+    (r#"select rowid, * from gip order by "Capacity (MW)" desc nulls last, rowid limit 21"#, &[]),
+    (r#"select rowid, * from gip order by "Plant / Project name", rowid limit 21 offset 40"#, &[]),
+    (r#"select rowid, "Plant / Project name", "Capacity (MW)" from gip where "Status" = :p0 and "Capacity (MW)" > :p1 order by rowid limit 21"#, &[("p0", "'operating'"), ("p1", "'500'")]),
+    // the next page: keyset on the sort column and rowid, values as text
+    (r#"select rowid, "Capacity (MW)" from gip where ("Capacity (MW)" < :p0 or ("Capacity (MW)" = :p0 and rowid > :p1)) order by "Capacity (MW)" desc, rowid limit 21"#, &[("p0", "'612.5'"), ("p1", "'100'")]),
+    (r#"select rowid, "Start year" from gip where ("Start year" > :p0 or ("Start year" = :p0 and rowid > :p1)) order by "Start year", rowid limit 21"#, &[("p0", "'2010'"), ("p1", "'3000'")]),
+    // the count, over the filtered table
+    (r#"select count(*) from (select * from gip where "Region" = :p0 and "Capacity (MW)" >= :p1)"#, &[("p0", "'Asia'"), ("p1", "'100'")]),
+    (r#"select count(*) from gip where "Start year" = :p0"#, &[("p0", "'2020'")]),
+    // filter operators
+    (r#"select count(*) from gip where "Plant / Project name" like '%' || :p0 || '%'"#, &[("p0", "'_7'")]),
+    (r#"select count(*) from gip where "Plant / Project name" like :p0 || '%'"#, &[("p0", "'Solar'")]),
+    (r#"select count(*) from gip where "Plant / Project name" like '%' || :p0"#, &[("p0", "'B'")]),
+    (r#"select count(*) from gip where "Type" in (:p0, :p1) and "Status" != :p2"#, &[("p0", "'wind'"), ("p1", "'solar'"), ("p2", "'retired'")]),
+    (r#"select count(*) from gip where "Capacity (MW)" is null"#, &[]),
+    (r#"select count(*) from gip where ("Type" is not null and "Type" != '')"#, &[]),
+    (r#"select count(*) from gip where date("Start date") = :p0"#, &[("p0", "'2011-04-25'")]),
+    (r#"select count(*) from gip where "Start date" > :p0"#, &[("p0", "'2019-12-31'")]),
+    (r#"select count(*) from gip where ("Start year" >= 2020) and ("Latitude" between -10 and 10)"#, &[]),
+    // facets over the filtered table
+    (r#"select "Type" as value, count(*) as count from (select * from gip where "Status" = :p0) where "Type" is not null group by "Type" order by count desc, value limit 31"#, &[("p0", "'operating'")]),
+    (r#"select "Country/area" as value, count(*) as count from (select * from gip where "Capacity (MW)" > :p0) where "Country/area" is not null group by "Country/area" order by count desc, value limit 31"#, &[("p0", "'50'")]),
+    (r#"select "Start year" as value, count(*) as count from (select * from gip) where "Start year" is not null group by "Start year" order by count desc, value limit 31"#, &[]),
+    (r#"select date("Start date") as value, count(*) as count from (select * from gip where "Type" = :p0) where date("Start date") is not null group by date("Start date") order by date("Start date") desc limit 31"#, &[("p0", "'wind'")]),
+    // facet suggestions: distinct counts, and whether a column looks like dates
+    (r#"select count(distinct "Region") from (select * from gip)"#, &[]),
+    (r#"select "Region" as value, count(*) as n from (select * from gip where "Type" = :p0) where value is not null group by value order by n desc, value limit 31"#, &[("p0", "'gas'")]),
+    (r#"select date("Start date") from (select * from gip) where "Start date" glob '????-??-*' limit 100"#, &[]),
+    // names in any case, unquoted
+    (r#"select type, region, count(*) as n, sum("CAPACITY (MW)") as mw from gip where status = :p0 group by type, region order by n desc, type, region limit 10"#, &[("p0", "'construction'")]),
+    // a row page
+    (r#"select rowid, * from gip where rowid = :p0"#, &[("p0", "'1234'")]),
+    (r#"select rowid, * from gip where rowid in (:p0, :p1, :p2) order by rowid"#, &[("p0", "'7'"), ("p1", "'4000'"), ("p2", "'99999'")]),
+];
+
+/// A deterministic GIP-like table: names with spaces and punctuation, text
+/// that repeats (dictionaries) and does not, NULLs in every kind, dates.
+fn generated_csv(rows: usize) -> String {
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let types = ["coal", "gas", "wind", "solar", "hydro", "nuclear", ""];
+    let statuses = ["operating", "construction", "announced", "retired", "mothballed"];
+    let regions = ["Asia", "Europe", "Africa", "Americas", "Oceania"];
+    let names = ["Solar", "Wind", "Coal", "Gas", "River", "Lake"];
+    let mut out = String::from("Plant / Project name,Type,Status,Country/area,Region,Capacity (MW),Start year,Start date,Latitude,Longitude\n");
+    for i in 0..rows {
+        let region = regions[next(5) as usize];
+        let cap = if next(20) == 0 { String::new() } else { format!("{}.{}", next(1500), next(10)) };
+        let (year, date) = if next(10) == 0 {
+            (String::new(), String::new())
+        } else {
+            let y = 1960 + next(66);
+            (y.to_string(), format!("{y}-{:02}-{:02}", 1 + next(12), 1 + next(28)))
+        };
+        out += &format!(
+            "{} {}_{} Unit {},{},{},{}-{},{},{},{},{},{:.4},{:.4}\n",
+            names[next(6) as usize], i % 97, next(10), ["A", "B", "C"][next(3) as usize],
+            types[next(7) as usize], statuses[next(5) as usize], region, next(12), region,
+            cap, year, date,
+            next(180_000) as f64 / 1000.0 - 90.0, next(360_000) as f64 / 1000.0 - 180.0,
+        );
+    }
+    out
+}
+
+#[test]
+fn generated_sql_matches_sqlite() {
+    if Command::new("sqlite3").arg("--version").output().is_err() {
+        eprintln!("skipping: sqlite3 not on PATH");
+        return;
+    }
+    let csv = generated_csv(6000);
+    let dir = std::env::temp_dir();
+    let csv_path = dir.join(format!("facetful-gen-{}.csv", std::process::id()));
+    let db = dir.join(format!("facetful-gen-{}.db", std::process::id()));
+    std::fs::write(&csv_path, &csv).unwrap();
+    let cols = ["Plant / Project name", "Type", "Status", "Country/area", "Region", "Capacity (MW)", "Start year", "Start date", "Latitude", "Longitude"];
+    let nulls: String = cols.iter().map(|c| format!("update gip set \"{c}\" = null where \"{c}\" = '';\n")).collect();
+    sqlite_setup(&db, &format!(
+        "create table gip (\"Plant / Project name\" TEXT, \"Type\" TEXT, \"Status\" TEXT, \"Country/area\" TEXT, \
+         \"Region\" TEXT, \"Capacity (MW)\" REAL, \"Start year\" INTEGER, \"Start date\" TEXT, \"Latitude\" REAL, \"Longitude\" REAL);\n\
+         .mode csv\n.import --skip 1 '{}' gip\n{nulls}",
+        csv_path.display()
+    ));
+    // small groups, so filters meet group statistics and several groups
+    let (img, _) = facetful_engine::format::stream::convert_csv(csv.as_bytes(), 1024, 512).unwrap();
+    let mut table = Table::open(img).unwrap();
+    let mut set = TableSet { tables: Vec::new() };
+    for (sql, params) in GENERATED {
+        let bound = bind_params(sql, params).unwrap_or_else(|d| panic!("{}", d.render(sql)));
+        agree(&mut table, &mut set, &db, &bound);
+    }
+    let _ = std::fs::remove_file(&db);
+    let _ = std::fs::remove_file(&csv_path);
+    eprintln!("differential: {} generated queries agree with SQLite", GENERATED.len());
 }
 
 fn render_val(v: &Val) -> String {

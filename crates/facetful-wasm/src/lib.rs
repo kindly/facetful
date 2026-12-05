@@ -710,6 +710,15 @@ use facetful_engine::sql::{run_query_with, Catalog};
 /// registration, so a table reloaded under the same name is a different key.
 static mut CATALOG: Vec<(String, usize, u64)> = Vec::new();
 static mut NEXT_ID: u64 = 1;
+/// With strict table names (`set_strict_tables`), a FROM or JOIN name that
+/// is no CTE and no registered table is an error, rather than another
+/// spelling of the queried table (when that table is registered).
+static mut STRICT_TABLES: bool = false;
+
+#[no_mangle]
+pub extern "C" fn set_strict_tables(on: u32) {
+    unsafe { STRICT_TABLES = on != 0 }
+}
 
 /// Register (or re-register) `handle` under `name`.
 #[no_mangle]
@@ -739,15 +748,31 @@ struct WasmCatalog {
     base: usize,
 }
 
+impl WasmCatalog {
+    /// The entry `name` names: its exact spelling, else the one name equal
+    /// to it ignoring ASCII case (SQLite's table names ignore case).
+    fn find(name: &str) -> Option<&'static (String, usize, u64)> {
+        let cat = unsafe { &*core::ptr::addr_of!(CATALOG) };
+        cat.iter().find(|(n, _, _)| n == name).or_else(|| {
+            let mut m = cat.iter().filter(|(n, _, _)| n.eq_ignore_ascii_case(name));
+            let first = m.next()?;
+            m.next().is_none().then_some(first)
+        })
+    }
+}
+
 impl Catalog<Src> for WasmCatalog {
     fn table(&mut self, name: &str) -> Option<(&mut T, u64)> {
-        let cat = unsafe { &*core::ptr::addr_of!(CATALOG) };
-        let (_, h, id) = cat.iter().find(|(n, h, _)| n == name && *h != self.base)?;
+        let (_, h, id) = Self::find(name).filter(|(_, h, _)| *h != self.base)?;
         Some((unsafe { &mut *(*h as *mut T) }, *id))
     }
     fn is_self(&self, name: &str) -> bool {
+        Self::find(name).is_some_and(|(_, h, _)| *h == self.base)
+    }
+    fn names_self(&self) -> bool {
         let cat = unsafe { &*core::ptr::addr_of!(CATALOG) };
-        cat.iter().any(|(n, h, _)| n == name && *h == self.base)
+        let strict = unsafe { STRICT_TABLES };
+        strict && cat.iter().any(|(_, h, _)| *h == self.base)
     }
 }
 

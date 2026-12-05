@@ -719,6 +719,12 @@ export class Engine {
     this.w.dealloc(p, b.byteLength);
   }
 
+  /** With `on`, a FROM or JOIN name that is no CTE and no registered table
+   *  is an error, not another spelling of the queried table. */
+  setStrictTables(on) {
+    this.w.set_strict_tables(on ? 1 : 0);
+  }
+
   /** Run SQL; returns { columns, rowCount, stats } with copied-out buffers.
    *  `dictText`: a text column arrives as `codes` (Uint16Array, or Uint32Array
    *  past 65,535 values; one per row) + `dict` ({ offsets, bytes }: the
