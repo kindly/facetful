@@ -259,7 +259,8 @@ export declare class Facetful {
   loadCsv(
     name: string,
     source: Blob | ArrayBuffer,
-    options?: { persist?: string; groupTarget?: number },
+    /** emptyText: an empty cell in a text column is NULL ("null", the default) or "" ("empty") */
+    options?: { persist?: string; groupTarget?: number; emptyText?: "null" | "empty" },
   ): Promise<{ rows: number; bytes: number; schema: { name: string; kind: string }[]; elapsedMs: number }>;
   registerFunction(
     name: string,

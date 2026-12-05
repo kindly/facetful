@@ -300,6 +300,8 @@ pub struct Encoder {
     valids: Vec<Vec<bool>>,
     in_group: usize,
     rows: u64,
+    /// an empty cell in a text column is NULL (the default) or ""
+    empty_text_null: bool,
 }
 
 impl Encoder {
@@ -344,7 +346,15 @@ impl Encoder {
             valids: vec![Vec::new(); n],
             in_group: 0,
             rows: 0,
+            empty_text_null: true,
         })
+    }
+
+    /// Keep an empty cell in a text column as "" instead of NULL. A number,
+    /// date or timestamp column has no empty value: its empty cell is NULL
+    /// either way. Call before the first row.
+    pub fn keep_empty_text(&mut self) {
+        self.empty_text_null = false;
     }
 
     pub fn schema(&self) -> &Schema {
@@ -381,15 +391,16 @@ impl Encoder {
                     self.valids[ci].push(!empty);
                 }
                 // an empty cell is NULL in a text column too (as in a number
-                // column); the slot keeps "" underneath, as compile's does
+                // column), unless keep_empty_text; the slot keeps "" underneath,
+                // as compile's does
                 Buf::Codes(b) => {
                     let (index, _) = self.plan.dicts[ci].as_ref().expect("dict column has a dictionary");
                     b.push(*index.get(v.as_str()).ok_or_else(|| bad("in the dictionary", v))?);
-                    self.valids[ci].push(!empty);
+                    self.valids[ci].push(!(empty && self.empty_text_null));
                 }
                 Buf::Text(b) => {
                     b.push(v.clone());
-                    self.valids[ci].push(!empty);
+                    self.valids[ci].push(!(empty && self.empty_text_null));
                 }
             }
         }
@@ -497,6 +508,12 @@ impl Encoder {
 /// Convenience: a complete CSV in memory, streamed through both passes with
 /// `chunk`-byte feeds — the drivers' loop in one place, and the test oracle.
 pub fn convert_csv(csv: &[u8], group_target: u32, chunk: usize) -> Result<(Vec<u8>, Schema), String> {
+    convert_csv_with(csv, group_target, chunk, false)
+}
+
+/// `convert_csv`, choosing whether an empty text cell stays "" (see
+/// `Encoder::keep_empty_text`).
+pub fn convert_csv_with(csv: &[u8], group_target: u32, chunk: usize, keep_empty_text: bool) -> Result<(Vec<u8>, Schema), String> {
     let chunk = chunk.max(1);
     // pass 1
     let mut reader = CsvReader::new();
@@ -531,6 +548,9 @@ pub fn convert_csv(csv: &[u8], group_target: u32, chunk: usize) -> Result<(Vec<u
     let plan = sniffer.ok_or("empty input")?.finish();
     // pass 2
     let mut enc = Encoder::new(plan, group_target)?;
+    if keep_empty_text {
+        enc.keep_empty_text();
+    }
     let schema = enc.schema().clone();
     let mut out = Vec::new();
     let mut reader = CsvReader::new();
@@ -580,6 +600,10 @@ mod tests {
 
     /// The whole-column compiler's answer for the same CSV (the CLI's old path).
     fn compiled(csv: &str, group: u32) -> Vec<u8> {
+        compiled_with(csv, group, false)
+    }
+
+    fn compiled_with(csv: &str, group: u32, keep_empty_text: bool) -> Vec<u8> {
         let (header, rows) = parse_whole(csv);
         let ncols = header.len();
         let mut cols: Vec<Vec<String>> = vec![Vec::new(); ncols];
@@ -600,7 +624,7 @@ mod tests {
                 } else if !non_empty.is_empty() && non_empty.iter().all(|v| crate::time::parse_date(v).is_some()) {
                     InCol::Date { v: values.iter().map(|s| crate::time::parse_date(s).unwrap_or(0) as i32).collect(), valid: valids() }
                 } else {
-                    let valid = valids();
+                    let valid = if keep_empty_text { None } else { valids() };
                     InCol::Text { v: values, valid }
                 }
             })
@@ -658,6 +682,18 @@ mod tests {
         let cat = crate::read::open(&streamed).unwrap();
         assert_eq!(cat.total_rows, 50);
         assert_eq!(crate::read::read_dictionary(&streamed, &cat, 0).unwrap(), vec!["eu", "us", "asia"]);
+    }
+
+    #[test]
+    fn empty_text_kept_as_empty_string() {
+        let dict = "k,v\n".to_string() + &(0..50).map(|i| format!("{},{}\n", ["eu", "", "asia"][i % 3], if i % 7 == 0 { String::new() } else { i.to_string() })).collect::<String>();
+        for csv in [CSV, dict.as_str()] {
+            for group in [2u32, 16, 65536] {
+                let (kept, _) = convert_csv_with(csv.as_bytes(), group, 5, true).unwrap();
+                assert_eq!(kept, compiled_with(csv, group, true), "group {group}");
+                assert_ne!(kept, convert_csv(csv.as_bytes(), group, 5).unwrap().0, "group {group}");
+            }
+        }
     }
 
     #[test]

@@ -1308,8 +1308,7 @@ fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
             (Some(_), _) => return None,
             (None, c) => c,
         };
-        // a "double-quoted" name that is no column is a string (SQLite)
-        if !star && !names.iter().any(|x| x == col) && !own.contains(&col) && !q.dq.iter().any(|(_, s)| s == col) {
+        if !star && !names.iter().any(|x| x == col) && !own.contains(&col) {
             return None;
         }
     }

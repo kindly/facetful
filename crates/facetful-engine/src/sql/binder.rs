@@ -281,18 +281,23 @@ pub struct Binder<'a> {
     schema: &'a Schema,
     /// binding a query without FROM: no column is in scope
     no_from: std::cell::Cell<bool>,
-    /// the query's "double-quoted" names (Query::dq)
-    dq: std::cell::RefCell<Vec<(Span, String)>>,
 }
 
 impl<'a> Binder<'a> {
     pub fn new(schema: &'a Schema) -> Self {
-        Self { schema, no_from: std::cell::Cell::new(false), dq: Default::default() }
+        Self { schema, no_from: std::cell::Cell::new(false) }
     }
 
     pub fn bind_query(&self, q: &Query) -> Result<BoundQuery, Diagnostic> {
+        let canon;
+        let q = match self.canonical_names(q) {
+            Some(c) => {
+                canon = c;
+                &canon
+            }
+            None => q,
+        };
         self.no_from.set(q.no_from);
-        *self.dq.borrow_mut() = q.dq.clone();
         let filter = match &q.filter {
             Some(e) => {
                 // SQLite reads a select alias in WHERE as its expression (a
@@ -544,8 +549,63 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// SQLite matches column names whatever their case (`select type` reads
+    /// a column `Type`, and so does `"TYPE"`). A name that is no column as
+    /// written, and no select alias, takes the spelling of the one column it
+    /// matches ignoring ASCII case; two such columns leave it as written. The
+    /// output name follows: `select type` is a column named `Type`. Returns
+    /// None when nothing changes.
+    fn canonical_names(&self, q: &Query) -> Option<Query> {
+        let cols = &self.schema.columns;
+        let fix = |name: &str| -> Option<String> {
+            if cols.iter().any(|c| c.name == name) || q.select.iter().any(|s| s.alias.as_deref() == Some(name)) {
+                return None;
+            }
+            let mut hits = cols.iter().filter(|c| c.name.eq_ignore_ascii_case(name));
+            match (hits.next(), hits.next()) {
+                (Some(c), None) => Some(c.name.clone()),
+                _ => None,
+            }
+        };
+        fn walk(e: &mut Expr, fix: &dyn Fn(&str) -> Option<String>, changed: &mut bool) {
+            match e {
+                Expr::Column(name, _) => {
+                    if let Some(n) = fix(name) {
+                        *name = n;
+                        *changed = true;
+                    }
+                }
+                Expr::Call { args, .. } => args.iter_mut().for_each(|a| walk(a, fix, changed)),
+                Expr::Unary { expr, .. } => walk(expr, fix, changed),
+                Expr::Binary { lhs, rhs, .. } => {
+                    walk(lhs, fix, changed);
+                    walk(rhs, fix, changed);
+                }
+                Expr::Row(items, _) => items.iter_mut().for_each(|a| walk(a, fix, changed)),
+                // the subquery's own names are its own table's
+                Expr::InSubquery { cols, .. } => cols.iter_mut().for_each(|a| walk(a, fix, changed)),
+                _ => {}
+            }
+        }
+        let mut out = q.clone();
+        let mut changed = false;
+        for s in &mut out.select {
+            walk(&mut s.expr, &fix, &mut changed);
+        }
+        if let Some(f) = &mut out.filter {
+            walk(f, &fix, &mut changed);
+        }
+        for g in &mut out.group_by {
+            walk(g, &fix, &mut changed);
+        }
+        for o in &mut out.order_by {
+            walk(&mut o.expr, &fix, &mut changed);
+        }
+        changed.then_some(out)
+    }
+
     fn bind_column(&self, name: &str, span: Span) -> Result<Bound, Diagnostic> {
-        if self.no_from.get() && !self.dq.borrow().iter().any(|(s, _)| *s == span) {
+        if self.no_from.get() {
             return Err(Diagnostic::new(format!("no such column '{name}': this query has no FROM"), span));
         }
         match self.schema.columns.iter().position(|c| c.name == name && !self.no_from.get()) {
@@ -556,8 +616,6 @@ impl<'a> Binder<'a> {
             None if matches!(name, "rowid" | "_rowid_" | "oid") => {
                 Ok(Bound::Call { func: lookup_func("rowid").expect("registered"), args: Vec::new(), ty: Ty::Int })
             }
-            // SQLite reads a "double-quoted" name that is no column as a string
-            None if self.dq.borrow().iter().any(|(s, _)| *s == span) => Ok(Bound::Str(name.to_string())),
             None => {
                 let mut d = Diagnostic::new(format!("unknown column '{name}'"), span);
                 if let Some(s) = suggest(name, self.schema.columns.iter().map(|c| c.name.as_str()))
@@ -1194,6 +1252,13 @@ fn sqlite_call(
         }
         // date('now'), date('2020-01-02 10:00'): read once, here
         "date" | "timestamp" => {
+            // date() of a date, timestamp() of a timestamp: the value itself
+            // (Datasette's date facet groups by date(column)), so the column
+            // stays a plain column for grouping and filtering
+            let same = if func.name == "date" { Ty::Date } else { Ty::Timestamp };
+            if args[0].ty() == same {
+                return Ok(Err(args.swap_remove(0)));
+            }
             if let Bound::Str(s) = &args[0] {
                 let Some(ms) = when(s) else { return Ok(Err(Bound::Null)) };
                 let v = if func.name == "date" { ms.div_euclid(facetful_format::time::MS_PER_DAY) } else { ms };

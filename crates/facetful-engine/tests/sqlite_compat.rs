@@ -198,8 +198,8 @@ fn a_subquery_that_is_more_than_a_filter_still_materializes() {
 }
 
 /// Datasette's spellings: [bracket] and `backtick` names, "double""quotes",
-/// a trailing `;`, a select without FROM, and a "double-quoted" name that is
-/// no column read as a string.
+/// a trailing `;` and a select without FROM. A "double-quoted" name is always
+/// a name: SQLite's fallback to a string is not here.
 #[test]
 fn sqlite_spellings() {
     assert_eq!(n("[region] = 'eu'"), "5");
@@ -212,21 +212,18 @@ fn sqlite_spellings() {
     assert_eq!(col("select 1, 'a' || 'b', count(*)"), ["1,ab,1"]);
     assert_eq!(col("select 1 where 1 = 0"), Vec::<String>::new());
     assert_eq!(col("select cast(date('2024-03-05') as text) as d, cast(timestamp('2024-03-05 10:11:12') as text)"), ["2024-03-05,2024-03-05 10:11:12"]);
-    assert_eq!(col("select \"just text\""), ["just text"]);
     for sql in ["select region", "select *", "select rowid"] {
         assert!(run_query(&mut table(), sql).is_err(), "{sql} ran without FROM");
     }
-    // a "double-quoted" name that is no column is the string; a column wins
-    assert_eq!(n("region glob \"a*\""), "2");
     assert_eq!(n("\"region\" = 'us'"), "3");
-    assert_eq!(col("select \"region\", \"no such\" from t where year = 2003"), ["asia,no such", "asia,no such"]);
-    // brackets and backticks have no such fallback: a typo is an error
-    for sql in ["select count(*) from t where [regoin] = 'eu'", "select `regoin` from t"] {
+    // a misspelt name is an error, however it is quoted
+    for sql in ["select count(*) from t where [regoin] = 'eu'", "select `regoin` from t", "select \"regoin\" from t"] {
         let Err(d) = run_query(&mut table(), sql) else { panic!("{sql} ran") };
         assert!(d.render(sql).contains("did you mean 'region'"), "{}", d.render(sql));
     }
-    // Datasette's date-facet suggestion, which still flattens
-    let sql = "select date(region) from (select region, year from t) where region glob \"????-??-*\" limit 100;";
+    // Datasette's date-facet suggestion (its "????-??-*" written as a string),
+    // which still flattens
+    let sql = "select date(region) from (select region, year from t) where region glob '????-??-*' limit 100;";
     let mut t = table();
     let mut r = run_query(&mut t, sql).unwrap_or_else(|d| panic!("{}", d.render(sql)));
     r.ensure_rows();
@@ -275,4 +272,33 @@ fn aliases_in_where() {
     let sql = "select count(*) as n from t where n > 1";
     let Err(d) = run_query(&mut table(), sql) else { panic!("{sql} ran") };
     assert!(d.render(sql).contains("not allowed in WHERE"), "{}", d.render(sql));
+}
+
+/// SQLite matches column names whatever their case, quoted or not, and the
+/// output takes the table's spelling (Datasette writes `select Type` bare).
+#[test]
+fn column_names_ignore_case() {
+    let csv = "Type,Country/area,Capacity (MW),kind,KIND\ncoal,India,10,a,x\nwind,Chile,2.5,b,y\ncoal,Chile,4,a,z\n";
+    let (img, _) = facetful_engine::format::stream::convert_csv(csv.as_bytes(), 8, 64).unwrap();
+    let run = |sql: &str| {
+        let mut t = Table::open(img.clone()).unwrap();
+        let mut r = run_query(&mut t, sql).unwrap_or_else(|d| panic!("{}", d.render(sql)));
+        r.ensure_rows();
+        let rows: Vec<String> = r.rows.iter().map(|row| row.iter().map(|v| match v {
+            Val::Int(i) => i.to_string(),
+            Val::Float(f) => f.to_string(),
+            Val::Text(s) => s.to_string(),
+            v => format!("{v:?}"),
+        }).collect::<Vec<_>>().join(",")).collect();
+        (r.columns, rows)
+    };
+    let (names, rows) = run("select type, TYPE, \"country/AREA\", sum([capacity (mw)]) as mw from t where TYPE = 'coal' group by tYpE, \"COUNTRY/area\" order by MW desc");
+    assert_eq!(names, ["Type", "Type", "Country/area", "mw"]);
+    assert_eq!(rows, ["coal,coal,India,10", "coal,coal,Chile,4"]);
+    // two columns that differ only in case: each exact spelling reads its own,
+    // another spelling is ambiguous and stays an error
+    assert_eq!(run("select kind, \"KIND\" from t where \"KIND\" = 'y'").1, ["b,y"]);
+    assert!(run_query(&mut Table::open(img.clone()).unwrap(), "select \"Kind\" from t").is_err());
+    // a select alias wins over a column of another case
+    assert_eq!(run("select Type as country from t order by country limit 1").1, ["coal"]);
 }

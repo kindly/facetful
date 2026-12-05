@@ -174,9 +174,9 @@ export class Facetful {
    * read twice. Types are inferred (int, float, date, timestamp, text;
    * repeated text becomes a dictionary). Optionally persist the image to OPFS.
    */
-  async loadCsv(name, source, { persist, groupTarget } = {}) {
+  async loadCsv(name, source, { persist, groupTarget, emptyText } = {}) {
     const transfer = source instanceof ArrayBuffer ? [source] : [];
-    return this._call({ cmd: "loadCsv", name, source, persist, groupTarget }, transfer);
+    return this._call({ cmd: "loadCsv", name, source, persist, groupTarget, emptyText }, transfer);
   }
 
   /**

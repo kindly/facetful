@@ -4,7 +4,7 @@
 // facetful_cli.wasm, the full build with the publishing commands added
 // (pack, unpack, split, sizes, order), which pages have no use for.
 //
-//   facetful convert in.csv|in.parquet out.facetful [--row-group-size N]
+//   facetful convert in.csv|in.parquet out.facetful [--row-group-size N] [--empty-text null|empty]
 //   facetful inspect file.facetful [--json]
 //   facetful query file.facetful ["select …"] [--table name=other.facetful …] [--udf module.mjs …]
 //   facetful materialize in.facetful "select …" out.facetful [--table name=path …] [--udf …]
@@ -32,7 +32,7 @@ const cmd = args.shift();
 /** A problem to report in one line, not as a stack. */
 class CliError extends Error {}
 const usage = () => {
-  console.error(`usage: facetful convert in.csv|in.parquet out.facetful [--row-group-size N]
+  console.error(`usage: facetful convert in.csv|in.parquet out.facetful [--row-group-size N] [--empty-text null|empty]
        facetful inspect file.facetful [--json]
        facetful query file.facetful ["select …"] [--table name=path.facetful …] [--udf module.mjs …]
        facetful materialize in.facetful "select …" out.facetful [--table name=path …] [--udf module.mjs …]
@@ -84,17 +84,21 @@ async function registerUdfs(paths) {
 /** Split flags out of a positional list: --table name=path, --udf path, --row-group-size N. */
 function parse(argv) {
   const pos = [], tables = [], udfs = [];
-  let groupSize = 65536, json = false;
+  let groupSize = 65536, json = false, emptyText = "null";
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--table") tables.push(argv[++i]);
     else if (a === "--udf") udfs.push(argv[++i]);
     else if (a === "--row-group-size") groupSize = Number(argv[++i]);
     else if (a === "--json") json = true;
+    else if (a === "--empty-text") {
+      emptyText = argv[++i];
+      if (emptyText !== "null" && emptyText !== "empty") throw new CliError("--empty-text takes null (the default) or empty");
+    }
     else if (a.startsWith("--")) usage();
     else pos.push(a);
   }
-  return { pos, tables, udfs, groupSize, json };
+  return { pos, tables, udfs, groupSize, json, emptyText };
 }
 
 const human = (n) => n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(2)} GB` : n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(0)} KB` : `${n} B`;
@@ -183,9 +187,10 @@ async function convertParquet(input, output, groupSize) {
   console.error(`${output}: ${bytes.byteLength} bytes (${Math.ceil(rows / groupSize)} row groups, ${(performance.now() - t0).toFixed(0)} ms)`);
 }
 
-function convert(input, output, groupSize) {
+function convert(input, output, groupSize, emptyText = "null") {
   const CHUNK = 1 << 20;
   const h = engine.w.convert_begin(groupSize);
+  if (emptyText === "empty") engine.w.convert_keep_empty_text(h);
   const fail = () => {
     const n = engine.w.convert_error(h, engine.scratch, 4096);
     console.error(engine.dec.decode(new Uint8Array(engine.mem(), engine.scratch, n)));
@@ -415,10 +420,10 @@ try {
     if (args.length !== 1) usage();
     await checkUrl(args[0], origin);
   } else if (cmd === "convert") {
-    const { pos, groupSize } = parse(args);
+    const { pos, groupSize, emptyText } = parse(args);
     if (pos.length !== 2) usage();
     if (isParquet(pos[0])) await convertParquet(pos[0], pos[1], groupSize);
-    else convert(pos[0], pos[1], groupSize);
+    else convert(pos[0], pos[1], groupSize, emptyText);
   } else if (cmd === "inspect") {
     const { pos, json } = parse(args);
     if (pos.length !== 1) usage();

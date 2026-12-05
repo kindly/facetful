@@ -1,5 +1,5 @@
 //! `facetful` CLI. M1 spike scope:
-//!   facetful convert in.csv out.facetful [--row-group-size N]
+//!   facetful convert in.csv out.facetful [--row-group-size N] [--empty-text null|empty]
 //!   facetful inspect file.facetful
 //!
 //! Type inference: all-int64 -> Int64, all-float -> Float64, else Utf8;
@@ -47,7 +47,7 @@ fn main() {
         Some("sizes") => size::sizes(&args[1..]),
         Some("order") => size::order(&args[1..]),
         _ => {
-            eprintln!("usage: facetful convert in.csv out.facetful [--row-group-size N]");
+            eprintln!("usage: facetful convert in.csv out.facetful [--row-group-size N] [--empty-text null|empty]");
             eprintln!("       facetful inspect file.facetful");
             eprintln!("       facetful query file.facetful [\"select …\"]   (no SQL = REPL)");
             eprintln!("       facetful materialize in.facetful \"select …\" out.facetful [--row-group-size N]");
@@ -384,12 +384,21 @@ fn convert(args: &[String]) {
     use fmt::stream::{CsvReader, Encoder, Sniffer};
     use std::io::{Read, Write};
     let (mut input, mut output, mut group_size) = (None, None, 65536u32);
+    let mut keep_empty_text = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--row-group-size" => {
                 group_size = it.next().expect("--row-group-size needs a value").parse().unwrap()
             }
+            "--empty-text" => match it.next().map(String::as_str) {
+                Some("null") => keep_empty_text = false,
+                Some("empty") => keep_empty_text = true,
+                _ => {
+                    eprintln!("--empty-text takes null (the default) or empty");
+                    exit(2);
+                }
+            },
             _ if input.is_none() => input = Some(a.clone()),
             _ if output.is_none() => output = Some(a.clone()),
             _ => {
@@ -401,7 +410,7 @@ fn convert(args: &[String]) {
     let (input, output) = match (input, output) {
         (Some(i), Some(o)) => (i, o),
         _ => {
-            eprintln!("usage: facetful convert in.csv out.facetful [--row-group-size N]");
+            eprintln!("usage: facetful convert in.csv out.facetful [--row-group-size N] [--empty-text null|empty]");
             exit(2);
         }
     };
@@ -455,6 +464,9 @@ fn convert(args: &[String]) {
     eprintln!("{input}: {} rows, {} columns", plan.rows, plan.names.len());
     // pass 2
     let mut enc = Encoder::new(plan, group_size).unwrap_or_else(|e| fail(e));
+    if keep_empty_text {
+        enc.keep_empty_text();
+    }
     for (c, kind) in enc.schema().columns.iter().zip(fmt::compile::describe(enc.schema())) {
         eprintln!("  {}: {kind}", c.name);
     }

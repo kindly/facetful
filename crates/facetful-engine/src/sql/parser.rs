@@ -11,7 +11,7 @@ use super::span::{Diagnostic, Span};
 
 pub fn parse_query(src: &str) -> Result<Query, Diagnostic> {
     let toks = lex(src)?;
-    let mut p = Parser::new(src, toks);
+    let mut p = Parser { toks, pos: 0 };
     let q = p.query()?;
     p.expect_eof()?;
     Ok(q)
@@ -20,7 +20,7 @@ pub fn parse_query(src: &str) -> Result<Query, Diagnostic> {
 /// Parse a bare expression (used by tests and later by materialize options).
 pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
     let toks = lex(src)?;
-    let mut p = Parser::new(src, toks);
+    let mut p = Parser { toks, pos: 0 };
     let e = p.expr(0)?;
     p.expect_eof()?;
     Ok(e)
@@ -29,21 +29,6 @@ pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
 struct Parser {
     toks: Vec<SpannedTok>,
     pos: usize,
-    /// the "double-quoted" names, for SQLite's fallback to a string
-    dq: Vec<(Span, String)>,
-}
-
-impl Parser {
-    fn new(src: &str, toks: Vec<SpannedTok>) -> Self {
-        let dq = toks
-            .iter()
-            .filter_map(|t| match &t.tok {
-                Tok::QuotedIdent(s) if src.as_bytes().get(t.span.start) == Some(&b'"') => Some((t.span, s.clone())),
-                _ => None,
-            })
-            .collect();
-        Parser { toks, pos: 0, dq }
-    }
 }
 
 // Binding powers (higher binds tighter). OR < AND < NOT < cmp < || < +- < */% < unary.
@@ -292,7 +277,6 @@ impl Parser {
             offset,
             tail,
             no_from,
-            dq: self.dq.clone(),
         })
     }
 

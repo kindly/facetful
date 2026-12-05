@@ -230,7 +230,10 @@ encoding), row groups written as they finish, memory bounded by the distinct
 values plus one row group — a 200 MB / 3M-row CSV converts in ~4 s at ~70 MB
 of process memory (Node included). Types: int (narrowed), float, ISO date and
 datetime, text; repeated text is dictionary-encoded. An empty cell is NULL
-in every column, text included (`loadCsv` reads CSV the same way). `query` without SQL is a
+in every column, text included (`loadCsv` reads CSV the same way);
+`--empty-text empty` (`loadCsv(..., { emptyText: "empty" })`) keeps it as
+`""` in text columns, as 0.8 did. A number or date column's empty cell is
+NULL either way. `query` without SQL is a
 REPL; tables open lazily, so large files don't load into memory. The
 ready-made functions are registered; a `--udf` module's default export adds
 your own, as an array of `{ name, signature, fn }`.
@@ -467,10 +470,10 @@ await db.query("select * from t where country = :c and capacity > :min order by 
 - **`ORDER BY x NULLS FIRST | LAST`**.
 - **SQLite's spellings**: `[name]` and `` `name` `` as well as `"name"`; a
   trailing `;`; `select 1` or `select date('now')` with no `FROM` (one row);
-  a constant beside aggregates (`select 'all', count(*) from t`); and, as in
-  SQLite, a `"double-quoted"` name that is no column reads as a string
-  (`glob "????-??-*"`). `[ ]` and backticks never do, so a misspelt
-  `[name]` is still an error.
+  and a constant beside aggregates (`select 'all', count(*) from t`). A
+  `"double-quoted"` name is always a name: SQLite's fallback to a string
+  (which its docs call a misfeature) is not here, so a misspelt name is an
+  error with a hint.
 - **`SELECT DISTINCT`** (it is `GROUP BY` the select list, so it runs on the
   grouping fast paths), and **a select alias in `WHERE`**
   (`select country as value … where value is not null`), read as its

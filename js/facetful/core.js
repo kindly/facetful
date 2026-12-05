@@ -644,12 +644,15 @@ export class Engine {
    * Stream a CSV into a .facetful image (design.sv d51): `chunks()` returns a
    * fresh (async) iterable of Uint8Array chunks each time it is called — the
    * converter reads the input twice (types and dictionaries, then encoding)
-   * in bounded memory; the image is assembled here. Returns
-   * { bytes, rows, schema: [{ name, kind }] }.
+   * in bounded memory; the image is assembled here. `emptyText` is "null"
+   * (the default: an empty cell in a text column is NULL, as in a number
+   * column) or "empty" (it is ""). Returns { bytes, rows, schema: [{ name, kind }] }.
    */
-  async convertCsv(chunks, { groupTarget = 65536 } = {}) {
+  async convertCsv(chunks, { groupTarget = 65536, emptyText = "null" } = {}) {
     this._needsWrite("CSV conversion");
+    if (emptyText !== "null" && emptyText !== "empty") throw new Error(`emptyText is "null" or "empty", not ${JSON.stringify(emptyText)}`);
     const h = this.w.convert_begin(groupTarget);
+    if (emptyText === "empty") this.w.convert_keep_empty_text(h);
     const fail = () => {
       const n = this.w.convert_error(h, this.scratch, 4096);
       const msg = this.dec.decode(new Uint8Array(this.mem(), this.scratch, n));

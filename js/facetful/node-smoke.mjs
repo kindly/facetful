@@ -221,6 +221,15 @@ try {
     const r = engine.query(h, "select count(*) - count(name), count(*) - count(kind), count(*) - count(n), sum(case when name = '' or kind = '' then 1 else 0 end) from t");
     const got = r.columns.map((c) => c.values[0]).join(",");
     if (got !== "1,1,1,0") throw new Error(`empty CSV cells must be NULL: ${got}`);
+    // emptyText: "empty" keeps them as "" in text columns; a number column's is still NULL
+    const { bytes: kept } = await engine.convertCsv(() => (async function* () { yield new TextEncoder().encode(csv); })(), { emptyText: "empty" });
+    const { handle: h2 } = engine.openTable(kept);
+    const r2 = engine.query(h2, "select count(*) - count(name), count(*) - count(kind), count(*) - count(n), sum(case when name = '' or kind = '' then 1 else 0 end) from t");
+    const got2 = r2.columns.map((c) => c.values[0]).join(",");
+    if (got2 !== "0,0,1,2") throw new Error(`emptyText "empty" must keep "" in text columns: ${got2}`);
+    let refused = false;
+    try { await engine.convertCsv(() => (async function* () { yield new TextEncoder().encode(csv); })(), { emptyText: "blank" }); } catch (e) { refused = /emptyText is "null" or "empty"/.test(e.message); }
+    if (!refused) throw new Error("convertCsv must refuse an unknown emptyText");
   }
   let bad = false;
   try { await engine.convertCsv(() => (async function* () { yield new TextEncoder().encode("a,b\n1,2,3\n"); })()); } catch (e) { bad = /row 2 has 3 cells/.test(e.message); }

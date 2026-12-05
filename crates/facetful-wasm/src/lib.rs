@@ -1775,6 +1775,8 @@ pub struct Converter {
     reader: facetful_engine::format::stream::CsvReader,
     phase: Phase,
     group_target: u32,
+    /// an empty text cell is "" rather than NULL (convert_keep_empty_text)
+    keep_empty_text: bool,
     pending: Vec<u8>,
     error: Option<String>,
     rows: u64,
@@ -1789,12 +1791,20 @@ pub extern "C" fn convert_begin(group_target: u32) -> usize {
         reader: facetful_engine::format::stream::CsvReader::new(),
         phase: Phase::Sniff { sniffer: None },
         group_target,
+        keep_empty_text: false,
         pending: Vec::new(),
         error: None,
         rows: 0,
         schema: None,
         len_at: 0,
     })) as usize
+}
+
+/// An empty cell in a text column becomes "" rather than NULL. Call before
+/// convert_pass2.
+#[no_mangle]
+pub extern "C" fn convert_keep_empty_text(h: usize) {
+    converter(h).keep_empty_text = true;
 }
 
 fn converter(h: usize) -> &'static mut Converter {
@@ -1874,7 +1884,10 @@ pub extern "C" fn convert_pass2(h: usize) -> i32 {
         }
     };
     match facetful_engine::format::stream::Encoder::new(sniffer.finish(), c.group_target) {
-        Ok(enc) => {
+        Ok(mut enc) => {
+            if c.keep_empty_text {
+                enc.keep_empty_text();
+            }
             c.schema = Some(enc.schema().clone());
             c.len_at = enc.len_offset();
             c.reader = facetful_engine::format::stream::CsvReader::new();

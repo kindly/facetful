@@ -484,7 +484,7 @@ self.onmessage = async (e) => {
         ? () => src.stream()
         : async function* () { yield new Uint8Array(src); };
       const t0 = performance.now();
-      const { bytes, rows, schema } = await engine.convertCsv(chunks, { groupTarget: e.data.groupTarget });
+      const { bytes, rows, schema } = await engine.convertCsv(chunks, { groupTarget: e.data.groupTarget, emptyText: e.data.emptyText });
       if (e.data.persist) await opfsWrite(e.data.persist, bytes);
       const { handle } = engine.openTable(bytes);
       setTable(e.data.name, handle);

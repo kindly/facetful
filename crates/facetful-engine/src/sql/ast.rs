@@ -161,7 +161,4 @@ pub struct Query {
     /// no FROM (`select 1`): no columns in scope, and one row — the
     /// table's first, read for nothing but its existence
     pub no_from: bool,
-    /// where the statement wrote a "double-quoted" name: one that is no
-    /// column reads as the string, as in SQLite
-    pub dq: Vec<(Span, String)>,
 }
