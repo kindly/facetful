@@ -14,11 +14,11 @@ facetful-engine = { path = "../facetful-engine", default-features = false }
 [features]
 default = ["search", "write"]
 search = ["facetful-engine/search"]
-# joins, CTEs and subqueries, materialize, compileTable (Parquet) and CSV
-# conversion: everything that writes an image. Off in the lite build.
+# joins, CTEs and subqueries, materialize and compileTable (Parquet):
+# everything that writes an image on a page. Off in the lite build.
 write = ["facetful-engine/write"]
-# pack, unpack, split and the size reports: what a publisher runs and a page
-# never does. Only in the build the facetful command loads
+# CSV conversion, pack, unpack, split and the size reports: what a publisher
+# runs and a page never does. Only in the build the facetful command loads
 # (facetful_cli.wasm), so pages do not download it.
 publish = ["write"]
 # size-optimize the cold functions here and in the engine and format crates

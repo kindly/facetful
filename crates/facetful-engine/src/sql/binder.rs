@@ -97,6 +97,61 @@ impl Bound {
             | Bound::Binary { ty, .. } => *ty,
         }
     }
+
+    /// Append the expression's mask-cache key: a prefix code, so two
+    /// expressions share a key only when they are the same expression.
+    /// Written by hand — `{:?}` would say the same and bring the derived
+    /// `Debug` of every type here into the wasm.
+    #[cfg_attr(feature = "small", optimize(size))]
+    pub fn write_key(&self, out: &mut String) {
+        use crate::{key_num, key_str};
+        let ty = |out: &mut String, t: Ty| out.push(char::from(b'a' + t as u8));
+        match self {
+            Bound::Number(n, is_float) => {
+                out.push(if *is_float { 'F' } else { 'N' });
+                key_num(out, n.to_bits());
+            }
+            Bound::Str(s) => {
+                out.push('S');
+                key_str(out, s);
+            }
+            Bound::Null => out.push('Z'),
+            Bound::Column { index, ty: t } => {
+                out.push('C');
+                key_num(out, *index as u64);
+                ty(out, *t);
+            }
+            Bound::Call { func, args, ty: t } => {
+                out.push('K');
+                key_str(out, func.name);
+                // two functions of one name are a builtin and a user's, or a
+                // user's defined twice: the id tells them apart
+                if let Sig::Udf { id, .. } = func.sig {
+                    out.push('#');
+                    key_num(out, id as u64);
+                }
+                key_num(out, args.len() as u64);
+                for a in args {
+                    a.write_key(out);
+                }
+                ty(out, *t);
+            }
+            Bound::Unary { op, expr, ty: t } => {
+                out.push('U');
+                key_num(out, *op as u64);
+                expr.write_key(out);
+                ty(out, *t);
+            }
+            Bound::Binary { op, lhs, rhs, ty: t } => {
+                out.push('B');
+                key_num(out, *op as u64);
+                lhs.write_key(out);
+                rhs.write_key(out);
+                ty(out, *t);
+            }
+            Bound::Set(s) => s.write_key(out),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -426,7 +426,7 @@ pub(super) fn packed_key_lanes(
     cols: &[usize],
     dims: &[DirectDim],
     cards: &[usize],
-    dicts: &HashMap<usize, Rc<Vec<VStr>>>,
+    dicts: &super::ColMap<Rc<Vec<VStr>>>,
 ) -> Vec<(GroupCol, Option<Rc<Vec<u8>>>)> {
     let (nd, n) = (cols.len(), codes.len());
     let mut per_dim: Vec<Vec<usize>> = vec![vec![0; n]; nd];

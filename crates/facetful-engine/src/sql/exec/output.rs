@@ -256,7 +256,7 @@ pub(super) fn project<S: ReadAt>(
         .filter(|(_, s)| matches!(s, Some(SelSrc::Deferred)))
         .map(|(i, _)| i)
         .collect();
-    let mut late: HashMap<usize, OutCol> = HashMap::default();
+    let mut late: ColMap<OutCol> = ColMap::default();
     if !deferred.is_empty() {
         let ctxs = ctxs.expect("deferred select sources need the groups' lanes");
         // the surviving rows of each group, in ref order; a ref becomes
@@ -362,37 +362,38 @@ pub(super) fn cmp_keys(a: &[Val], b: &[Val], order_by: &[(Bound, SortDir)]) -> c
 /// Sort a permutation of indices by their packed numeric keys — `nk`
 /// `(validity, bits)` pairs per index. Unstable, and deliberately without
 /// an index tiebreak: making every key distinct defeats the sort's
-/// equal-element fast path, which real data (capacities, years) hits hard —
+/// equal-element pass, which real data (capacities, years) hits hard —
 /// measured +9% on a two-key sort of 183K rows. A caller that wants
-/// deterministic ties appends one as an extra key. One instantiation serves
-/// every caller: each distinct closure handed to `sort_by` is a separate
-/// copy of the algorithm.
+/// deterministic ties appends one as an extra key. Its own inlined copy of
+/// the sort (`sort_copy_by`): through the shared `dyn` one this measured
+/// 1.96x on a two-key sort of 183K rows.
 pub(super) fn sort_perm_packed(perm: &mut [u32], flat: &[(u8, u64)], nk: usize) {
-    perm.sort_unstable_by(move |&a, &b| {
+    crate::format::sort::sort_copy_by(perm, |&a, &b| {
         let (ia, ib) = (a as usize * nk, b as usize * nk);
         flat[ia..ia + nk].cmp(&flat[ib..ib + nk])
     });
 }
 
 /// Single-key numeric sorts over 16-byte `(validity, bits, payload)`
-/// tuples — every caller in the crate sorts through one of these two, so
-/// there are two instantiations of the algorithm, not one per call site.
-/// Two on purpose: the key is the first two fields here, because real data
-/// ties constantly and a tiebreak defeats the sort's equal-element fast path
-/// (measured +10% on the 183K-row full sort) …
+/// tuples — every caller in the crate sorts through one of these two, each
+/// an inlined copy of the sort (about 1 KB; through the shared `dyn` one the
+/// 183K-row full sort measured 1.9x). Two on purpose: the key is the first
+/// two fields here, because real data ties constantly and a tiebreak defeats
+/// the sort's equal-element pass (measured +10% on the 183K-row full sort) …
 pub(crate) fn sort_keyed2(v: &mut [(u8, u64, u32)]) {
-    v.sort_unstable_by_key(|t| (t.0, t.1));
+    crate::format::sort::sort_copy_by(v, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
 }
 
 /// … and here the payload (a gid) is the tiebreak, so ties keep a
 /// deterministic order — worth it where the rows are groups a UI will show.
 pub(super) fn sort_keyed3(v: &mut [(u8, u64, u32)]) {
-    v.sort_unstable_by_key(|t| (t.0, t.1, t.2));
+    crate::format::sort::sort_copy_by(v, |a, b| a.cmp(b));
 }
 
-/// Sort a permutation by materialized key tuples through `cmp_sql`. Stable.
-/// Concrete `&[Vec<Val>]` rather than a closure or `dyn`: one instantiation,
-/// static dispatch (a `dyn` call per compare measured +10% on a text sort).
+/// Sort a permutation by materialized key tuples through `cmp_sql`. Stable
+/// (the shared sort is a merge sort), whatever order `perm` arrives in. The
+/// compare is a `dyn` call: against a text compare that costs nothing
+/// measurable, and the shared sort is the one copy every cold sort uses too.
 pub(super) fn sort_perm_keys(perm: &mut [u32], keys: &[Vec<Val>], order_by: &[(Bound, SortDir)]) {
-    perm.sort_by(|&a, &b| cmp_keys(&keys[a as usize], &keys[b as usize], order_by));
+    crate::format::sort::sort_u32_by(perm, &mut |a, b| cmp_keys(&keys[a as usize], &keys[b as usize], order_by));
 }

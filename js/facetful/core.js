@@ -60,7 +60,7 @@ export class Engine {
   constructor(exports) {
     this.w = exports;
     // which build: "full" has search(), "sql" writes images (joins, CTEs,
-    // subqueries, Parquet, CSV), "lite" has neither
+    // subqueries, Parquet), "lite" has neither
     this.build = exports.table_search_index_begin ? "full" : exports.compile_begin ? "sql" : "lite";
     this.scratch = u32(this.w.alloc(4096));
     this.enc = new TextEncoder();
@@ -647,9 +647,10 @@ export class Engine {
    * in bounded memory; the image is assembled here. `emptyText` is "null"
    * (the default: an empty cell in a text column is NULL, as in a number
    * column) or "empty" (it is ""). Returns { bytes, rows, schema: [{ name, kind }] }.
+   * Only in the facetful command's build: a page loads images, not CSV.
    */
   async convertCsv(chunks, { groupTarget = 65536, emptyText = "null" } = {}) {
-    this._needsWrite("CSV conversion");
+    this._needsPublish("CSV conversion");
     if (emptyText !== "null" && emptyText !== "empty") throw new Error(`emptyText is "null" or "empty", not ${JSON.stringify(emptyText)}`);
     const h = this.w.convert_begin(groupTarget);
     if (emptyText === "empty") this.w.convert_keep_empty_text(h);
@@ -700,14 +701,14 @@ export class Engine {
     return { bytes, rows, schema };
   }
 
-  /** The lite build writes no images: no compiling (Parquet), CSV
-   *  conversion, materialize, joins, CTEs or subqueries. */
+  /** The lite build writes no images: no compiling (Parquet),
+   *  materialize, joins, CTEs or subqueries. */
   _needsWrite(what) {
     if (!this.w.compile_begin) throw new Error(`${what} needs the sql or full facetful build (this one is lite)`);
   }
 
   _needsPublish(what) {
-    if (!this.w.image_pack) throw new Error(`${what} needs the facetful command's build (facetful_cli.wasm): the builds for pages leave the publishing commands out`);
+    if (!this.w.image_pack) throw new Error(`${what} needs the facetful command's build (facetful_cli.wasm): the builds for pages leave the publishing commands and CSV conversion out`);
   }
 
   /** Make `handle` reachable by `name` from other tables' queries (FROM / JOIN). */

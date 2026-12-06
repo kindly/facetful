@@ -53,6 +53,29 @@ pub(crate) fn sort_small<T: Ord>(v: &mut [T]) {
     }
 }
 
+/// Append `v` to a cache key: hex digits, low first, then `;`. Keys are
+/// compared, never read, so the digit order is free — and this is a few
+/// dozen bytes where `{}` pulls in the formatter.
+#[cfg_attr(feature = "small", optimize(size))]
+pub(crate) fn key_num(out: &mut String, mut v: u64) {
+    loop {
+        out.push(char::from(b"0123456789abcdef"[(v & 15) as usize]));
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    out.push(';');
+}
+
+/// Append a string to a cache key, length first, so two strings never run
+/// together into a third.
+#[cfg_attr(feature = "small", optimize(size))]
+pub(crate) fn key_str(out: &mut String, s: &str) {
+    key_num(out, s.len() as u64);
+    out.push_str(s);
+}
+
 #[cfg(any(feature = "search", feature = "write"))]
 thread_local! {
     /// Bumped whenever a table's word index comes or goes (`search_generation`).

@@ -714,10 +714,13 @@ fn resolve_joins<S: ReadAt>(
             matched: false,
         };
         let prefix = format!(
-            "join\u{1}{}\u{1}{}\u{1}{:?}\u{1}{}\u{1}",
+            "join\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}",
             target_key(&left, cat),
             target_key(&right, cat),
-            kind,
+            match kind {
+                crate::join::JoinKind::Left => "Left",
+                crate::join::JoinKind::Inner => "Inner",
+            },
             keys.iter().map(|(l, r)| format!("{l}={r}")).collect::<Vec<_>>().join(",")
         );
         // right columns are keyed as stored: `col` or `col>alias_col`

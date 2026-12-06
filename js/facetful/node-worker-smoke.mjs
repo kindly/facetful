@@ -197,13 +197,11 @@ await ok({ cmd: "dropSearchIndex", table: "t" });
   await ok({ cmd: "dropSearchIndex", table: "t" });
 }
 
-// loadCsv with a buffer source (the Blob path needs a browser); it must
-// reproduce the checked-in image's row count and be queryable by name
-const csv = fs.readFileSync(new URL("data-200000.csv", spike));
-const c = await ok({ cmd: "loadCsv", name: "c", source: toBuffer(csv) });
-if (c.rows !== 200000) throw new Error(`loadCsv rows ${c.rows}`);
-r = await ok({ cmd: "query", table: "c", sql: "select country from c order by country limit 1" });
-if (text(r.result.columns[0], 0) !== "country_0") throw new Error(`loadCsv query ${text(r.result.columns[0], 0)}`);
+// CSV is converted ahead of time by the command, never on a page
+{
+  const res = await send({ cmd: "loadCsv", name: "c", source: new ArrayBuffer(4) });
+  if (res.ok) throw new Error("loadCsv must be gone from the worker");
+}
 
 // dictText: codes + dictionary cross the boundary, decoded on the page side
 r = await ok({ cmd: "query", table: "t", sql: "select country from t where capacity > 3 order by id", dictText: true });
@@ -239,7 +237,7 @@ if (be.ok || !be.isQueryError || !/statement 1: .*unknown column 'contry'/s.test
 // memoryStats: the worker's wasm high-water and table count
 {
   const m = await ok({ cmd: "memoryStats" });
-  if (!(m.wasmBytes > 1 << 20) || m.tables !== 5) throw new Error(`memoryStats ${JSON.stringify(m)}`);
+  if (!(m.wasmBytes > 1 << 20) || m.tables !== 4) throw new Error(`memoryStats ${JSON.stringify(m)}`);
 }
 
 // retained results (prepare / page / sortHandle / closeHandle): blocks of a
@@ -409,4 +407,4 @@ if (e.ok || !e.isQueryError || !/unknown column 'contry'/.test(e.error)) throw n
   }
 }
 
-console.log("worker smoke: OK (load, query, calls before init, materialize, join, loadCsv, dictText, registerFunction, result handles, errors)");
+console.log("worker smoke: OK (load, query, calls before init, materialize, join, dictText, registerFunction, result handles, errors)");

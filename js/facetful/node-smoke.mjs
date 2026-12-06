@@ -219,36 +219,41 @@ try {
   console.log(`udf: OK (regexp matched ${n1} rows; cached rerun ${cached.toFixed(2)} ms)`);
 }
 
-// streaming CSV conversion through the wasm: chunked feeds, byte-identical to the CLI image
+// streaming CSV conversion through the wasm: chunked feeds, byte-identical to
+// the CLI image. Only the command's build converts CSV; a page's refuses by name
 {
+  const cli = await instantiate(readFileSync(new URL("target/wasm32-unknown-unknown/release/facetful_cli.wasm", root)));
+  let named = false;
+  try { await engine.convertCsv(() => (async function* () {})()); } catch (e) { named = /facetful_cli\.wasm/.test(e.message); }
+  if (!named) throw new Error("the page build must refuse CSV conversion, naming the command's build");
   const csv = readFileSync(new URL("spikes/facet-spike/data-200000.csv", root));
   const chunks = () => (async function* () { for (let i = 0; i < csv.byteLength; i += 700_001) yield csv.subarray(i, Math.min(i + 700_001, csv.byteLength)); })();
   const t0 = performance.now();
-  const { bytes, rows, schema } = await engine.convertCsv(chunks);
+  const { bytes, rows, schema } = await cli.convertCsv(chunks);
   const ref = readFileSync(new URL("spikes/facet-spike/data-200000.facetful", root));
   if (rows !== 200000 || bytes.byteLength !== ref.byteLength || Buffer.compare(Buffer.from(bytes), ref) !== 0) throw new Error(`convertCsv: ${rows} rows, ${bytes.byteLength} bytes, differs from the CLI image`);
   if (schema.length !== 8 || schema[6].kind !== "float64") throw new Error(`convertCsv schema: ${JSON.stringify(schema)}`);
   // an empty cell is NULL in text columns (plain and dictionary) as in number ones
   {
     const csv = "name,kind,n\nalpha,x,1\n,x,\nbeta,,3\ngamma,x,4\ndelta,y,5\neps,x,6\nzeta,x,7\neta,y,8\n"; // kind: 3 values over 8 rows, a dictionary
-    const { bytes } = await engine.convertCsv(() => (async function* () { yield new TextEncoder().encode(csv); })());
-    const { handle: h } = engine.openTable(bytes);
-    if (!engine.describe(h).columns.find((c) => c.name === "kind").kind.includes("dict")) throw new Error(`kind should be a dictionary: ${JSON.stringify(engine.describe(h))}`);
-    const r = engine.query(h, "select count(*) - count(name), count(*) - count(kind), count(*) - count(n), sum(case when name = '' or kind = '' then 1 else 0 end) from t");
+    const { bytes } = await cli.convertCsv(() => (async function* () { yield new TextEncoder().encode(csv); })());
+    const { handle: h } = cli.openTable(bytes);
+    if (!cli.describe(h).columns.find((c) => c.name === "kind").kind.includes("dict")) throw new Error(`kind should be a dictionary: ${JSON.stringify(cli.describe(h))}`);
+    const r = cli.query(h, "select count(*) - count(name), count(*) - count(kind), count(*) - count(n), sum(case when name = '' or kind = '' then 1 else 0 end) from t");
     const got = r.columns.map((c) => c.values[0]).join(",");
     if (got !== "1,1,1,0") throw new Error(`empty CSV cells must be NULL: ${got}`);
     // emptyText: "empty" keeps them as "" in text columns; a number column's is still NULL
-    const { bytes: kept } = await engine.convertCsv(() => (async function* () { yield new TextEncoder().encode(csv); })(), { emptyText: "empty" });
-    const { handle: h2 } = engine.openTable(kept);
-    const r2 = engine.query(h2, "select count(*) - count(name), count(*) - count(kind), count(*) - count(n), sum(case when name = '' or kind = '' then 1 else 0 end) from t");
+    const { bytes: kept } = await cli.convertCsv(() => (async function* () { yield new TextEncoder().encode(csv); })(), { emptyText: "empty" });
+    const { handle: h2 } = cli.openTable(kept);
+    const r2 = cli.query(h2, "select count(*) - count(name), count(*) - count(kind), count(*) - count(n), sum(case when name = '' or kind = '' then 1 else 0 end) from t");
     const got2 = r2.columns.map((c) => c.values[0]).join(",");
     if (got2 !== "0,0,1,2") throw new Error(`emptyText "empty" must keep "" in text columns: ${got2}`);
     let refused = false;
-    try { await engine.convertCsv(() => (async function* () { yield new TextEncoder().encode(csv); })(), { emptyText: "blank" }); } catch (e) { refused = /emptyText is "null" or "empty"/.test(e.message); }
+    try { await cli.convertCsv(() => (async function* () { yield new TextEncoder().encode(csv); })(), { emptyText: "blank" }); } catch (e) { refused = /emptyText is "null" or "empty"/.test(e.message); }
     if (!refused) throw new Error("convertCsv must refuse an unknown emptyText");
   }
   let bad = false;
-  try { await engine.convertCsv(() => (async function* () { yield new TextEncoder().encode("a,b\n1,2,3\n"); })()); } catch (e) { bad = /row 2 has 3 cells/.test(e.message); }
+  try { await cli.convertCsv(() => (async function* () { yield new TextEncoder().encode("a,b\n1,2,3\n"); })()); } catch (e) { bad = /row 2 has 3 cells/.test(e.message); }
   if (!bad) throw new Error("convertCsv must report ragged rows");
   console.log(`csv convert: OK (${rows} rows, ${(performance.now() - t0).toFixed(0)} ms, byte-identical)`);
 }

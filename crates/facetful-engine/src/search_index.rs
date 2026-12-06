@@ -114,42 +114,56 @@ pub fn for_each_word(text: &[u8], buf: &mut Vec<u8>, mut emit: impl FnMut(&[u8])
             i += 1;
         }
     } else {
-        let mut tmp = [0u8; 4];
-        let s = String::from_utf8_lossy(text);
-        // ASCII characters (most, even here) skip the table lookups
-        let in_word = |c: char| if c.is_ascii() { c.is_ascii_alphanumeric() } else { c.is_alphanumeric() || is_mark(c) };
-        let mut chars = s.chars().peekable();
-        // whether the word's last letter or digit was a digit
-        let mut last_digit = false;
-        while let Some(c) = chars.next() {
-            if (0x300..0x370).contains(&(c as u32)) {
-                continue; // an accent written separately: dropped, the word runs on
+        // one copy of the Unicode path for every caller: it is most of this
+        // function's code, and text that takes it pays for table lookups
+        // that dwarf the indirect call
+        return for_each_word_unicode(text, buf, &mut emit);
+    }
+    if !buf.is_empty() {
+        emit(buf);
+        buf.clear();
+    }
+}
+
+/// `for_each_word` for text that is not all ASCII.
+#[inline(never)]
+#[cfg_attr(feature = "small", optimize(size))]
+fn for_each_word_unicode(text: &[u8], buf: &mut Vec<u8>, emit: &mut dyn FnMut(&[u8])) {
+    let mut tmp = [0u8; 4];
+    let s = String::from_utf8_lossy(text);
+    // ASCII characters (most, even here) skip the table lookups
+    let in_word = |c: char| if c.is_ascii() { c.is_ascii_alphanumeric() } else { c.is_alphanumeric() || is_mark(c) };
+    let mut chars = s.chars().peekable();
+    // whether the word's last letter or digit was a digit
+    let mut last_digit = false;
+    while let Some(c) = chars.next() {
+        if (0x300..0x370).contains(&(c as u32)) {
+            continue; // an accent written separately: dropped, the word runs on
+        }
+        if c.is_ascii_alphanumeric() {
+            buf.push(c.to_ascii_lowercase() as u8);
+            last_digit = c.is_ascii_digit();
+        } else if in_word(c) {
+            for l in fold(c).to_lowercase() {
+                buf.extend_from_slice(fold(l).encode_utf8(&mut tmp).as_bytes());
             }
-            if c.is_ascii_alphanumeric() {
-                buf.push(c.to_ascii_lowercase() as u8);
-                last_digit = c.is_ascii_digit();
-            } else if in_word(c) {
-                for l in fold(c).to_lowercase() {
-                    buf.extend_from_slice(fold(l).encode_utf8(&mut tmp).as_bytes());
-                }
-                if c.is_alphanumeric() {
-                    last_digit = c.is_numeric();
-                }
-            } else if (c == '\'' || c == '\u{2019}') && !buf.is_empty() && chars.peek().is_some_and(|&n| n.is_alphanumeric()) {
-                let mut ahead = chars.clone();
-                let next = ahead.next().unwrap();
-                if matches!(next, 's' | 'S') && !ahead.next().is_some_and(in_word) {
-                    chars.next(); // a possessive 's: the word ends before it
-                    emit(buf);
-                    buf.clear();
-                } else if last_digit != next.is_numeric() {
-                    emit(buf); // a letter and a digit: two words
-                    buf.clear();
-                }
-            } else if !buf.is_empty() {
+            if c.is_alphanumeric() {
+                last_digit = c.is_numeric();
+            }
+        } else if (c == '\'' || c == '\u{2019}') && !buf.is_empty() && chars.peek().is_some_and(|&n| n.is_alphanumeric()) {
+            let mut ahead = chars.clone();
+            let next = ahead.next().unwrap();
+            if matches!(next, 's' | 'S') && !ahead.next().is_some_and(in_word) {
+                chars.next(); // a possessive 's: the word ends before it
                 emit(buf);
                 buf.clear();
+            } else if last_digit != next.is_numeric() {
+                emit(buf); // a letter and a digit: two words
+                buf.clear();
             }
+        } else if !buf.is_empty() {
+            emit(buf);
+            buf.clear();
         }
     }
     if !buf.is_empty() {
@@ -228,7 +242,7 @@ impl GroupIndex {
             }
             count[id] += 1;
         }
-        touched.sort_unstable();
+        crate::format::sort::sort_u32(touched);
         // count[id] becomes the bucket's start; ends follow from the next start
         let mut pos = 0u32;
         for &id in touched.iter() {
@@ -265,7 +279,7 @@ impl GroupIndex {
             }
             if !ordered {
                 // not reachable from `build`; kept so the list stays a set
-                b.sort_unstable();
+                crate::format::sort::sort(b);
                 n = 1;
                 for k in 1..b.len() {
                     if b[k] != b[n - 1] {
@@ -310,7 +324,7 @@ impl GroupIndex {
     #[cfg_attr(feature = "small", optimize(size))]
     fn renumber(&mut self, to: impl Fn(u32) -> u32) {
         let mut both: Vec<(u32, Entry)> = self.ids.iter().map(|&id| to(id)).zip(self.entries.iter().copied()).collect();
-        both.sort_unstable_by_key(|&(id, _)| id);
+        crate::format::sort::sort_copy_by(&mut both, |a, b| a.0.cmp(&b.0));
         for (k, (id, e)) in both.into_iter().enumerate() {
             self.ids[k] = id;
             self.entries[k] = e;
@@ -861,7 +875,7 @@ impl IndexBuilder {
     #[cfg_attr(feature = "small", optimize(size))]
     pub fn new<S: ReadAt>(table: &mut Table<S>, cols: &[usize]) -> Result<IndexBuilder, FormatError> {
         let mut cols = cols.to_vec();
-        cols.sort_unstable();
+        crate::sort_small(&mut cols);
         cols.dedup();
         check_table(table.catalog(), &cols)?;
         let t = now();
@@ -876,7 +890,7 @@ impl IndexBuilder {
                     .map(|s| {
                         let mut ids = Vec::new();
                         for_each_word(s.as_bytes(), &mut buf, |w| ids.push(vocab.id(w)));
-                        ids.sort_unstable();
+                        crate::format::sort::sort_u32(&mut ids);
                         ids.dedup();
                         ids
                     })
@@ -968,7 +982,7 @@ impl IndexBuilder {
         let t = now();
         let unsorted = vocab.into_words();
         let mut order: Vec<u32> = (0..unsorted.len() as u32).collect();
-        order.sort_unstable_by(|&a, &b| unsorted.get(a as usize).cmp(unsorted.get(b as usize)));
+        crate::format::sort::sort_u32_by(&mut order, &mut |a, b| unsorted.get(a as usize).cmp(unsorted.get(b as usize)));
         let mut rank = vec![0u32; unsorted.len()];
         let mut words = Words { bytes: Vec::with_capacity(unsorted.bytes.len()), ends: Vec::with_capacity(unsorted.len()) };
         for (r, &id) in order.iter().enumerate() {
@@ -986,7 +1000,7 @@ impl IndexBuilder {
         // counts twice: the counts guide "too broad" and spell checking)
         let mut dicts = Vec::new();
         let mut dict_cols: Vec<usize> = dict_words.keys().copied().collect();
-        dict_cols.sort_unstable();
+        crate::sort_small(&mut dict_cols);
         for c in dict_cols {
             let (mut per_value, value_rows) = dict_words.remove(&c).unwrap();
             for (code, ids) in per_value.iter_mut().enumerate() {
@@ -1094,7 +1108,7 @@ fn edits1(w: &[u8]) -> Vec<Vec<u8>> {
             out.push(s);
         }
     }
-    out.sort_unstable();
+    crate::format::sort::sort(&mut out);
     out.dedup();
     out.retain(|v| v != w);
     out
@@ -1197,7 +1211,7 @@ fn inflections(w: &[u8], is_word: impl Fn(&[u8]) -> bool) -> Vec<Vec<u8>> {
         return Vec::new();
     }
     let mut out: Vec<Vec<u8>> = bases(w).iter().filter(|b| b.as_slice() == w || is_word(b)).flat_map(|b| forms_of(b)).collect();
-    out.sort_unstable();
+    crate::format::sort::sort(&mut out);
     out.dedup();
     out.retain(|f| f != w);
     out
@@ -1230,7 +1244,7 @@ fn spelling_variants(w: &[u8]) -> Vec<Vec<u8>> {
             }
         }
     }
-    out.sort_unstable();
+    crate::format::sort::sort(&mut out);
     out.dedup();
     out.retain(|v| v != w);
     out
@@ -1954,7 +1968,7 @@ impl SearchIndex {
         if best == 0 || (own_rows > 0 && own_rows * TYPO_RATIO > best) {
             return forms;
         }
-        cands.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        crate::format::sort::sort_by(&mut cands, |a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
         cands.retain(|c| c.2 * KEEP_BELOW_BEST >= best);
         cands.truncate(CORRECTIONS);
         for (text, ids, rows) in cands {

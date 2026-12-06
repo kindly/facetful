@@ -172,7 +172,18 @@ pub fn describe(schema: &Schema) -> Vec<String> {
             if c.is_dict() {
                 format!("utf8/dict (u{} codes)", c.code_width() * 8)
             } else {
-                format!("{:?}", c.ty).to_lowercase()
+                match c.ty {
+                    ColumnType::Bool => "bool",
+                    ColumnType::Int8 => "int8",
+                    ColumnType::Int16 => "int16",
+                    ColumnType::Int32 => "int32",
+                    ColumnType::Int64 => "int64",
+                    ColumnType::Float64 => "float64",
+                    ColumnType::Utf8 => "utf8",
+                    ColumnType::Date => "date",
+                    ColumnType::Timestamp => "timestamp",
+                }
+                .to_string()
             }
         })
         .collect()

@@ -267,10 +267,68 @@ fn fold_query<'a>(
     out
 }
 
+/// A map keyed by column (or select-item) index: a list, searched in order.
+/// A query touches a handful of columns, so this is as fast as hashing them,
+/// and a hash map is about 2 KB of wasm for every value type it holds.
+#[derive(Clone)]
+pub(crate) struct ColMap<V>(Vec<(usize, V)>);
+
+impl<V> Default for ColMap<V> {
+    fn default() -> Self {
+        ColMap(Vec::new())
+    }
+}
+
+impl<V> ColMap<V> {
+    #[inline]
+    pub(crate) fn get(&self, k: &usize) -> Option<&V> {
+        self.0.iter().find(|e| e.0 == *k).map(|e| &e.1)
+    }
+    #[inline]
+    pub(crate) fn contains_key(&self, k: &usize) -> bool {
+        self.0.iter().any(|e| e.0 == *k)
+    }
+    pub(crate) fn insert(&mut self, k: usize, v: V) {
+        match self.0.iter_mut().find(|e| e.0 == k) {
+            Some(e) => e.1 = v,
+            None => self.0.push((k, v)),
+        }
+    }
+    pub(crate) fn remove(&mut self, k: &usize) -> Option<V> {
+        let i = self.0.iter().position(|e| e.0 == *k)?;
+        Some(self.0.swap_remove(i).1)
+    }
+    #[cfg(feature = "search")]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().map(|e| &e.1)
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&usize, &V)> {
+        self.0.iter().map(|e| (&e.0, &e.1))
+    }
+}
+
+impl<V> std::ops::Index<&usize> for ColMap<V> {
+    type Output = V;
+    #[inline]
+    fn index(&self, k: &usize) -> &V {
+        self.get(k).expect("column not loaded")
+    }
+}
+
+impl<V> FromIterator<(usize, V)> for ColMap<V> {
+    fn from_iter<I: IntoIterator<Item = (usize, V)>>(it: I) -> Self {
+        let mut m = ColMap::default();
+        for (k, v) in it {
+            m.insert(k, v);
+        }
+        m
+    }
+}
+
 /// Per-row-group column lanes, keyed by column index.
-type Cols = HashMap<usize, (GroupCol, Option<Rc<Vec<u8>>>)>;
+type Cols = ColMap<(GroupCol, Option<Rc<Vec<u8>>>)>;
 /// Dictionaries of every dict column the query touches.
-type Dicts = HashMap<usize, Rc<Vec<VStr>>>;
+type Dicts = ColMap<Rc<Vec<VStr>>>;
 
 /// Load `which` columns of row group `g` into `cols` (those not already
 /// there), `cap` rows deep.
@@ -394,7 +452,7 @@ impl<'q> Shared<'q> {
         if let Some(f) = &q.filter {
             collect_columns(f, &mut needed);
         }
-        let mut dicts: Dicts = HashMap::default();
+        let mut dicts: Dicts = ColMap::default();
         for &c in &needed {
             if table.catalog().schema.columns.get(c).is_some_and(|d| d.is_dict()) && !dicts.contains_key(&c) {
                 dicts.insert(c, table.dictionary_rc(c)?);
@@ -538,7 +596,7 @@ pub fn filter_rows<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery) -> Result<Ve
             out.push(Some(vec![0u8; rows]));
             continue;
         }
-        let mut cols: Cols = HashMap::default();
+        let mut cols: Cols = ColMap::default();
         let keep = where_mask(table, g, rows, &sh.conjuncts, &sh.dicts, &mut cols, &sh.search)?;
         // an empty mask means "nothing kept" (see where_mask)
         out.push(keep.map(|k| if k.is_empty() { vec![0u8; rows] } else { k }));
@@ -576,7 +634,7 @@ pub fn execute<S: ReadAt>(
         }
         sh.scanned_groups += 1;
         let rows = table.group_rows(g);
-        let mut cols: Cols = HashMap::default();
+        let mut cols: Cols = ColMap::default();
         let keep = where_mask(table, g, rows, &sh.conjuncts, &sh.dicts, &mut cols, &sh.search)?;
         // fully filtered out: nothing else to load or evaluate for this group
         if keep.as_ref().is_some_and(|k| k.iter().all(|&b| b == 0)) {

@@ -198,7 +198,11 @@ pub(super) fn conjuncts_of<S: ReadAt>(table: &Table<S>, filter: Option<&Bound>) 
             // mask: key those on the folded needle rather than the literal
             let key = match &like {
                 Some(lk) => format!("like:{}:{}", lk.col, lk.needle),
-                None => format!("{expr:?}"),
+                None => {
+                    let mut k = String::from("e:");
+                    expr.write_key(&mut k);
+                    k
+                }
             };
             #[cfg(feature = "search")]
             {
@@ -209,7 +213,14 @@ pub(super) fn conjuncts_of<S: ReadAt>(table: &Table<S>, filter: Option<&Bound>) 
                 let key = match &search {
                     Some(s) => {
                         let ix = table.search_index().is_some_and(|i| i.cols == s.cols);
-                        format!("search:{}:{:?}{}", s.scope, s.items, if ix { "#ix" } else { "" })
+                        let mut k = format!("search:{}:", s.scope);
+                        for it in &s.items {
+                            it.write_key(&mut k);
+                        }
+                        if ix {
+                            k.push_str("#ix");
+                        }
+                        k
                     }
                     None => key,
                 };

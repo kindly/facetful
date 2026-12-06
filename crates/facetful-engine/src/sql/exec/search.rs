@@ -80,6 +80,41 @@ pub(super) enum Item {
     Phrase(Phrase),
 }
 
+impl Item {
+    /// The item's part of a whole search conjunct's mask-cache key.
+    #[cfg_attr(feature = "small", optimize(size))]
+    pub(super) fn write_key(&self, out: &mut String) {
+        match self {
+            Item::Word(w) => {
+                out.push(match (w.prefix, w.literal) {
+                    (false, false) => 'w',
+                    (true, false) => 'p',
+                    (false, true) => 'l',
+                    (true, true) => 'm',
+                });
+                crate::key_str(out, &w.text);
+            }
+            Item::Phrase(p) => {
+                out.push(if p.prefix { 'r' } else { 'q' });
+                crate::key_num(out, p.words.len() as u64);
+                for w in &p.words {
+                    crate::key_str(out, w);
+                }
+            }
+        }
+    }
+}
+
+/// The searched columns as the mask cache's scope.
+#[cfg_attr(feature = "small", optimize(size))]
+fn scope_of(cols: &[usize]) -> String {
+    let mut s = String::new();
+    for &c in cols {
+        crate::key_num(&mut s, c as u64);
+    }
+    s
+}
+
 /// Per (dictionary column, item key): which values hold the word or phrase.
 type DictTables = std::cell::RefCell<HashMap<(usize, String), Rc<Vec<bool>>>>;
 
@@ -255,9 +290,9 @@ pub(super) fn spec_of(b: &Bound) -> Option<Spec> {
         })
         .collect();
     let mut cols = cols?;
-    cols.sort_unstable();
+    crate::sort_small(&mut cols);
     cols.dedup();
-    let scope = format!("{cols:?}");
+    let scope = scope_of(&cols);
     Some(Spec { cols, items: parse(q), scope, dict_tables: Default::default(), index_forms: Default::default(), phrase_values: Default::default() })
 }
 
@@ -517,7 +552,7 @@ pub(super) fn eval_search(args: &[Bound], ctx: &GroupCtx) -> VV {
     let mut sorted = col_ids.clone();
     crate::sort_small(&mut sorted);
     sorted.dedup();
-    let lanes: HashMap<usize, VV> = sorted.iter().map(|&c| (c, eval_vec(&Bound::Column { index: c, ty: Ty::Text }, ctx))).collect();
+    let lanes: ColMap<VV> = sorted.iter().map(|&c| (c, eval_vec(&Bound::Column { index: c, ty: Ty::Text }, ctx))).collect();
     let indexed = ctx.search.index_for(&sorted);
     let all: Vec<u32> = (0..rows as u32).collect();
     let mut buf = Vec::new();
@@ -610,7 +645,7 @@ pub struct Suggestions {
 
 #[cfg_attr(feature = "small", optimize(size))]
 fn spec_for(cols: &[usize], items: Vec<Item>) -> Spec {
-    Spec { cols: cols.to_vec(), items, scope: format!("{cols:?}"), dict_tables: Default::default(), index_forms: Default::default(), phrase_values: Default::default() }
+    Spec { cols: cols.to_vec(), items, scope: scope_of(cols), dict_tables: Default::default(), index_forms: Default::default(), phrase_values: Default::default() }
 }
 
 /// The query again from its items, the last word left open if it was.
@@ -675,12 +710,12 @@ pub(super) fn suggest<S: ReadAt>(
     opts: &SuggestOptions,
 ) -> Result<Suggestions, FormatError> {
     let mut cols = cols.to_vec();
-    cols.sort_unstable();
+    crate::sort_small(&mut cols);
     cols.dedup();
     let idx = table.search_index().filter(|i| i.cols == cols);
     let mut out = Suggestions { indexed: idx.is_some(), ..Default::default() };
     let Some(idx) = idx else { return Ok(out) };
-    let mut dicts: Dicts = HashMap::default();
+    let mut dicts: Dicts = ColMap::default();
     for &c in &cols {
         if table.catalog().schema.columns[c].is_dict() {
             dicts.insert(c, table.dictionary_rc(c)?);
@@ -704,10 +739,10 @@ pub(super) fn suggest<S: ReadAt>(
         // the prefix's words, and those of its corrections when it looks like a typo
         let ranges = idx.word_forms(w.text.as_bytes(), true, false).ranges;
         let mut cands: Vec<u32> = ranges.iter().flat_map(|r| r.clone()).collect();
-        cands.sort_unstable();
+        crate::format::sort::sort_u32(&mut cands);
         cands.dedup();
         out.prefix_rows = cands.iter().map(|&id| idx.rows_of(id) as u64).sum();
-        cands.sort_unstable_by(|&a, &b| idx.rows_of(b).cmp(&idx.rows_of(a)).then(a.cmp(&b)));
+        crate::format::sort::sort_u32_by(&mut cands, &mut |a, b| idx.rows_of(b).cmp(&idx.rows_of(a)).then(a.cmp(&b)));
         cands.truncate(EXAMINE);
         let context = spec_for(&cols, items[..items.len() - 1].to_vec());
         let mut found: Vec<u32> = Vec::new();
@@ -897,7 +932,7 @@ impl Stmt {
         g: usize,
         rows: usize,
         rf: &RankForms,
-        lanes: &HashMap<usize, VV>,
+        lanes: &ColMap<VV>,
         weight_of: &dyn Fn(usize) -> u16,
         live: &[u32],
         best: &mut [u16],
@@ -997,11 +1032,11 @@ pub(super) fn eval_rank(args: &[Bound], ctx: &GroupCtx) -> VV {
     let weight_of = |c: usize| fields.iter().filter(|f| f.0 == c).map(|f| f.1).min().unwrap_or(MISSING_WEIGHT);
     let words = rank_words(q);
     let mut cols: Vec<usize> = fields.iter().map(|f| f.0).collect();
-    cols.sort_unstable();
+    crate::sort_small(&mut cols);
     cols.dedup();
     // the columns' values for these rows: with the index, only the dictionary
     // columns' codes are read (plain columns come from the row lists)
-    let lanes_of = |cols: &mut dyn Iterator<Item = usize>| -> HashMap<usize, VV> { cols.map(|c| (c, eval_vec(&Bound::Column { index: c, ty: Ty::Text }, ctx))).collect() };
+    let lanes_of = |cols: &mut dyn Iterator<Item = usize>| -> ColMap<VV> { cols.map(|c| (c, eval_vec(&Bound::Column { index: c, ty: Ty::Text }, ctx))).collect() };
     let mut weight = vec![0u64; rows];
     let mut inexact = vec![0u64; rows];
     let mut typos = vec![0u64; rows];
@@ -1039,7 +1074,7 @@ pub(super) fn eval_rank(args: &[Bound], ctx: &GroupCtx) -> VV {
                 let rf = st.forms_of(w);
                 for i in 0..rows {
                     let (mut best, mut tags) = (MISSING_WEIGHT, 0u8);
-                    for (c, v) in &lanes {
+                    for (c, v) in lanes.iter() {
                         let Some(text) = cell_text(v, i) else { continue };
                         let t = token_tags(&st.idx, &rf.forms, text.as_bytes(), &mut buf);
                         if t != 0 {
@@ -1061,7 +1096,7 @@ pub(super) fn eval_rank(args: &[Bound], ctx: &GroupCtx) -> VV {
                 let whole = Word { prefix: false, ..w.clone() };
                 for i in 0..rows {
                     let (mut best, mut exact) = (MISSING_WEIGHT, false);
-                    for (c, v) in &lanes {
+                    for (c, v) in lanes.iter() {
                         let Some(text) = cell_text(v, i) else { continue };
                         if has_word(text.as_bytes(), w, &mut buf) {
                             best = best.min(weight_of(*c));

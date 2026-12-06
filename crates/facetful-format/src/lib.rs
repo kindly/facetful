@@ -27,6 +27,7 @@ pub mod packed;
 pub mod stream;
 pub mod time;
 pub mod read;
+pub mod sort;
 pub mod split;
 pub mod write;
 

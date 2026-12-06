@@ -1,6 +1,6 @@
 # facetful
 
-A tiny columnar SQL engine for browser faceting. Rust compiled to 235–350 KB gz
+A tiny columnar SQL engine for browser faceting. Rust compiled to 210–310 KB gz
 of WebAssembly (three builds, below), nothing else to load in the browser,
 running in a dedicated worker.
 
@@ -43,8 +43,8 @@ The command runs the same wasm engine the browser does (Node is the second
 runtime; its build, `facetful_cli.wasm`, adds the publishing commands, which
 the build a page loads leaves out), so a `.facetful` built here is exactly what `openParquet` would have
 built, and SQL — including your registered functions, via `--udf module.mjs` —
-behaves identically in both places. CSV can also be opened directly in the
-browser with `loadCsv` (below). The ready-made functions (`json_extract`,
+behaves identically in both places. CSV is converted here, ahead of time: the
+builds a page loads leave the CSV converter out. The ready-made functions (`json_extract`,
 `to_tz`, `date_trunc`, …, see "User-defined functions") are registered by
 default in both.
 
@@ -125,9 +125,9 @@ db.build; // "lite"
 
 | build | gzipped | has |
 |---|---|---|
-| `full` | about 400 KB | everything |
-| `sql` | about 310 KB | all but `search()`, `search_rank()` and the word index |
-| `lite` | about 260 KB | single-table queries over images, result handles, functions you register; no joins, CTEs, subqueries (except a `FROM (select …)` that only filters), `materialize`, Parquet or CSV |
+| `full` | about 310 KB | everything |
+| `sql` | about 245 KB | all but `search()`, `search_rank()` and the word index |
+| `lite` | about 210 KB | single-table queries over images, result handles, functions you register; no joins, CTEs, subqueries (except a `FROM (select …)` that only filters), `materialize` or Parquet |
 
 Calling what a build leaves out is an error naming the build that has it,
 such as `search() is not in this build (sql): use the full build`. Bundlers
@@ -163,7 +163,6 @@ await those loads first.
 | `attach(url, {table})` | the second file of a split image (`facetful split`): its columns join a table already loaded |
 | `load(name, buf)` | you already hold a `.facetful` image as an ArrayBuffer |
 | `openParquet(name, buf)` | the source is Parquet at runtime: converted in the browser on the first visit, OPFS-cached after |
-| `loadCsv(name, fileOrBuffer, {persist})` | a CSV: streamed through the converter in the worker, types inferred, optionally persisted |
 | `loadOpfs(name, path, {cacheBytes})` | the file is in OPFS; open lazily, spill-over for big data |
 
 Persistence is always explicit (`storeOpfs`), never write-behind. OPFS needs a
@@ -230,8 +229,8 @@ encoding), row groups written as they finish, memory bounded by the distinct
 values plus one row group — a 200 MB / 3M-row CSV converts in ~4 s at ~70 MB
 of process memory (Node included). Types: int (narrowed), float, ISO date and
 datetime, text; repeated text is dictionary-encoded. An empty cell is NULL
-in every column, text included (`loadCsv` reads CSV the same way);
-`--empty-text empty` (`loadCsv(..., { emptyText: "empty" })`) keeps it as
+in every column, text included;
+`--empty-text empty` keeps it as
 `""` in text columns, as 0.8 did. A number or date column's empty cell is
 NULL either way. `query` without SQL is a
 REPL; tables open lazily, so large files don't load into memory. The

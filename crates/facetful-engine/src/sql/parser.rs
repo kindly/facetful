@@ -688,6 +688,7 @@ fn describe(t: &Tok) -> String {
         Tok::LParen => "'('".into(),
         Tok::RParen => "')'".into(),
         Tok::Comma => "','".into(),
+        Tok::Dot => "'.'".into(),
         Tok::Star => "'*'".into(),
         Tok::Slash => "'/'".into(),
         Tok::Percent => "'%'".into(),
@@ -700,7 +701,10 @@ fn describe(t: &Tok) -> String {
         Tok::Gt => "'>'".into(),
         Tok::Ge => "'>='".into(),
         Tok::Concat => "'||'".into(),
-        kw => format!("the keyword '{kw:?}'").to_lowercase(),
+        kw => {
+            let name = super::lexer::KEYWORDS.iter().find(|(_, k)| k == kw).map_or("", |(n, _)| n);
+            format!("the keyword '{name}'")
+        }
     }
 }
 

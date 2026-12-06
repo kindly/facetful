@@ -1861,7 +1861,7 @@ pub extern "C" fn image_split(h: usize, names: *const u8, names_len: usize, id: 
         match cat.schema.columns.iter().position(|c| c.name == name) {
             Some(ci) => cols.push(ci),
             None => {
-                *ERROR.lock().unwrap() = format!("the image has no column {name:?}");
+                *ERROR.lock().unwrap() = format!("the image has no column \"{name}\"");
                 return 0;
             }
         }
@@ -1907,7 +1907,7 @@ pub extern "C" fn image_free(h: usize) {
 
 // ---------------- streaming CSV conversion ----------------
 
-#[cfg(feature = "write")]
+#[cfg(feature = "publish")]
 mod convert_exports {
 //
 // The sans-I/O converter (facetful_format::stream, design.sv d51) driven from

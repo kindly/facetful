@@ -121,7 +121,9 @@ impl<'a> WordList<'a> {
         let mut best: Vec<(&[u8], u32)> = count.into_iter().filter(|&(_, n)| n >= 4).collect();
         // by the bytes a code saves; ties by the word, so the same image
         // always packs to the same bytes
-        best.sort_by_key(|&(t, n)| (std::cmp::Reverse(n as u64 * (t.len() as u64 - 1)), t));
+        crate::sort::sort_by(&mut best, |&(t, n), &(u, m)| {
+            (m as u64 * (u.len() as u64 - 1)).cmp(&(n as u64 * (t.len() as u64 - 1))).then(t.cmp(u))
+        });
         best.truncate(one + (WORD_LEADS - one) * 256);
         let words: Vec<&[u8]> = best.iter().map(|b| b.0).collect();
         let code = words.iter().enumerate().map(|(i, &w)| (w, i as u32)).collect();

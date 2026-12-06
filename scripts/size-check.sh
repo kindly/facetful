@@ -12,6 +12,10 @@
 # page, there is no hook; this drops the message formatting behind it), and
 # the `small` feature size-optimizes the cold functions. Measured 2026-12-05:
 # full 405 -> 351 KB gz, lite 264 -> 234, the bench queries 4-7% faster.
+# Since then the engine's own sort in place of std's, hand-written cache
+# keys in place of `{:?}`, and lists in place of hash maps keyed by column:
+# and CSV conversion only in the command's build:
+# full 309 KB gz, sql 244, lite 210 (2026-12-06).
 # Without that toolchain the build falls back to stable, larger (locally it
 # degrades gracefully; CI installs it).
 # Runs wasm-opt -O3 when available (CI installs it; locally it degrades gracefully).

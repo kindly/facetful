@@ -55,9 +55,9 @@ impl KeySet {
     #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(ty: Ty, mut nums: Vec<f64>, mut texts: Vec<Vec<u8>>, has_null: bool) -> KeySet {
         let mut bits: Vec<u64> = nums.iter().map(|x| x.to_bits()).collect();
-        bits.sort_unstable();
+        crate::format::sort::sort(&mut bits);
         bits.dedup();
-        texts.sort_unstable();
+        crate::format::sort::sort(&mut texts);
         texts.dedup();
         // canonical digest: two independent 64-bit hashes over the sorted members
         let (mut h1, mut h2) = (Digest::new(0x243F_6A88_85A3_08D3), Digest::new(0x1319_8A2E_0370_7344));
@@ -162,8 +162,21 @@ impl KeySet {
     }
 }
 
+impl KeySet {
+    /// The set's part of a mask-cache key: the digest, never the members.
+    #[cfg_attr(feature = "small", optimize(size))]
+    pub fn write_key(&self, out: &mut String) {
+        out.push('T');
+        out.push(char::from(b'a' + self.ty as u8));
+        out.push(if self.has_null { '1' } else { '0' });
+        for v in [self.len as u64, self.digest.0, self.digest.1] {
+            crate::key_num(out, v);
+        }
+    }
+}
+
 impl std::fmt::Debug for KeySet {
-    // the mask cache keys a conjunct on its Debug form: the digest, never the members
+    // as the cache key (`write_key`): the digest, never the members
     #[cfg_attr(feature = "small", optimize(size))]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "KeySet({}, {}, {}, {:016x}{:016x})", self.ty.name(), self.len, self.has_null, self.digest.0, self.digest.1)

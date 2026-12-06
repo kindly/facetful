@@ -203,7 +203,7 @@ pub(super) enum GroupCol {
 }
 
 pub(super) struct GroupCtx {
-    pub(super) cols: HashMap<usize, (GroupCol, Option<Rc<Vec<u8>>>)>,
+    pub(super) cols: super::ColMap<(GroupCol, Option<Rc<Vec<u8>>>)>,
     pub(super) rows: usize,
     /// what search() and search_rank() see of the statement
     #[cfg_attr(not(feature = "search"), allow(dead_code))]

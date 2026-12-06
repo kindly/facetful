@@ -55,7 +55,7 @@ impl RowSet {
         let mut gids: Vec<usize> = Vec::new();
         for g in 0..table.group_count() {
             let rows = table.group_rows(g);
-            let mut cols: Cols = HashMap::default();
+            let mut cols: Cols = ColMap::default();
             let keep: Option<Vec<u8>> = match &seeded {
                 Some(masks) => match &masks[g] {
                     Some(k) => Some(k.clone()),
@@ -176,7 +176,7 @@ impl RowSet {
         for (slot, &g) in groups.iter().enumerate() {
             let rows = &rows_of[slot];
             let cap = rows.iter().map(|&r| r as usize + 1).max().unwrap();
-            let mut cols: Cols = HashMap::default();
+            let mut cols: Cols = ColMap::default();
             sh.load(table, g, &mut cols, &sh.proj_needed, cap)?;
             let sub = gather_ctx(&cols, rows, &sh.search);
             sel_srcs_for_group(pq, &sub, &mut srcs, false, &sh.direct_text);

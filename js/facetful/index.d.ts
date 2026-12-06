@@ -5,10 +5,10 @@ export type ColumnKind = "int" | "float" | "bool" | "text" | "date" | "timestamp
 
 export interface OpenOptions {
   /**
-   * Which engine to load, gzipped size in brackets: "full" (about 390 KB)
-   * has everything; "sql" (about 300 KB) leaves out search() and the word
-   * index; "lite" (about 250 KB) also leaves out joins, CTEs, subqueries,
-   * materialize, Parquet and CSV, and runs single-table queries over
+   * Which engine to load, gzipped size in brackets: "full" (about 310 KB)
+   * has everything; "sql" (about 245 KB) leaves out search() and the word
+   * index; "lite" (about 210 KB) also leaves out joins, CTEs, subqueries,
+   * materialize and Parquet, and runs single-table queries over
    * images. Default "full". Calling what a build leaves out is an error
    * naming the build that has it.
    */
@@ -258,13 +258,6 @@ export declare class Facetful {
    * default — `fn(args, len, out)` once per lane; `perRow: true` calls
    * `fn(...values)` per row, returning a value or null.
    */
-  /** Stream a CSV (File/Blob or ArrayBuffer) into a table; two passes, bounded memory. */
-  loadCsv(
-    name: string,
-    source: Blob | ArrayBuffer,
-    /** emptyText: an empty cell in a text column is NULL ("null", the default) or "" ("empty") */
-    options?: { persist?: string; groupTarget?: number; emptyText?: "null" | "empty" },
-  ): Promise<{ rows: number; bytes: number; schema: { name: string; kind: string }[]; elapsedMs: number }>;
   registerFunction(
     name: string,
     signature: UdfSignature,

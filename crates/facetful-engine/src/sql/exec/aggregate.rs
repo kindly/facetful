@@ -245,7 +245,7 @@ impl Aggregate {
         }
         let n_groups = self.n_groups;
         let base = table.catalog().schema.columns.len();
-        let mut gcols: Cols = HashMap::default();
+        let mut gcols: Cols = ColMap::default();
         for (i, (acc, call)) in self.accs.iter().zip(&self.calls).enumerate() {
             let vv = acc.finish_lane(n_groups, call.ty());
             gcols.insert(base + i, (GroupCol::Ready(vv), None));

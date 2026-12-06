@@ -102,7 +102,7 @@ module the browser loads, built with the publishing commands added (the
 `publish` feature), so that pages do not download code only a publisher
 runs. CSV conversion streams (`facetful-format::stream`): two passes over the
 input, row groups written as they finish, bounded memory whatever the file
-size, byte-identical to what the browser's own `loadCsv`/`openParquet` build.
+size, and only in that module: a page opens images (or Parquet, with `openParquet`), never CSV.
 
 Besides `convert`, `query`, `materialize` and `inspect` it has the
 publishing commands `pack`, `unpack`, `split`, `sizes` and `order`

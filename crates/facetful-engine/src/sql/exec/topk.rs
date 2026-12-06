@@ -96,12 +96,17 @@ impl TopK {
         let mut direct_text: Vec<Option<usize>> =
             q.select.iter().map(|s| is_direct_text(&s.expr)).collect();
         // gathered[sel_idx][winner_idx]
-        let mut gathered: HashMap<usize, Vec<Val>> = HashMap::default();
+        let mut gathered: ColMap<Vec<Val>> = ColMap::default();
         for (si, ci) in direct_text.clone().into_iter().enumerate() {
             let Some(ci) = ci else { continue };
             let mut vals = vec![Val::Null; winners.len()];
             let mut ok = true;
-            for g in winners.iter().map(|w| w.0).collect::<std::collections::BTreeSet<_>>() {
+            // each winner's group once, ascending (a BTreeSet here was the
+            // last thing in the build to pull in std's sort)
+            let mut groups: Vec<u32> = winners.iter().map(|w| w.0).collect();
+            crate::format::sort::sort_u32(&mut groups);
+            groups.dedup();
+            for g in groups {
                 let got = table.with_text_segments(g as usize, ci, |offs, blob, valid| {
                     for (wi, &(wg, wrow)) in winners.iter().enumerate() {
                         if wg != g {
@@ -150,7 +155,7 @@ impl TopK {
                 let g = cg as usize;
                 let rows_g: Vec<u32> = winners.iter().filter(|w| w.0 == cg).map(|w| w.1).collect();
                 let cap = rows_g.iter().map(|&r| r as usize + 1).max().unwrap();
-                let mut cols: Cols = HashMap::default();
+                let mut cols: Cols = ColMap::default();
                 sh.load(table, g, &mut cols, &lane_cols, cap)?;
                 let ctx = gather_ctx(&cols, &rows_g, &sh.search);
                 let sel_vvs: Vec<Option<VV>> = q

@@ -95,10 +95,6 @@ window.__smoke = (async () => {
     let closedMsg = "";
     try { await h.page(0, 5); } catch (e) { closedMsg = String(e.message); }
     if (!/is closed/.test(closedMsg)) throw new Error("page on a closed handle: " + closedMsg);
-    const csv = new Blob([await (await fetch("/spikes/facet-spike/data-200000.csv")).arrayBuffer()], { type: "text/csv" });
-    eq((await step("loadCsv(Blob)", () => db.loadCsv("c", csv))).rows, 200000, "loadCsv rows");
-    eq((await db.query("select count(*) as n from c where capacity is null", { table: "c" })).column("n")[0],
-       (await db.query("select count(*) as n from t where capacity is null", { table: "t" })).column("n")[0], "csv table agrees with image");
     await step("storeOpfs", () => db.storeOpfs("smoke/t.facetful", imgCopy));
     eq((await step("loadOpfs", () => db.loadOpfs("o", "smoke/t.facetful"))).rows, 200000, "loadOpfs rows");
     eq((await db.query("select count(*) as n from o where capacity > 100", { table: "o" })).column("n")[0],
