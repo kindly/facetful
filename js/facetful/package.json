@@ -1,7 +1,7 @@
 {
   "name": "facetful",
   "version": "0.8.2",
-  "description": "Tiny columnar SQL engine for browser faceting and full-text search — Rust/wasm, under 400 KB gz, with 300 KB (no search) and 250 KB (single-table) builds in the package; nothing else loaded in the browser unless you open Parquet there. Images stream in from a static host, packed and compressed; facet 1M rows in milliseconds, persist to OPFS; one install gives the library and the `facetful` command.",
+  "description": "Tiny columnar SQL engine for browser faceting and full-text search — Rust/wasm, 350 KB gz, with 275 KB (no search) and 235 KB (single-table) builds in the package; nothing else loaded in the browser unless you open Parquet there. Images stream in from a static host, packed and compressed; facet 1M rows in milliseconds, persist to OPFS; one install gives the library and the `facetful` command.",
   "license": "MIT",
   "author": "David Raznick",
   "type": "module",

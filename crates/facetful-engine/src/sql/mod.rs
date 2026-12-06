@@ -16,6 +16,7 @@ pub use parser::{parse_expr, parse_query};
 /// are numbered from 1). The literal is SQL text the caller formats —
 /// `'it''s'`, `42`, `(-1.5)`, `null` — so a parameter is exactly the literal
 /// written in its place: it types, folds and caches like one.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn bind_params(src: &str, values: &[(&str, &str)]) -> Result<String, Diagnostic> {
     let toks = lexer::lex(src)?;
     let mut out = String::with_capacity(src.len());
@@ -57,6 +58,7 @@ pub trait Catalog<S: ReadAt> {
     /// does not serve a stale join).
     fn table(&mut self, name: &str) -> Option<(&mut Table<S>, u64)>;
     /// Whether `name` is the query's own table — a join to it would alias.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn is_self(&self, _name: &str) -> bool {
         false
     }
@@ -64,6 +66,7 @@ pub trait Catalog<S: ReadAt> {
     /// every FROM and JOIN name must be a CTE or a catalog table, and any
     /// other name is an error; otherwise an unknown name is taken to be
     /// another spelling of the query's own table.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn names_self(&self) -> bool {
         false
     }
@@ -73,6 +76,7 @@ pub trait Catalog<S: ReadAt> {
 pub struct NoCatalog;
 
 impl<S: ReadAt> Catalog<S> for NoCatalog {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn table(&mut self, _name: &str) -> Option<(&mut Table<S>, u64)> {
         None
     }
@@ -84,6 +88,7 @@ pub struct TableSet<S: ReadAt> {
 }
 
 impl<S: ReadAt> Catalog<S> for TableSet<S> {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn table(&mut self, name: &str) -> Option<(&mut Table<S>, u64)> {
         self.tables
             .iter_mut()
@@ -94,6 +99,7 @@ impl<S: ReadAt> Catalog<S> for TableSet<S> {
 }
 
 /// Parse, bind and execute one SQL query against a table.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn run_query<S: ReadAt>(
     table: &mut Table<S>,
     src: &str,
@@ -102,6 +108,7 @@ pub fn run_query<S: ReadAt>(
 }
 
 /// `run_query` with other tables in scope for `JOIN` and `FROM`.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn run_query_with<S: ReadAt>(
     table: &mut Table<S>,
     src: &str,
@@ -115,11 +122,13 @@ pub fn run_query_with<S: ReadAt>(
 /// any WHERE — share masks and lanes and run as one pass each; the others
 /// run one by one as `run_query_with` would. Results come back in order,
 /// each with its own diagnostic on failure.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn run_batch_with<S: ReadAt>(
     table: &mut Table<S>,
     srcs: &[&str],
     cat: &mut dyn Catalog<S>,
 ) -> Vec<Result<exec::QueryResult, Diagnostic>> {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn has_in(e: &ast::Expr) -> bool {
         match e {
             ast::Expr::InSubquery { .. } => true,
@@ -198,6 +207,7 @@ pub fn run_batch_with<S: ReadAt>(
 /// `exec::search_suggest`), with `filter` (a WHERE condition, e.g. the
 /// app's facets) limiting the rows they are counted on.
 #[cfg(feature = "search")]
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn search_suggest<S: ReadAt>(
     table: &mut Table<S>,
     cols: &[usize],
@@ -220,12 +230,14 @@ pub fn search_suggest<S: ReadAt>(
 }
 
 /// `run_batch_with` over the table alone.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn run_batch<S: ReadAt>(table: &mut Table<S>, srcs: &[&str]) -> Vec<Result<exec::QueryResult, Diagnostic>> {
     run_batch_with(table, srcs, &mut NoCatalog)
 }
 
 /// `run_query`, also returning the final query as bound — its column names,
 /// types and ORDER BY are what `materialize` records about the result.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn execute_sql<S: ReadAt>(
     table: &mut Table<S>,
     src: &str,
@@ -233,6 +245,7 @@ pub fn execute_sql<S: ReadAt>(
     execute_sql_with(table, src, &mut NoCatalog)
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn execute_sql_with<S: ReadAt>(
     table: &mut Table<S>,
     src: &str,
@@ -258,6 +271,7 @@ enum Target {
 
 #[cfg(feature = "write")]
 /// A target's identity for cache keys.
+#[cfg_attr(feature = "small", optimize(size))]
 fn target_key<S: ReadAt>(t: &Target, cat: &mut dyn Catalog<S>) -> String {
     match t {
         Target::Base => String::new(),
@@ -273,6 +287,7 @@ fn target_key<S: ReadAt>(t: &Target, cat: &mut dyn Catalog<S>) -> String {
 /// the table's derived cache — the optimization fence, and the only mode —
 /// then bind and run the query itself against whichever table it ends up
 /// reading: a CTE in scope, a catalog table, a joined table, else this one.
+#[cfg_attr(feature = "small", optimize(size))]
 fn exec_query<S: ReadAt>(
     table: &mut Table<S>,
     q: &ast::Query,
@@ -309,6 +324,7 @@ fn exec_query<S: ReadAt>(
 
 /// What `q` reads once its `WITH`, `FROM (subquery)`, `IN (select …)` and
 /// `JOIN`s are materialized, and the query to bind and run against that.
+#[cfg_attr(feature = "small", optimize(size))]
 fn resolve<S: ReadAt>(
     table: &mut Table<S>,
     q: &ast::Query,
@@ -361,6 +377,7 @@ enum PreparedKind {
 }
 
 /// Run `src` and retain its result: `page` then gives any block of its rows.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn prepare_with<S: ReadAt>(table: &mut Table<S>, src: &str, cat: &mut dyn Catalog<S>) -> Result<Prepared, Diagnostic> {
     let parsed = parse_query(src)?;
     let kind = prepare_kind(table, &parsed, src, None, cat)?;
@@ -374,12 +391,14 @@ pub fn prepare_with<S: ReadAt>(table: &mut Table<S>, src: &str, cat: &mut dyn Ca
 }
 
 /// `prepare_with` over the table alone.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn prepare<S: ReadAt>(table: &mut Table<S>, src: &str) -> Result<Prepared, Diagnostic> {
     prepare_with(table, src, &mut NoCatalog)
 }
 
 /// Retain `parsed`'s result. `seed`: the rows and resolved query of the same
 /// statement under another ORDER BY, so its WHERE is not evaluated again.
+#[cfg_attr(feature = "small", optimize(size))]
 fn prepare_kind<S: ReadAt>(
     table: &mut Table<S>,
     parsed: &ast::Query,
@@ -422,6 +441,7 @@ fn prepare_kind<S: ReadAt>(
 
 impl Prepared {
     /// Rows in the result.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn rows(&self) -> usize {
         match &self.kind {
             PreparedKind::Rows { bound, set, .. } => set.len(bound),
@@ -429,22 +449,26 @@ impl Prepared {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn columns(&self) -> &[String] {
         &self.columns
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn col_types(&self) -> &[binder::Ty] {
         &self.col_types
     }
 
     /// Whether the result is rows of the table, gathered a page at a time
     /// (false: a computed result kept whole).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn is_rows(&self) -> bool {
         matches!(self.kind, PreparedKind::Rows { .. })
     }
 
     /// Whether row ids are held for it (not for an unfiltered, unsorted
     /// SELECT, nor a kept result).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn has_row_ids(&self) -> bool {
         matches!(&self.kind, PreparedKind::Rows { set, .. } if set.has_ids())
     }
@@ -452,6 +476,7 @@ impl Prepared {
     /// Rows `start..end` (clamped to the result) of the named columns, or of
     /// every column: the rows the statement itself gives there. `table` is
     /// the table it was prepared on.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn page<S: ReadAt>(
         &self,
         table: &mut Table<S>,
@@ -484,6 +509,7 @@ impl Prepared {
     /// same LIMIT/OFFSET. Rows of the table are re-sorted by reading the key
     /// columns only, ties in table order; a kept result runs again. On an
     /// error (rendered) the result is as it was.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn sort<S: ReadAt>(&mut self, table: &mut Table<S>, order_by: &str, cat: &mut dyn Catalog<S>) -> Result<(), String> {
         let mut src = self.src[..self.tail].trim_end().to_string();
         if !order_by.trim().is_empty() {
@@ -520,6 +546,7 @@ impl Prepared {
 /// the query's own table (whatever it is called).
 /// What a FROM or JOIN name reads; None for a name the catalog says is no
 /// table (see `Catalog::names_self`).
+#[cfg_attr(feature = "small", optimize(size))]
 fn resolve_name<S: ReadAt>(name: &str, scope: &Scope, cat: &mut dyn Catalog<S>) -> Option<Target> {
     if let Some((_, k)) = scope.iter().rev().find(|(n, _)| n == name) {
         return Some(Target::Derived(k.clone()));
@@ -533,12 +560,14 @@ fn resolve_name<S: ReadAt>(name: &str, scope: &Scope, cat: &mut dyn Catalog<S>) 
     (!cat.names_self()).then_some(Target::Base)
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn unknown_table(name: &str, span: span::Span) -> Diagnostic {
     Diagnostic::new(format!("unknown table '{name}'"), span)
         .with_hint("FROM and JOIN read CTEs of this query and tables loaded under a name")
 }
 
 #[cfg(feature = "write")]
+#[cfg_attr(feature = "small", optimize(size))]
 fn schema_names<S: ReadAt>(
     table: &mut Table<S>,
     t: &Target,
@@ -557,6 +586,7 @@ fn schema_names<S: ReadAt>(
 /// running table, carrying only the right-side columns the query touches;
 /// then rewrite the query onto the joined table: qualified names resolve
 /// through the aliases, right columns that clashed take `alias_column`.
+#[cfg_attr(feature = "small", optimize(size))]
 fn resolve_joins<S: ReadAt>(
     table: &mut Table<S>,
     q: &ast::Query,
@@ -761,6 +791,7 @@ fn resolve_joins<S: ReadAt>(
 /// (a clash rename carries the alias of the query that built it).
 /// `all_left` only sizes the "all left columns" case when picking the
 /// narrowest fit.
+#[cfg_attr(feature = "small", optimize(size))]
 fn superset_join<S: ReadAt>(
     table: &Table<S>,
     prefix: &str,
@@ -807,6 +838,7 @@ fn superset_join<S: ReadAt>(
 #[cfg(feature = "write")]
 /// Run the join with both sides borrowed at once: a derived side is taken
 /// out of the cache for the duration.
+#[cfg_attr(feature = "small", optimize(size))]
 fn join_targets<S: ReadAt>(
     table: &mut Table<S>,
     left: &Target,
@@ -867,6 +899,7 @@ fn join_targets<S: ReadAt>(
 /// LEFT JOIN on (a = x, b = y) carries the right key, and the predicate is
 /// `key IS NOT NULL` — for NOT IN, `key IS NULL AND a IS NOT NULL AND …`,
 /// or constant FALSE when the inner set holds a NULL (SQL's rule).
+#[cfg_attr(feature = "small", optimize(size))]
 fn expand_in_subqueries<S: ReadAt>(
     table: &mut Table<S>,
     q: &ast::Query,
@@ -874,6 +907,7 @@ fn expand_in_subqueries<S: ReadAt>(
     scope: &mut Vec<(String, String)>,
     cat: &mut dyn Catalog<S>,
 ) -> Result<Option<ast::Query>, Diagnostic> {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn has_in(e: &ast::Expr) -> bool {
         match e {
             ast::Expr::InSubquery { .. } => true,
@@ -908,11 +942,13 @@ fn expand_in_subqueries<S: ReadAt>(
 /// joins, CTEs and subqueries all go through derived tables, which are
 /// images written on the fly.
 #[cfg(not(feature = "write"))]
+#[cfg_attr(feature = "small", optimize(size))]
 fn not_in_lite(span: span::Span) -> Diagnostic {
     Diagnostic::new("joins, CTEs and subqueries are not in this build (lite): use the sql or full build".to_string(), span)
 }
 
 #[cfg(not(feature = "write"))]
+#[cfg_attr(feature = "small", optimize(size))]
 fn derive<S: ReadAt>(
     _table: &mut Table<S>,
     _q: &ast::Query,
@@ -925,6 +961,7 @@ fn derive<S: ReadAt>(
 }
 
 #[cfg(not(feature = "write"))]
+#[cfg_attr(feature = "small", optimize(size))]
 fn resolve_joins<S: ReadAt>(
     _table: &mut Table<S>,
     q: &ast::Query,
@@ -941,6 +978,7 @@ fn resolve_joins<S: ReadAt>(
 /// WHERE: top-level AND conjuncts of the form `inner.k = outer.k` (either
 /// order) become (outer column, inner column) pairs; other conjuncts stay;
 /// anything else mentioning the outer table is an error.
+#[cfg_attr(feature = "small", optimize(size))]
 fn correlate(
     inner: &ast::Query,
     outer: &str,
@@ -948,6 +986,7 @@ fn correlate(
 ) -> Result<(Vec<(ast::Expr, ast::Expr)>, Option<ast::Expr>), Diagnostic> {
     use ast::{BinOp, Expr};
     let inner_alias = inner.from_alias.clone().unwrap_or_else(|| inner.from.clone());
+    #[cfg_attr(feature = "small", optimize(size))]
     fn conjuncts(e: ast::Expr, out: &mut Vec<ast::Expr>) {
         match e {
             Expr::Binary { op: BinOp::And, lhs, rhs, .. } => {
@@ -1023,6 +1062,7 @@ fn correlate(
 }
 
 #[cfg(feature = "write")]
+#[cfg_attr(feature = "small", optimize(size))]
 fn expand_in_expr<S: ReadAt>(
     table: &mut Table<S>,
     e: &mut ast::Expr,
@@ -1189,6 +1229,7 @@ fn expand_in_expr<S: ReadAt>(
 #[cfg(feature = "write")]
 /// The members of a derived table's only column, as a value set; None for a
 /// column kind a set does not hold (bool), which keeps the join path.
+#[cfg_attr(feature = "small", optimize(size))]
 fn key_set_of<S: ReadAt>(table: &mut Table<S>, key: &str, span: span::Span) -> Result<Option<keyset::KeySet>, Diagnostic> {
     use crate::format::ColumnType;
     let err = |e: crate::format::FormatError| Diagnostic::new(format!("execution error: {e}"), span);
@@ -1237,8 +1278,10 @@ fn key_set_of<S: ReadAt>(table: &mut Table<S>, key: &str, span: span::Span) -> R
 /// A single-table query may qualify names with its own FROM alias (or
 /// name); with no join to resolve them, drop the qualifier. None when no
 /// name needed it.
+#[cfg_attr(feature = "small", optimize(size))]
 fn strip_own_alias(q: &ast::Query) -> Option<ast::Query> {
     let own = q.from_alias.clone().unwrap_or_else(|| q.from.clone());
+    #[cfg_attr(feature = "small", optimize(size))]
     fn qualified(e: &ast::Expr, own: &str) -> bool {
         let mut names = Vec::new();
         collect_names(e, &mut names);
@@ -1248,6 +1291,7 @@ fn strip_own_alias(q: &ast::Query) -> Option<ast::Query> {
     if !exprs().any(|e| qualified(e, &own)) {
         return None;
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn strip(e: &mut ast::Expr, own: &str) {
         match e {
             ast::Expr::Column(n, _) => {
@@ -1281,6 +1325,7 @@ fn strip_own_alias(q: &ast::Query) -> Option<ast::Query> {
 /// is a plain filter: its own columns or `*`, no grouping, joins, CTEs,
 /// LIMIT or OFFSET. Its ORDER BY carries over when the outer query is a
 /// plain select of its own. None when it does not apply.
+#[cfg_attr(feature = "small", optimize(size))]
 fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
     use ast::Expr;
     let sub = q.from_subquery.as_deref()?;
@@ -1348,6 +1393,7 @@ fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
     };
     let aggregates = q.select.iter().any(|s| {
         let mut calls = false;
+        #[cfg_attr(feature = "small", optimize(size))]
         fn walk(e: &Expr, hit: &mut bool) {
             match e {
                 Expr::Call { name, args, .. } => {
@@ -1371,6 +1417,7 @@ fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
     Some(out)
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn split_qualified(name: &str) -> (Option<&str>, &str) {
     match name.split_once('.') {
         Some((a, c)) => (Some(a), c),
@@ -1380,6 +1427,7 @@ fn split_qualified(name: &str) -> (Option<&str>, &str) {
 
 #[cfg(feature = "write")]
 /// A column reference's name and span, or an error for anything else.
+#[cfg_attr(feature = "small", optimize(size))]
 fn column_name(e: &ast::Expr) -> Result<(String, span::Span), Diagnostic> {
     match e {
         ast::Expr::Column(n, sp) => Ok((n.clone(), *sp)),
@@ -1389,6 +1437,7 @@ fn column_name(e: &ast::Expr) -> Result<(String, span::Span), Diagnostic> {
 
 #[cfg(feature = "write")]
 /// Resolve a plain or qualified name against the running joined table.
+#[cfg_attr(feature = "small", optimize(size))]
 fn lookup(aliases: &[(String, Vec<(String, String)>)], cur_names: &[String], name: &str) -> Option<String> {
     let (alias, col) = split_qualified(name);
     match alias {
@@ -1409,6 +1458,7 @@ fn lookup(aliases: &[(String, Vec<(String, String)>)], cur_names: &[String], nam
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn collect_names(e: &ast::Expr, out: &mut Vec<String>) {
     match e {
         ast::Expr::Column(n, _) => out.push(n.clone()),
@@ -1426,6 +1476,7 @@ fn collect_names(e: &ast::Expr, out: &mut Vec<String>) {
 }
 
 #[cfg(feature = "write")]
+#[cfg_attr(feature = "small", optimize(size))]
 fn rewrite_names(
     e: &mut ast::Expr,
     aliases: &[(String, Vec<(String, String)>)],
@@ -1462,6 +1513,7 @@ fn rewrite_names(
 /// unless an identical one is already there; returns its cache key. The key
 /// is the body's token stream plus the key of the table it reads from, so
 /// the same body over a different CTE is a different table.
+#[cfg_attr(feature = "small", optimize(size))]
 fn derive<S: ReadAt>(
     table: &mut Table<S>,
     q: &ast::Query,

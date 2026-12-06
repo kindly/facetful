@@ -58,12 +58,14 @@ pub struct MaskCache {
 }
 
 impl Default for MaskCache {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn default() -> Self {
         Self::new(DEFAULT_BUDGET)
     }
 }
 
 impl MaskCache {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(budget: usize) -> Self {
         Self {
             entries: HashMap::default(),
@@ -76,28 +78,33 @@ impl MaskCache {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn set_budget(&mut self, bytes: usize) {
         self.budget = bytes;
         self.evict_to_budget(0);
     }
 
     /// (conjuncts held, bitmap bytes held)
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn stats(&self) -> (usize, usize) {
         (self.entries.len(), self.bytes)
     }
 
     /// Drop every cached mask (benchmarking cold paths; budget unchanged).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn touch(&mut self) -> u64 {
         self.tick += 1;
         self.tick
     }
 
     /// Cached mask for conjunct `key` over row group `g`, if present.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn get(&mut self, key: &str, g: usize) -> Option<Rc<Vec<u8>>> {
         let tick = self.touch();
         let hit = self.entries.get_mut(key).and_then(|e| {
@@ -113,6 +120,7 @@ impl MaskCache {
     }
 
     /// Store the mask of `key` over group `g` (`n_groups` sizes a new entry).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn put(
         &mut self,
         key: &str,
@@ -144,6 +152,7 @@ impl MaskCache {
     /// The tightest cached superset for a contains-LIKE: the longest cached
     /// needle on `col` that is a proper substring of `needle`, with group `g`
     /// filled. Every row matching `needle` is set in the returned mask.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn like_superset(&mut self, col: usize, needle: &str, g: usize) -> Option<Rc<Vec<u8>>> {
         let best_key = self
             .entries
@@ -166,6 +175,7 @@ impl MaskCache {
     }
 
     /// Store one search word's mask over `scope` (the searched columns).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn put_word(&mut self, key: &str, g: usize, n_groups: usize, bits: Rc<Vec<u8>>, scope: &str, word: &str) {
         self.put(key, g, n_groups, bits, None);
         if let Some(e) = self.entries.get_mut(key) {
@@ -177,6 +187,7 @@ impl MaskCache {
     /// word over the same `scope` that is a proper prefix of `word` (search
     /// matches at word starts, so a row with a word starting `heal` has one
     /// starting `hea`).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn word_superset(&mut self, scope: &str, word: &str, g: usize) -> Option<Rc<Vec<u8>>> {
         let best_key = self
             .entries
@@ -198,6 +209,7 @@ impl MaskCache {
         e.groups[g].clone()
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn evict_to_budget(&mut self, incoming: usize) {
         while self.bytes + incoming > self.budget && !self.entries.is_empty() {
             let key = self

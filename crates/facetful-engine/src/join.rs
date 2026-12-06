@@ -66,6 +66,7 @@ enum Col {
     Text(Vec<String>, Option<Vec<bool>>),
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn is_intish(ty: ColumnType) -> bool {
     matches!(
         ty,
@@ -73,6 +74,7 @@ fn is_intish(ty: ColumnType) -> bool {
     )
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn col_index<S: ReadAt>(t: &Table<S>, name: &str, side: &str) -> Result<usize, String> {
     t.catalog()
         .schema
@@ -83,6 +85,7 @@ fn col_index<S: ReadAt>(t: &Table<S>, name: &str, side: &str) -> Result<usize, S
 }
 
 /// Read a whole column across row groups.
+#[cfg_attr(feature = "small", optimize(size))]
 fn read_col<S: ReadAt>(t: &mut Table<S>, c: usize) -> Result<Col, String> {
     let (ty, is_dict) = {
         let def = &t.catalog().schema.columns[c];
@@ -134,12 +137,14 @@ fn read_col<S: ReadAt>(t: &mut Table<S>, c: usize) -> Result<Col, String> {
     })
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn is_valid(valid: &Option<Vec<bool>>, i: usize) -> bool {
     valid.as_ref().map_or(true, |v| v[i])
 }
 
 /// Gather `col` by global row (`NONE` → null) into the compiler's input; a
 /// dictionary column keeps its codes and dictionary, so no string is touched.
+#[cfg_attr(feature = "small", optimize(size))]
 fn gather(col: &Col, rows: &[u32], ty: ColumnType, dict: Option<Vec<String>>) -> InCol {
     let n = rows.len();
     let valid_of = |src: &Option<Vec<bool>>| -> Option<Vec<bool>> {
@@ -177,12 +182,14 @@ trait WithLen {
     fn with_len(self, n: usize) -> Self;
 }
 impl WithLen for InCol {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn with_len(self, _n: usize) -> Self {
         self
     }
 }
 
 /// Join `left` to `right`, returning the new table's image.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn join<S: ReadAt>(
     left: &mut Table<S>,
     right: &mut Table<S>,
@@ -453,6 +460,7 @@ pub fn join<S: ReadAt>(
 }
 
 impl Col {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn valid(&self) -> &Option<Vec<bool>> {
         match self {
             Col::Codes(_, v) | Col::Ints(_, v) | Col::Floats(_, v) | Col::Text(_, v) => v,

@@ -39,6 +39,7 @@ impl Opts {
 }
 
 impl Default for Opts {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn default() -> Self {
         Opts::ALL
     }
@@ -46,6 +47,7 @@ impl Default for Opts {
 
 const ODD: FormatError = FormatError::Corrupt("image cannot be packed: a segment is not where its lengths put it");
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
@@ -54,16 +56,19 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
 /// The integer `i` with `i / 10^e == v` to the bit, when there is one: the
 /// division is the one the unpacker does.
+#[cfg_attr(feature = "small", optimize(size))]
 fn decimal(v: f64, e: usize) -> Option<i64> {
     let r = (v * P10[e]).round();
     // written so that NaN fails it too
@@ -76,6 +81,7 @@ fn decimal(v: f64, e: usize) -> Option<i64> {
 
 /// A value's tokens: a word (a run of ASCII letters, with the space before
 /// it when there is one) or a single other byte.
+#[cfg_attr(feature = "small", optimize(size))]
 fn tokens<'a>(v: &'a [u8], mut f: impl FnMut(&'a [u8], bool)) {
     let mut i = 0;
     while i < v.len() {
@@ -102,6 +108,7 @@ struct WordList<'a> {
 }
 
 impl<'a> WordList<'a> {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn build(values: impl Iterator<Item = &'a [u8]>, one: usize) -> WordList<'a> {
         let mut count: HashMap<&[u8], u32> = HashMap::new();
         for v in values {
@@ -121,6 +128,7 @@ impl<'a> WordList<'a> {
         WordList { one, words, code }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn write(&self, out: &mut Vec<u8>) {
         varint(out, self.words.len() as u64);
         for w in &self.words {
@@ -131,6 +139,7 @@ impl<'a> WordList<'a> {
 
     /// One value: words as codes, bytes that would read as something else
     /// after an escape, then the closing 0.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn encode(&self, v: &[u8], out: &mut Vec<u8>) {
         tokens(v, |t, word| match self.code.get(t) {
             Some(&k) if word && (k as usize) < self.one => out.push(0x80 + k as u8),
@@ -153,12 +162,14 @@ impl<'a> WordList<'a> {
 }
 
 /// How many of a value's last bytes are digits `T_NUM` takes as its number.
+#[cfg_attr(feature = "small", optimize(size))]
 fn trailing_digits(v: &[u8]) -> usize {
     v.iter().rev().take(NUM_DIGITS).take_while(|b| b.is_ascii_digit()).count()
 }
 
 /// Whether a text column reads as identifiers: nearly every value ends in
 /// digits, four or more on average.
+#[cfg_attr(feature = "small", optimize(size))]
 fn is_numbered<'a>(values: impl Iterator<Item = &'a [u8]>) -> bool {
     let (mut n, mut with, mut digits) = (0usize, 0usize, 0usize);
     for v in values {
@@ -183,6 +194,7 @@ struct TextSeg<'a> {
 }
 
 impl<'a> TextSeg<'a> {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn new(offs_seg: &'a [u8], bytes_seg: &'a [u8], rows: usize) -> Result<TextSeg<'a>, FormatError> {
         let offs = offs_seg.get(..(rows + 1) * 4).ok_or(ODD)?;
         let end = u32_at(offs, rows * 4) as usize;
@@ -191,6 +203,7 @@ impl<'a> TextSeg<'a> {
         Ok(TextSeg { rows, offs, text: if clean { &bytes_seg[..end] } else { bytes_seg }, clean })
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn values(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
         let (offs, text) = (self.offs, self.text);
         (0..if self.clean { self.rows } else { 0 }).map(move |i| &text[u32_at(offs, i * 4) as usize..u32_at(offs, i * 4 + 4) as usize])
@@ -207,6 +220,7 @@ struct Dict<'a> {
 }
 
 impl<'a> Dict<'a> {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn new(image: &'a [u8], d: &DictLoc) -> Result<Dict<'a>, FormatError> {
         let at = |off: u64, len: u32| usize::try_from(off).ok().and_then(|o| image.get(o..o.checked_add(len as usize)?)).ok_or(ODD);
         let (offs, bytes) = (at(d.offsets_off, d.offsets_len)?, at(d.bytes_off, d.bytes_len)?);
@@ -223,6 +237,7 @@ impl<'a> Dict<'a> {
 }
 
 /// `image` packed with every encoding (`Opts::ALL`).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn pack(image: &[u8]) -> Result<Vec<u8>, FormatError> {
     pack_with(image, Opts::ALL)
 }
@@ -230,6 +245,7 @@ pub fn pack(image: &[u8]) -> Result<Vec<u8>, FormatError> {
 /// `image` in its packed form. Fails for bytes that are not a whole
 /// version 1 image, and for an image the packed form would not give back
 /// exactly (none that this crate's writer makes).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn pack_with(image: &[u8], opts: Opts) -> Result<Vec<u8>, FormatError> {
     let cat = read::open(&image)?;
     if cat.version != VERSION {
@@ -248,6 +264,7 @@ pub fn pack_with(image: &[u8], opts: Opts) -> Result<Vec<u8>, FormatError> {
 /// size reports: compressed apart, they show what each column costs to
 /// download (their sum runs a little over the whole image's size, since
 /// columns that repeat each other compress better together).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn pack_columns(image: &[u8], opts: Opts) -> Result<Vec<Vec<u8>>, FormatError> {
     let cat = read::open(&image)?;
     let (_, first) = read::open_prefix(image)?.ok_or(FormatError::Truncated)?;
@@ -256,6 +273,7 @@ pub fn pack_columns(image: &[u8], opts: Opts) -> Result<Vec<Vec<u8>>, FormatErro
     Ok(shares)
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn pack_parts(image: &[u8], cat: &Catalog, first: usize, opts: Opts, mut shares: Option<&mut Vec<Vec<u8>>>) -> Result<Vec<u8>, FormatError> {
     // what `out` gained since `from` is column `ci`'s
     let mut share = |ci: usize, out: &[u8], from: usize| {
@@ -403,6 +421,7 @@ fn pack_parts(image: &[u8], cat: &Catalog, first: usize, opts: Opts, mut shares:
     Ok(out)
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn pack_text(seg: &TextSeg, opts: Opts, numbered: bool, list: Option<&WordList>, out: &mut Vec<u8>) {
     let stored = |out: &mut Vec<u8>| {
         out.push(T_STORED);
@@ -454,6 +473,7 @@ fn pack_text(seg: &TextSeg, opts: Opts, numbered: bool, list: Option<&WordList>,
 
 /// Bits per byte of `bytes`, taking each byte on its own (order 0), times
 /// their number: a rough size after compression.
+#[cfg_attr(feature = "small", optimize(size))]
 fn entropy(bytes: &[u8]) -> f64 {
     let mut count = [0u32; 256];
     bytes.iter().for_each(|&b| count[b as usize] += 1);
@@ -464,6 +484,7 @@ fn entropy(bytes: &[u8]) -> f64 {
 /// Integers as stored, or each minus the one before (wrapping, same width)
 /// when that looks at least twice as small: sequences, sorted timestamps.
 /// Brotli finds repeats, not arithmetic.
+#[cfg_attr(feature = "small", optimize(size))]
 fn pack_ints(bytes: &[u8], w: usize, opts: Opts, out: &mut Vec<u8>) {
     if opts.delta && bytes.len() >= w {
         let mut d = Vec::with_capacity(bytes.len());
@@ -488,6 +509,7 @@ fn pack_ints(bytes: &[u8], w: usize, opts: Opts, out: &mut Vec<u8>) {
 /// Floats as stored, or as decimals: the power of ten that leaves fewest
 /// exceptions, each value times it as a varint, and the exceptions (a 0 in
 /// their place) listed after. Stored when over a quarter are exceptions.
+#[cfg_attr(feature = "small", optimize(size))]
 fn pack_floats(bytes: &[u8], opts: Opts, out: &mut Vec<u8>) {
     let vals: Vec<f64> = bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
     let mut best = (u64::MAX, 0usize, 0u64);

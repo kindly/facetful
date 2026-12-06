@@ -23,6 +23,7 @@ pub enum Ty {
 }
 
 impl Ty {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn of_column(c: ColumnType) -> Ty {
         match c {
             ColumnType::Bool => Ty::Bool,
@@ -36,6 +37,7 @@ impl Ty {
             ColumnType::Utf8 => Ty::Text,
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn name(self) -> &'static str {
         match self {
             Ty::Int => "int",
@@ -47,14 +49,17 @@ impl Ty {
             Ty::Null => "null",
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn numeric(self) -> bool {
         // Date/Timestamp are ints with meaning: they compare, group, and
         // aggregate as their underlying days/ms
         matches!(self, Ty::Int | Ty::Float | Ty::Date | Ty::Timestamp | Ty::Null)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn temporal(self) -> bool {
         matches!(self, Ty::Date | Ty::Timestamp | Ty::Null)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn coerces_to(self, other: Ty) -> bool {
         self == other
             || self == Ty::Null
@@ -77,6 +82,7 @@ pub enum Bound {
 }
 
 impl Bound {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn ty(&self) -> Ty {
         match self {
             Bound::Number(_, is_float) => {
@@ -238,6 +244,7 @@ const IN_LIST_AS_SET: usize = 16;
 
 /// The set of an all-literal `IN` list: every item a number, or every item
 /// text (NULLs allowed in either); None for anything else.
+#[cfg_attr(feature = "small", optimize(size))]
 fn literal_set(items: &[Bound]) -> Option<super::keyset::KeySet> {
     let (mut nums, mut texts, mut has_null, mut float) = (Vec::new(), Vec::new(), false, false);
     for b in items {
@@ -260,11 +267,13 @@ fn literal_set(items: &[Bound]) -> Option<super::keyset::KeySet> {
     Some(super::keyset::KeySet::new(ty, nums, texts, has_null))
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn lookup_func(name: &str) -> Option<&'static FuncDef> {
     FUNCS.iter().find(|f| f.name == name).or_else(|| crate::udf::lookup(name))
 }
 
 /// No column and no per-row function in it: the same value on every row.
+#[cfg_attr(feature = "small", optimize(size))]
 fn is_constant(b: &Bound) -> bool {
     match b {
         Bound::Number(..) | Bound::Str(_) | Bound::Null => true,
@@ -284,10 +293,12 @@ pub struct Binder<'a> {
 }
 
 impl<'a> Binder<'a> {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(schema: &'a Schema) -> Self {
         Self { schema, no_from: std::cell::Cell::new(false) }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn bind_query(&self, q: &Query) -> Result<BoundQuery, Diagnostic> {
         let canon;
         let q = match self.canonical_names(q) {
@@ -462,6 +473,7 @@ impl<'a> Binder<'a> {
         })
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn bind(&self, e: &Expr, allow_aggregate: bool) -> Result<Bound, Diagnostic> {
         match e {
             Expr::Number(n, f, _) => Ok(Bound::Number(*n, *f)),
@@ -527,6 +539,7 @@ impl<'a> Binder<'a> {
 
     /// `e` with each name that is no column but a select alias replaced by
     /// the aliased expression (SQLite's resolution of aliases in WHERE).
+    #[cfg_attr(feature = "small", optimize(size))]
     fn where_aliases(&self, e: &Expr, select: &[crate::sql::ast::SelectItem]) -> Expr {
         let map = |x: &Expr| self.where_aliases(x, select);
         match e {
@@ -555,6 +568,7 @@ impl<'a> Binder<'a> {
     /// matches ignoring ASCII case; two such columns leave it as written. The
     /// output name follows: `select type` is a column named `Type`. Returns
     /// None when nothing changes.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn canonical_names(&self, q: &Query) -> Option<Query> {
         let cols = &self.schema.columns;
         let fix = |name: &str| -> Option<String> {
@@ -567,6 +581,7 @@ impl<'a> Binder<'a> {
                 _ => None,
             }
         };
+        #[cfg_attr(feature = "small", optimize(size))]
         fn walk(e: &mut Expr, fix: &dyn Fn(&str) -> Option<String>, changed: &mut bool) {
             match e {
                 Expr::Column(name, _) => {
@@ -604,6 +619,7 @@ impl<'a> Binder<'a> {
         changed.then_some(out)
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn bind_column(&self, name: &str, span: Span) -> Result<Bound, Diagnostic> {
         if self.no_from.get() {
             return Err(Diagnostic::new(format!("no such column '{name}': this query has no FROM"), span));
@@ -627,6 +643,7 @@ impl<'a> Binder<'a> {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn bind_call(
         &self,
         name: &str,
@@ -753,6 +770,7 @@ impl<'a> Binder<'a> {
         Ok(Bound::Call { func, args: bound_args, ty })
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn check_sig(
         &self,
         func: &FuncDef,
@@ -898,6 +916,7 @@ impl<'a> Binder<'a> {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn binary_type(&self, op: BinOp, l: &Bound, r: &Bound, span: Span) -> Result<Ty, Diagnostic> {
         use BinOp::*;
         match op {
@@ -943,6 +962,7 @@ impl<'a> Binder<'a> {
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn contains_aggregate(b: &Bound) -> bool {
     match b {
         Bound::Call { func, args, .. } => {
@@ -954,6 +974,7 @@ pub fn contains_aggregate(b: &Bound) -> bool {
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn default_name(e: &Expr, i: usize) -> String {
     match e {
         Expr::Column(name, _) => name.clone(),
@@ -975,19 +996,23 @@ fn default_name(e: &Expr, i: usize) -> String {
 pub const LIKE_LIT_PCT: char = '\u{E025}';
 pub const LIKE_LIT_US: char = '\u{E05F}';
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn is_literal(b: &Bound) -> bool {
     matches!(b, Bound::Number(..) | Bound::Str(_) | Bound::Null)
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn comparable(a: Ty, b: Ty) -> bool {
     a.coerces_to(b) || b.coerces_to(a)
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn call(name: &str, args: Vec<Bound>, ty: Ty) -> Bound {
     Bound::Call { func: lookup_func(name).expect("registered"), args, ty }
 }
 
 /// Text that spells a number, as that number (SQLite's numeric affinity).
+#[cfg_attr(feature = "small", optimize(size))]
 fn sql_number(s: &str) -> Option<Bound> {
     let t = s.trim();
     if !t.bytes().any(|c| c.is_ascii_digit()) || !t.bytes().all(|c| c.is_ascii_digit() || b"+-.eE".contains(&c)) {
@@ -1000,6 +1025,7 @@ fn sql_number(s: &str) -> Option<Bound> {
 }
 
 /// A number as SQLite writes it as text: `2`, `2.5`, `2.0`.
+#[cfg_attr(feature = "small", optimize(size))]
 fn number_text(n: f64, is_float: bool) -> String {
     if is_float && n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{n:.1}")
@@ -1009,6 +1035,7 @@ fn number_text(n: f64, is_float: bool) -> String {
 }
 
 /// An expression as text, the way SQLite would match or compare it.
+#[cfg_attr(feature = "small", optimize(size))]
 fn as_text(e: Bound) -> Bound {
     match e {
         Bound::Number(n, f) => Bound::Str(number_text(n, f)),
@@ -1023,6 +1050,7 @@ fn as_text(e: Bound) -> Bound {
 
 /// What a literal becomes compared with an expression of type `want`; Err
 /// for text no number equals (text sorts after every number).
+#[cfg_attr(feature = "small", optimize(size))]
 fn loosen(want: Ty, lit: &Bound) -> Result<Bound, ()> {
     match (want, lit) {
         (Ty::Int | Ty::Float, Bound::Str(s)) => sql_number(s).ok_or(()),
@@ -1035,18 +1063,21 @@ fn loosen(want: Ty, lit: &Bound) -> Result<Bound, ()> {
 
 /// `e` against a literal it can never equal: TRUE (`truth`) or FALSE, and
 /// NULL where `e` is NULL (`e = e` / `e <> e`).
+#[cfg_attr(feature = "small", optimize(size))]
 fn constant_unless_null(e: Bound, truth: bool) -> Bound {
     let op = if truth { BinOp::Eq } else { BinOp::Ne };
     Bound::Binary { op, lhs: Box::new(e.clone()), rhs: Box::new(e), ty: Ty::Bool }
 }
 
 /// A bool compared with a number compares as the number it is (0 or 1).
+#[cfg_attr(feature = "small", optimize(size))]
 fn numeric_bool(e: Bound) -> Bound {
     if e.ty() == Ty::Bool { call("int", vec![e], Ty::Int) } else { e }
 }
 
 /// A comparison of an expression with a literal of another type, with the
 /// literal converted; None when the types already compare (or nothing can).
+#[cfg_attr(feature = "small", optimize(size))]
 fn loosen_cmp(op: BinOp, l: &Bound, r: &Bound) -> Option<Bound> {
     if comparable(l.ty(), r.ty()) {
         return None;
@@ -1077,6 +1108,7 @@ fn loosen_cmp(op: BinOp, l: &Bound, r: &Bound) -> Option<Bound> {
 
 /// SQLite's date-time text: `YYYY-MM-DD`, optionally `[ T]HH:MM[:SS[.f…]]`
 /// and `Z` or `±HH:MM`, as ms since the epoch (UTC).
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn parse_when(s: &str) -> Option<i64> {
     let s = s.trim();
     if !s.is_ascii() {
@@ -1104,6 +1136,7 @@ pub(crate) fn parse_when(s: &str) -> Option<i64> {
 }
 
 /// `'now'` or date-time text, as ms since the epoch.
+#[cfg_attr(feature = "small", optimize(size))]
 fn when(s: &str) -> Option<i64> {
     if s.trim().eq_ignore_ascii_case("now") {
         Some(crate::now_ms())
@@ -1114,6 +1147,7 @@ fn when(s: &str) -> Option<i64> {
 
 /// The SQLite-shaped calls, rewritten before their signature is checked:
 /// Ok(args) to carry on with, or Err(the whole call's replacement).
+#[cfg_attr(feature = "small", optimize(size))]
 fn sqlite_call(
     func: &'static FuncDef,
     mut args: Vec<Bound>,

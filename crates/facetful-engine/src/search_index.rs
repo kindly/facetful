@@ -35,6 +35,7 @@ const BITMAP_WORDS: usize = 65536 / 64;
 #[derive(Default)]
 struct Fx(u64);
 impl Hasher for Fx {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn write(&mut self, bytes: &[u8]) {
         let mut chunks = bytes.chunks_exact(8);
         for c in &mut chunks {
@@ -47,22 +48,27 @@ impl Hasher for Fx {
             self.add(u64::from_le_bytes(b) ^ ((rest.len() as u64) << 59));
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn write_u8(&mut self, i: u8) {
         self.add(i as u64);
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn write_usize(&mut self, i: usize) {
         self.add(i as u64);
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn write_u128(&mut self, i: u128) {
         self.add(i as u64);
         self.add((i >> 64) as u64);
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn finish(&self) -> u64 {
         self.0
     }
 }
 impl Fx {
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn add(&mut self, w: u64) {
         self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
     }
@@ -82,6 +88,7 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 ///   between two letters or two digits the apostrophe goes and the word runs
 ///   on (`o'brien` is `obrien`), as UAX #29 keeps such words whole. Elsewhere
 ///   it separates, like every other character (`mental-health`, `U.K.`).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn for_each_word(text: &[u8], buf: &mut Vec<u8>, mut emit: impl FnMut(&[u8])) {
     buf.clear();
     if text.is_ascii() {
@@ -153,6 +160,7 @@ pub fn for_each_word(text: &[u8], buf: &mut Vec<u8>, mut emit: impl FnMut(&[u8])
 
 /// A letter's base letter when its canonical decomposition is that letter
 /// plus accents in U+0300-036F (`é` is `e`); itself otherwise.
+#[cfg_attr(feature = "small", optimize(size))]
 fn fold(c: char) -> char {
     if (c as u32) < 0xC0 {
         return c; // nothing below À folds
@@ -165,6 +173,7 @@ fn fold(c: char) -> char {
 }
 
 /// A combining mark (general category M): part of the word it follows.
+#[cfg_attr(feature = "small", optimize(size))]
 fn is_mark(c: char) -> bool {
     let t = &crate::unicode_tables::MARKS;
     let c = c as u32;
@@ -205,6 +214,7 @@ impl GroupIndex {
     /// repeats allowed. A counting sort by word id, not a comparison sort:
     /// each word's rows land in push order, so ascending, and repeats are
     /// dropped in one pass. `scratch` is reused across groups.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn from_pairs(pairs: &[u64], scratch: &mut Scratch) -> GroupIndex {
         let Scratch { count, touched, rows, runs } = scratch;
         touched.clear();
@@ -297,6 +307,7 @@ impl GroupIndex {
     }
 
     /// Give the lists their final ids (`to(old)`) and keep `ids` ascending.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn renumber(&mut self, to: impl Fn(u32) -> u32) {
         let mut both: Vec<(u32, Entry)> = self.ids.iter().map(|&id| to(id)).zip(self.entries.iter().copied()).collect();
         both.sort_unstable_by_key(|&(id, _)| id);
@@ -308,6 +319,7 @@ impl GroupIndex {
 
     /// OR the rows of every word with an id in `ids` into `out`: in word
     /// order, a prefix is one contiguous run of this group's entries.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn mark_range(&self, ids: std::ops::Range<u32>, out: &mut [u8]) {
         let lo = self.ids.partition_point(|&id| id < ids.start);
         let hi = lo + self.ids[lo..].partition_point(|&id| id < ids.end);
@@ -318,6 +330,7 @@ impl GroupIndex {
 
 
     /// (word, row) pairs held.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn pairs(&self) -> usize {
         self.entries
             .iter()
@@ -332,6 +345,7 @@ impl GroupIndex {
             .sum()
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn bytes(&self) -> usize {
         self.ids.len() * 4 + self.entries.len() * 8 + self.rows.len() * 2 + self.bitmaps.len() * 8
     }
@@ -346,6 +360,7 @@ impl GroupIndex {
 
     /// Calls `f` with each row of one list.
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn each_row(&self, e: Entry, mut f: impl FnMut(usize)) {
         if e.len == BITMAP {
             let s = e.start as usize * BITMAP_WORDS;
@@ -363,6 +378,7 @@ impl GroupIndex {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn mark_entry(&self, e: Entry, out: &mut [u8]) {
         if e.len == BITMAP {
             let s = e.start as usize * BITMAP_WORDS;
@@ -386,18 +402,22 @@ impl GroupIndex {
 
 /// Seconds since `t`, natively; wasm32 has no clock in std, so 0 there.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(feature = "small", optimize(size))]
 fn since(t: &std::time::Instant) -> f64 {
     t.elapsed().as_secs_f64()
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(feature = "small", optimize(size))]
 fn now() -> std::time::Instant {
     std::time::Instant::now()
 }
 #[cfg(target_arch = "wasm32")]
+#[cfg_attr(feature = "small", optimize(size))]
 fn since(_: &()) -> f64 {
     0.0
 }
 #[cfg(target_arch = "wasm32")]
+#[cfg_attr(feature = "small", optimize(size))]
 fn now() {}
 
 /// What a build cost and holds.
@@ -424,10 +444,12 @@ pub struct IndexStats {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[cfg_attr(feature = "small", optimize(size))]
 fn mem_mb() -> u32 {
     (core::arch::wasm32::memory_size(0) * 65536 / 1_000_000) as u32
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(feature = "small", optimize(size))]
 fn mem_mb() -> u32 {
     0
 }
@@ -458,19 +480,23 @@ struct Words {
     ends: Vec<u32>,
 }
 impl Words {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn len(&self) -> usize {
         self.ends.len()
     }
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn get(&self, i: usize) -> &[u8] {
         let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
         &self.bytes[start..self.ends[i] as usize]
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn push(&mut self, w: &[u8]) {
         self.bytes.extend_from_slice(w);
         self.ends.push(self.bytes.len() as u32);
     }
     /// The first index in `lo..` whose word is not `before(word)`.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn partition_from(&self, lo: usize, before: impl Fn(&[u8]) -> bool) -> usize {
         let (mut a, mut b) = (lo, self.len());
         while a < b {
@@ -508,6 +534,7 @@ pub struct ValueSets(pub(crate) Vec<(usize, Option<Vec<u8>>)>);
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ShortKey([u8; 16]);
 impl std::hash::Hash for ShortKey {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn hash<H: Hasher>(&self, h: &mut H) {
         h.write_u128(u128::from_le_bytes(self.0));
     }
@@ -524,6 +551,7 @@ struct Vocab {
 const FRONT_SLOTS: usize = 1 << 13;
 
 impl Default for Vocab {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn default() -> Self {
         // key 0 never occurs (every short key carries its length, at least 1)
         Vocab { short: FxMap::default(), long: FxMap::default(), front: vec![(0, 0); FRONT_SLOTS] }
@@ -531,6 +559,7 @@ impl Default for Vocab {
 }
 impl Vocab {
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn front_slot(key: u128) -> usize {
         let h = ((key as u64) ^ ((key >> 64) as u64).rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (h >> (64 - 13)) as usize
@@ -538,6 +567,7 @@ impl Vocab {
 
     /// The id of a word, a new one if unseen.
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn key_id(&mut self, k: Key) -> u32 {
         let next = (self.short.len() + self.long.len()) as u32;
         match k {
@@ -562,11 +592,13 @@ impl Vocab {
     }
 
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn id(&mut self, w: &[u8]) -> u32 {
         self.key_id(key_of(w))
     }
 
     /// The words in id order, as one arena.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn into_words(self) -> Words {
         let n = self.short.len() + self.long.len();
         // (start, len) per id into one buffer filled in map order
@@ -611,6 +643,7 @@ enum Offsets<'a> {
 }
 impl Offsets<'_> {
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn at(&self, i: usize) -> usize {
         match self {
             Offsets::Le(o) => u32::from_le_bytes(o[i * 4..i * 4 + 4].try_into().unwrap()) as usize,
@@ -622,6 +655,7 @@ impl Offsets<'_> {
 /// One bit per byte of an ASCII text, set for letters and digits, 64 bytes
 /// per word. Written as plain compares so the compiler vectorizes it.
 #[inline]
+#[cfg_attr(feature = "small", optimize(size))]
 fn word_byte_mask(text: &[u8], masks: &mut Vec<u64>) {
     masks.clear();
     for chunk in text.chunks(64) {
@@ -637,6 +671,7 @@ fn word_byte_mask(text: &[u8], masks: &mut Vec<u64>) {
 
 /// The next position at or after `from` whose bit is `want`, or `len`.
 #[inline]
+#[cfg_attr(feature = "small", optimize(size))]
 fn next_bit(masks: &[u64], from: usize, want: bool, len: usize) -> usize {
     let mut w = from / 64;
     if w >= masks.len() {
@@ -664,6 +699,7 @@ enum Key<'a> {
 }
 
 #[inline]
+#[cfg_attr(feature = "small", optimize(size))]
 fn key_of(w: &[u8]) -> Key<'_> {
     if w.len() <= 15 {
         let mut b = [0u8; 16];
@@ -682,6 +718,7 @@ fn key_of(w: &[u8]) -> Key<'_> {
 /// lowercase and leaves digits as they are). Other text goes through
 /// `for_each_word`. Same words, same order, as `for_each_word`.
 #[inline]
+#[cfg_attr(feature = "small", optimize(size))]
 fn row_keys(text: &[u8], buf: &mut Vec<u8>, masks: &mut Vec<u64>, mut f: impl FnMut(Key)) {
     if !text.is_ascii() {
         for_each_word(text, buf, |w| f(key_of(w)));
@@ -741,6 +778,7 @@ fn row_keys(text: &[u8], buf: &mut Vec<u8>, masks: &mut Vec<u64>, mut f: impl Fn
 /// Plain text columns of one group, row by row across columns: `f(row,
 /// field, key)` for every word (field: the column's place in `plain`), so
 /// each word's rows come in ascending order.
+#[cfg_attr(feature = "small", optimize(size))]
 fn each_row_word<S: ReadAt>(
     table: &mut Table<S>,
     g: usize,
@@ -776,6 +814,7 @@ fn each_row_word<S: ReadAt>(
 }
 
 /// Invert one dictionary column: word -> the codes whose value holds it.
+#[cfg_attr(feature = "small", optimize(size))]
 fn invert_dict(col: usize, per_value: &[Vec<u32>], n_words: usize) -> DictIndex {
     let mut offsets = vec![0u32; n_words + 1];
     for ids in per_value {
@@ -819,6 +858,7 @@ pub struct IndexBuilder {
 impl IndexBuilder {
     /// Start indexing `cols` (text columns): the dictionary columns are
     /// tokenized here, once per distinct value.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new<S: ReadAt>(table: &mut Table<S>, cols: &[usize]) -> Result<IndexBuilder, FormatError> {
         let mut cols = cols.to_vec();
         cols.sort_unstable();
@@ -871,11 +911,13 @@ impl IndexBuilder {
     }
 
     /// Row groups indexed so far; the next `add_group` takes this one.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn groups_done(&self) -> usize {
         self.groups.len()
     }
 
     /// Index the next row group.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn add_group<S: ReadAt>(&mut self, table: &mut Table<S>) -> Result<(), FormatError> {
         let g = self.groups.len();
         let t = now();
@@ -918,6 +960,7 @@ impl IndexBuilder {
 
     /// Renumber the words into word order (a prefix becomes an id range),
     /// invert the dictionary columns, and count each word's rows.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn finish(self) -> SearchIndex {
         let IndexBuilder { cols, plain, vocab, mut dict_words, mut groups, mut phases, mut mem, .. } = self;
         let fields = plain.len().max(1) as u32;
@@ -978,6 +1021,7 @@ pub type Ids = std::ops::Range<u32>;
 /// another: none under 4 (`cat` would find `car`, `hat`, `cut`), 1 up to 7,
 /// 2 from 8. Algolia's defaults; bytes, so before accent folding a
 /// non-ASCII letter costs 2.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn max_edits(n: usize) -> usize {
     match n {
         0..=3 => 0,
@@ -988,6 +1032,7 @@ pub fn max_edits(n: usize) -> usize {
 
 /// Optimal-string-alignment distance (Damerau-Levenshtein where a swap of
 /// two neighbouring letters is one edit) if it is at most `k`.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn osa_within(a: &[u8], b: &[u8], k: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > k {
         return None;
@@ -1020,6 +1065,7 @@ pub fn osa_within(a: &[u8], b: &[u8], k: usize) -> Option<usize> {
 /// is one binary search away in the vocabulary, which beats measuring the
 /// distance to every word (grantnav: 4 to 14 ms a word natively, 35 ms for
 /// a prefix).
+#[cfg_attr(feature = "small", optimize(size))]
 fn edits1(w: &[u8]) -> Vec<Vec<u8>> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let n = w.len();
@@ -1059,17 +1105,20 @@ fn edits1(w: &[u8]) -> Vec<Vec<u8>> {
 /// Words whose final `s` is not a plural ending (`news` is not `new`s).
 const NOT_PLURAL: &[&str] = &["news", "series", "species", "means", "lens", "gas", "bias", "atlas", "canvas", "always"];
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn is_vowel(c: u8) -> bool {
     matches!(c, b'a' | b'e' | b'i' | b'o' | b'u')
 }
 
 /// `plann` -> `plan`: a doubled final consonant undone (from `planning`).
+#[cfg_attr(feature = "small", optimize(size))]
 fn undouble(s: &[u8]) -> Option<Vec<u8>> {
     let n = s.len();
     (n >= 3 && s[n - 1] == s[n - 2] && !is_vowel(s[n - 1]) && !matches!(s[n - 1], b'l' | b's' | b'z' | b'f')).then(|| s[..n - 1].to_vec())
 }
 
 /// Ends consonant, vowel, consonant (not w/x/y): `plan` doubles to `planned`.
+#[cfg_attr(feature = "small", optimize(size))]
 fn cvc(s: &[u8]) -> bool {
     let n = s.len();
     n >= 3 && !is_vowel(s[n - 1]) && is_vowel(s[n - 2]) && !is_vowel(s[n - 3]) && !matches!(s[n - 1], b'w' | b'x' | b'y')
@@ -1077,6 +1126,7 @@ fn cvc(s: &[u8]) -> bool {
 
 /// Candidate bases of a word: itself, and what plural, `-ed` and `-ing`
 /// endings strip back to. Not checked against any vocabulary.
+#[cfg_attr(feature = "small", optimize(size))]
 fn bases(w: &[u8]) -> Vec<Vec<u8>> {
     let n = w.len();
     let mut out = vec![w.to_vec()];
@@ -1111,6 +1161,7 @@ fn bases(w: &[u8]) -> Vec<Vec<u8>> {
 
 /// The plural, `-ed` and `-ing` forms of a base (no `-er`: `funder` and
 /// `heather` are other words, not forms of `fund` and `heath`).
+#[cfg_attr(feature = "small", optimize(size))]
 fn forms_of(b: &[u8]) -> Vec<Vec<u8>> {
     let n = b.len();
     if n < 3 {
@@ -1140,6 +1191,7 @@ fn forms_of(b: &[u8]) -> Vec<Vec<u8>> {
 /// Every inflected form of the word's bases that `is_word` accepts (a stem
 /// that is not a word itself, like `traine` from `training`, would make
 /// `trainees`), the word itself excluded.
+#[cfg_attr(feature = "small", optimize(size))]
 fn inflections(w: &[u8], is_word: impl Fn(&[u8]) -> bool) -> Vec<Vec<u8>> {
     if !w.is_ascii() || w.len() < 3 {
         return Vec::new();
@@ -1165,6 +1217,7 @@ const SPELLINGS: &[(&str, &str)] = &[
 
 /// The other spellings of a word (`organisation` -> `organization`). Not
 /// checked against any vocabulary.
+#[cfg_attr(feature = "small", optimize(size))]
 fn spelling_variants(w: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     if !w.is_ascii() || w.len() < 5 {
@@ -1191,6 +1244,7 @@ const MIN_FORM_ROWS: u64 = 5;
 const FORM_SHARE: u64 = 1000;
 
 /// One word is the other plus `s` or `es` (`news`/`new`): not a typo of it.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn plural_pair(a: &[u8], b: &[u8]) -> bool {
     let (s, l) = if a.len() < b.len() { (a, b) } else { (b, a) };
     l.starts_with(s) && matches!(&l[s.len()..], b"s" | b"es")
@@ -1235,6 +1289,7 @@ pub struct Forms {
 
 impl Forms {
     /// Matches more than the word as typed.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn expanded(&self) -> bool {
         !(self.variants.is_empty() && self.corrections.is_empty() && self.inflections.is_empty())
     }
@@ -1260,27 +1315,34 @@ pub enum ColKind {
 /// Little-endian writer for `to_bytes`: arrays as a u64 length, then items.
 struct Out(Vec<u8>);
 impl Out {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn len(&mut self, n: usize) {
         self.u64(n as u64);
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u8s(&mut self, v: &[u8]) {
         self.len(v.len());
         self.0.extend_from_slice(v);
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u16s(&mut self, v: &[u16]) {
         self.len(v.len());
         v.iter().for_each(|x| self.0.extend_from_slice(&x.to_le_bytes()));
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u32s(&mut self, v: &[u32]) {
         self.len(v.len());
         v.iter().for_each(|x| self.0.extend_from_slice(&x.to_le_bytes()));
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u64s(&mut self, v: &[u64]) {
         self.len(v.len());
         v.iter().for_each(|x| self.0.extend_from_slice(&x.to_le_bytes()));
@@ -1290,6 +1352,7 @@ impl Out {
 /// Reader for `from_bytes`: every read is bounds-checked.
 struct In<'a>(&'a [u8]);
 impl<'a> In<'a> {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn take(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
         if n > self.0.len() {
             return Err("saved index cut short");
@@ -1298,12 +1361,15 @@ impl<'a> In<'a> {
         self.0 = b;
         Ok(a)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u32(&mut self) -> Result<u32, &'static str> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u64(&mut self) -> Result<u64, &'static str> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn len(&mut self, width: usize) -> Result<usize, &'static str> {
         let n = self.u64()? as usize;
         if n.checked_mul(width).is_none_or(|b| b > self.0.len()) {
@@ -1311,22 +1377,27 @@ impl<'a> In<'a> {
         }
         Ok(n)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u8s(&mut self) -> Result<Vec<u8>, &'static str> {
         let n = self.len(1)?;
         Ok(self.take(n)?.to_vec())
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u16s(&mut self) -> Result<Vec<u16>, &'static str> {
         let n = self.len(2)?;
         Ok(self.take(n * 2)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u32s(&mut self) -> Result<Vec<u32>, &'static str> {
         let n = self.len(4)?;
         Ok(self.take(n * 4)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u64s(&mut self) -> Result<Vec<u64>, &'static str> {
         let n = self.len(8)?;
         Ok(self.take(n * 8)?.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn usizes(&mut self) -> Result<Vec<usize>, &'static str> {
         Ok(self.u32s()?.into_iter().map(|c| c as usize).collect())
     }
@@ -1336,6 +1407,7 @@ impl SearchIndex {
     /// The index as bytes, to keep (OPFS) and read back with `from_bytes`
     /// instead of building it again. `fingerprint` identifies the table it
     /// was built over (`Table::fingerprint`).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn to_bytes(&self, fingerprint: u64) -> Vec<u8> {
         let mut o = Out(Vec::with_capacity(self.stats().list_bytes + self.stats().vocab_bytes + 1024));
         o.0.extend_from_slice(SAVED_MAGIC);
@@ -1369,6 +1441,7 @@ impl SearchIndex {
     /// `group_rows` (rows per row group) describe the table, `kind` its
     /// columns. Every list, row, word and code is checked to lie in range,
     /// so a damaged file is refused, never trusted.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn from_bytes(bytes: &[u8], fingerprint: u64, group_rows: &[usize], kind: impl Fn(usize) -> ColKind) -> Result<SearchIndex, &'static str> {
         let groups = group_rows.len();
         let mut r = In(bytes);
@@ -1459,6 +1532,7 @@ impl SearchIndex {
 
     /// An index of no columns over `groups` row groups (what a table without
     /// an index brings to `merge`).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn empty(groups: usize) -> SearchIndex {
         SearchIndex {
             cols: Vec::new(),
@@ -1479,6 +1553,7 @@ impl SearchIndex {
     /// give. The vocabularies merge in word order, so each side's ids map up
     /// in order: its lists stay sorted, the second image's fields follow the
     /// first's, and each group's two runs merge like sorted lists.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn merge(a: &SearchIndex, b: &SearchIndex, shift: usize) -> SearchIndex {
         use std::cmp::Ordering;
         let mut words = Words::default();
@@ -1575,6 +1650,7 @@ impl SearchIndex {
     }
 
     /// Index `cols` (text columns) of every row group, in one go.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn build<S: ReadAt>(table: &mut Table<S>, cols: &[usize]) -> Result<SearchIndex, FormatError> {
         let mut b = IndexBuilder::new(table, cols)?;
         while b.groups_done() < table.group_count() {
@@ -1583,6 +1659,7 @@ impl SearchIndex {
         Ok(b.finish())
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn stats(&self) -> IndexStats {
         IndexStats {
             words: self.words.len(),
@@ -1599,6 +1676,7 @@ impl SearchIndex {
 
     /// Ids of every word starting with `prefix` (folded): a range, since
     /// ids are in word order.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn prefix_ids(&self, prefix: &[u8]) -> std::ops::Range<u32> {
         let lo = self.words.partition_from(0, |w| w < prefix);
         let hi = self.words.partition_from(lo, |w| w.starts_with(prefix));
@@ -1606,20 +1684,24 @@ impl SearchIndex {
     }
 
     /// The id of exactly `word`, if indexed.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn word_id(&self, word: &[u8]) -> Option<u32> {
         let k = self.words.partition_from(0, |w| w < word);
         (k < self.words.len() && self.words.get(k) == word).then_some(k as u32)
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn word(&self, id: u32) -> &[u8] {
         self.words.get(id as usize)
     }
 
     /// Rows (over the whole table) word `id` occurs in.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn rows_of(&self, id: u32) -> u32 {
         self.counts[id as usize]
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn rows_in(&self, ids: Ids) -> u64 {
         self.counts[ids.start as usize..ids.end as usize].iter().map(|&c| c as u64).sum()
     }
@@ -1633,6 +1715,7 @@ impl SearchIndex {
     /// (for the word being typed, a prefix one edit away) has `TYPO_RATIO`
     /// times its rows; a finished word only while it has under
     /// `TYPO_MAX_ROWS`. Corrections add to the word as typed, never replace it.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn word_forms(&self, w: &[u8], prefix: bool, literal: bool) -> Forms {
         let mut forms = self.typo_forms(w, prefix, literal);
         if literal || prefix {
@@ -1690,6 +1773,7 @@ impl SearchIndex {
     /// every string one edit away (letters and digits) and looking each up;
     /// two edits, and non-ASCII words, by measuring against words of a
     /// similar length, only when one edit found nothing.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn neighbors(&self, w: &[u8], prefix: bool) -> Vec<(Vec<u8>, Ids, u64)> {
         let k = max_edits(w.len());
         let mut cands: Vec<(Vec<u8>, Ids, u64)> = Vec::new();
@@ -1745,12 +1829,14 @@ impl SearchIndex {
 
     /// Whether `f` holds for some row (within group `g`) of word `id`'s row
     /// list, stopping at the first.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn any_row(&self, g: usize, id: u32, mut f: impl FnMut(usize) -> bool) -> bool {
         (id * self.fields..(id + 1) * self.fields).any(|list| self.list_any(g, list, &mut f))
     }
 
     /// Mark the rows (within group `g`) where a word of `ids` is in plain
     /// field `field` (its place in `plain`).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn mark_field(&self, g: usize, ids: Ids, field: u32, out: &mut [u8]) {
         self.each_field_row(g, ids, |_, f, row| {
             if f == field && row < out.len() {
@@ -1761,6 +1847,7 @@ impl SearchIndex {
 
     /// Calls `f(word, field, row)` for each row of group `g` holding a word
     /// of `ids` in a plain field (once per word and field the row holds).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn each_field_row(&self, g: usize, ids: Ids, mut f: impl FnMut(u32, u32, usize)) {
         let gi = &self.groups[g];
         let lo = gi.ids.partition_point(|&l| l < ids.start * self.fields);
@@ -1773,6 +1860,7 @@ impl SearchIndex {
 
     /// Per dictionary column of the index, one byte per code: the OR of
     /// `tag(word)` over the words of `ids` its value holds (0 for none).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn value_tags(&self, ids: &[Ids], tag: impl Fn(u32) -> u8) -> Vec<(usize, Vec<u8>)> {
         self.dicts
             .iter()
@@ -1792,10 +1880,12 @@ impl SearchIndex {
     }
 
     /// The number of plain fields (`plain.len()`, at least 1).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn fields(&self) -> u32 {
         self.fields
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn list_any(&self, g: usize, list: u32, f: &mut impl FnMut(usize) -> bool) -> bool {
         let gi = &self.groups[g];
         let Ok(k) = gi.ids.binary_search(&list) else { return false };
@@ -1818,16 +1908,19 @@ impl SearchIndex {
     }
 
     /// The dictionary columns' codes holding word `id`: (column, codes).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn dict_codes(&self, id: u32) -> impl Iterator<Item = (usize, &[u32])> {
         self.dicts.iter().map(move |d| (d.col, &d.codes[d.offsets[id as usize] as usize..d.offsets[id as usize + 1] as usize]))
     }
 
     /// A word's other spellings that are words (see `word_forms`).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn spelling_variants(&self, w: &[u8]) -> Vec<Vec<u8>> {
         spelling_variants(w).into_iter().filter(|v| self.word_id(v).is_some()).collect()
     }
 
     /// The word as typed, and its corrections (see `word_forms`).
+    #[cfg_attr(feature = "small", optimize(size))]
     fn typo_forms(&self, w: &[u8], prefix: bool, literal: bool) -> Forms {
         let own = if prefix { self.prefix_ids(w) } else { self.word_id(w).map_or(0..0, |id| id..id + 1) };
         let own_rows = self.rows_in(own.clone());
@@ -1874,6 +1967,7 @@ impl SearchIndex {
 
     /// The dictionary codes any of `ids` occurs in, per dictionary column.
     /// Once per query word; every group's lookup reuses it.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn value_sets(&self, ids: &[Ids]) -> ValueSets {
         ValueSets(
             self.dicts
@@ -1896,6 +1990,7 @@ impl SearchIndex {
     /// Mark (one byte per row, set to 1) the rows of group `g` holding any of
     /// `ids`: the plain columns from the row lists, the dictionary columns by
     /// reading the group's codes against `values` (from `value_sets(ids)`).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn mark_group<S: ReadAt>(
         &self,
         table: &mut Table<S>,
@@ -1940,6 +2035,7 @@ const TOO_BIG: FormatError = FormatError::Corrupt("search index: row groups of m
 /// What a word index can cover: text columns of the table (at least one;
 /// anything else would be read as text offsets), in row groups of at most
 /// `MAX_GROUP_ROWS` (those known so far, for a table still arriving).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn check_table(cat: &crate::format::Catalog, cols: &[usize]) -> Result<(), FormatError> {
     let text = |c: usize| cat.schema.columns.get(c).is_some_and(|d| d.ty == crate::format::ColumnType::Utf8);
     if cols.is_empty() || !cols.iter().all(|&c| text(c)) {
@@ -1953,6 +2049,7 @@ pub fn check_table(cat: &crate::format::Catalog, cols: &[usize]) -> Result<(), F
 
 /// OR into `out` the rows whose code `t` admits, leaving out NULL rows
 /// (bit clear in `valid`).
+#[cfg_attr(feature = "small", optimize(size))]
 fn or_value_hits(out: &mut [u8], t: &[u8], codes: impl Iterator<Item = usize>, valid: Option<&[u8]>) {
     match valid {
         None => out.iter_mut().zip(codes).for_each(|(o, c)| *o |= t[c]),

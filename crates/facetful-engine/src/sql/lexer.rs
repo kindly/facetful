@@ -116,6 +116,7 @@ pub struct SpannedTok {
     pub span: Span,
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
     let b = src.as_bytes();
     let mut out = Vec::new();
@@ -352,11 +353,13 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
     Ok(out)
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn push1(out: &mut Vec<SpannedTok>, tok: Tok, i: &mut usize) {
     out.push(SpannedTok { tok, span: Span::new(*i, *i + 1) });
     *i += 1;
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn utf8_len(first: u8) -> usize {
     match first {
         0x00..=0x7f => 1,

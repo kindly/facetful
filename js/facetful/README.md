@@ -1,6 +1,6 @@
 # facetful
 
-A tiny columnar SQL engine for browser faceting. Rust compiled to 250–390 KB gz
+A tiny columnar SQL engine for browser faceting. Rust compiled to 235–350 KB gz
 of WebAssembly (three builds, below), nothing else to load in the browser,
 running in a dedicated worker.
 

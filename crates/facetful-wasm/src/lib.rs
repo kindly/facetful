@@ -28,12 +28,14 @@ extern "C" {
 }
 
 /// The engine's clock is the page's.
+#[cfg_attr(feature = "small", optimize(size))]
 fn clock() -> i64 {
     unsafe { now_ms() as i64 }
 }
 
 /// Natively, the system clock.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(feature = "small", optimize(size))]
 unsafe fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
 }
@@ -41,11 +43,13 @@ unsafe fn now_ms() -> f64 {
 /// Native builds (tests, CLI linkage) never call these; stubs keep them linking.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused)]
+#[cfg_attr(feature = "small", optimize(size))]
 unsafe fn opfs_read(_file_id: u32, _offset: f64, _len: u32, _dest: *mut u8) -> i32 {
     -1
 }
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused)]
+#[cfg_attr(feature = "small", optimize(size))]
 unsafe fn udf_call(_id: u32, _argc: u32, _args: *const u32, _out: *mut u32, _len: u32) -> i32 {
     -1
 }
@@ -66,6 +70,7 @@ const DESC_WORDS: usize = 8;
 struct WasmHost;
 
 impl facetful_engine::udf::Host for WasmHost {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn call(
         &mut self,
         id: u32,
@@ -137,6 +142,7 @@ static mut UDF_ERROR: Option<String> = None;
 /// variadic, bits 2.. = how many trailing parameters are optional. Returns
 /// the function id (≥ 1), or 0 with the reason in `udf_error`.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn udf_register(
     name_ptr: *const u8,
     name_len: usize,
@@ -173,6 +179,7 @@ pub extern "C" fn udf_register(
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn udf_unregister(name_ptr: *const u8, name_len: usize) -> u32 {
     let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
     core::str::from_utf8(name).is_ok_and(facetful_engine::udf::unregister) as u32
@@ -180,6 +187,7 @@ pub extern "C" fn udf_unregister(name_ptr: *const u8, name_len: usize) -> u32 {
 
 /// The last `udf_register` failure, copied into `out` (returns bytes written).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn udf_error(out: *mut u8, cap: usize) -> u32 {
     let msg = unsafe { (*core::ptr::addr_of_mut!(UDF_ERROR)).take() }.unwrap_or_default();
     let n = msg.len().min(cap);
@@ -193,27 +201,32 @@ pub enum Src {
 }
 
 impl ReadAt for Src {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn from_memory(bytes: Vec<u8>) -> Option<Self> {
         Some(Src::Mem(bytes))
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn memory_mut(&mut self) -> Option<&mut Vec<u8>> {
         match self {
             Src::Mem(v) => Some(v),
             Src::Opfs { .. } => None,
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn len(&self) -> u64 {
         match self {
             Src::Mem(v) => v.len() as u64,
             Src::Opfs { len, .. } => *len,
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn read_ref(&self, offset: u64, len: usize) -> Option<&[u8]> {
         match self {
             Src::Mem(v) => v.read_ref(offset, len),
             Src::Opfs { .. } => None,
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FormatError> {
         match self {
             Src::Mem(v) => v.as_slice().read_at(offset, buf),
@@ -234,6 +247,7 @@ impl ReadAt for Src {
 type T = Table<Src>;
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn alloc(n: usize) -> *mut u8 {
     let mut v: Vec<u8> = Vec::with_capacity(n);
     let p = v.as_mut_ptr();
@@ -244,11 +258,13 @@ pub extern "C" fn alloc(n: usize) -> *mut u8 {
 /// Free a buffer from `alloc` (the compile path marshals whole columns in,
 /// too much to leak like the small argument scratch buffers).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn dealloc(p: *mut u8, n: usize) {
     drop(unsafe { Vec::from_raw_parts(p, 0, n) });
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn format_version() -> u32 {
     facetful_engine::format::VERSION as u32
 }
@@ -256,6 +272,7 @@ pub extern "C" fn format_version() -> u32 {
 /// Takes ownership of an `alloc`'d buffer holding a whole .facetful file,
 /// packed or not. Returns a table handle, or 0 on parse failure.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_open(ptr: *mut u8, len: usize) -> usize {
     let bytes = unsafe { Vec::from_raw_parts(ptr, len, len) };
     match Table::open(Src::Mem(bytes)) {
@@ -268,6 +285,7 @@ pub extern "C" fn table_open(ptr: *mut u8, len: usize) -> usize {
 /// Metadata (header, dictionaries, footer) is read through `opfs_read`; column
 /// segments load on demand into the byte-budgeted LRU cache.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_open_opfs(file_id: u32, file_len: f64, cache_budget: f64) -> usize {
     match Table::open(Src::Opfs { file_id, len: file_len as u64 }) {
         Ok(mut t) => {
@@ -285,12 +303,14 @@ pub extern "C" fn table_open_opfs(file_id: u32, file_len: f64, cache_budget: f64
 /// meanwhile, `load_finish` turns it into a table. `expected_len` (0 when
 /// unknown) sizes the buffer once.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_begin(expected_len: f64) -> usize {
     Box::into_raw(Box::new(facetful_engine::load::TableLoad::<Src>::new(expected_len as usize))) as usize
 }
 
 /// Append bytes. 0 ok, -1 not a .facetful image.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_push(h: usize, ptr: *const u8, len: usize) -> i32 {
     let l = unsafe { &mut *(h as *mut facetful_engine::load::TableLoad<Src>) };
     let chunk = unsafe { core::slice::from_raw_parts(ptr, len) };
@@ -301,6 +321,7 @@ pub extern "C" fn load_push(h: usize, ptr: *const u8, len: usize) -> i32 {
 /// once 10 bytes are in. The bytes to keep for a later visit are then the
 /// unpacked ones (`load_image_ptr`, `load_image_len`), not those pushed.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_packed(h: usize) -> u32 {
     let l = unsafe { &*(h as *const facetful_engine::load::TableLoad<Src>) };
     l.packed() as u32
@@ -310,12 +331,14 @@ pub extern "C" fn load_packed(h: usize) -> u32 {
 /// bytes before an earlier `load_image_len` do not change, but the pointer
 /// may, so both are read again after every `load_push`.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_image_ptr(h: usize) -> *const u8 {
     let l = unsafe { &*(h as *const facetful_engine::load::TableLoad<Src>) };
     l.image().as_ptr()
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_image_len(h: usize) -> usize {
     let l = unsafe { &*(h as *const facetful_engine::load::TableLoad<Src>) };
     l.image().len()
@@ -324,6 +347,7 @@ pub extern "C" fn load_image_len(h: usize) -> usize {
 /// Row groups whose bytes are complete; -1 until the header and
 /// dictionaries are in.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_groups_ready(h: usize) -> i32 {
     let l = unsafe { &*(h as *const facetful_engine::load::TableLoad<Src>) };
     if l.header_ready() { l.groups_ready() as i32 } else { -1 }
@@ -333,6 +357,7 @@ pub extern "C" fn load_groups_ready(h: usize) -> i32 {
 /// arrives. 0 ok, -1 a name is not a column (once the header is in).
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_index_columns(h: usize, ptr: *const u8, len: usize) -> i32 {
     let l = unsafe { &mut *(h as *mut facetful_engine::load::TableLoad<Src>) };
     let s = String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(ptr, len) }).into_owned();
@@ -344,6 +369,7 @@ pub extern "C" fn load_index_columns(h: usize, ptr: *const u8, len: usize) -> i3
 /// far, -1 on a read error.
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_index_step(h: usize, groups: u32) -> f64 {
     let l = unsafe { &mut *(h as *mut facetful_engine::load::TableLoad<Src>) };
     l.index_step(groups as usize).map(|n| n as f64).unwrap_or(-1.0)
@@ -353,6 +379,7 @@ pub extern "C" fn load_index_step(h: usize, groups: u32) -> f64 {
 /// image). Consumes the load. An index under way finishes through
 /// `table_search_index_step`.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_finish(h: usize) -> usize {
     let l = unsafe { Box::from_raw(h as *mut facetful_engine::load::TableLoad<Src>) };
     match l.finish() {
@@ -363,6 +390,7 @@ pub extern "C" fn load_finish(h: usize) -> usize {
 
 /// Abandon a load.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn load_free(h: usize) {
     drop(unsafe { Box::from_raw(h as *mut facetful_engine::load::TableLoad<Src>) });
 }
@@ -372,6 +400,7 @@ pub extern "C" fn load_free(h: usize) {
 /// when there is no index.
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_search_index_save(t: usize) -> usize {
     let t = unsafe { &*(t as *const T) };
     t.save_search_index().map_or(0, |b| Box::into_raw(Box::new(b)) as usize)
@@ -382,6 +411,7 @@ pub extern "C" fn table_search_index_save(t: usize) -> usize {
 /// build it instead.
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_search_index_load(t: usize, ptr: *const u8, len: usize, cols: *const u32, n: usize) -> i32 {
     let t = unsafe { &mut *(t as *mut T) };
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
@@ -393,6 +423,7 @@ pub extern "C" fn table_search_index_load(t: usize, ptr: *const u8, len: usize, 
 /// (`Table::attach`); `other` is consumed either way. 0 ok, -1 not the
 /// other part (split id or row groups differ, or a column name repeats).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_attach(t: usize, other: usize) -> i32 {
     let t = unsafe { &mut *(t as *mut T) };
     let other = unsafe { Box::from_raw(other as *mut T) };
@@ -401,6 +432,7 @@ pub extern "C" fn table_attach(t: usize, other: usize) -> i32 {
 
 /// Pre-touch a column's segments (background warming). Returns bytes read.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_warm(t: usize, col: u32) -> f64 {
     let t = unsafe { &mut *(t as *mut T) };
     t.warm_column(col as usize).map(|b| b as f64).unwrap_or(-1.0)
@@ -408,6 +440,7 @@ pub extern "C" fn table_warm(t: usize, col: u32) -> f64 {
 
 /// Filter-mask cache byte budget for this table; 0 disables the cache.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_set_mask_budget(t: usize, bytes: f64) {
     let t = unsafe { &mut *(t as *mut T) };
     t.masks().set_budget(bytes as usize);
@@ -417,12 +450,14 @@ pub extern "C" fn table_set_mask_budget(t: usize, bytes: f64) {
 /// Byte budget for derived tables (materialized CTEs / subqueries) cached on
 /// this table; 0 disables caching.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_set_derived_budget(t: usize, bytes: f64) {
     let t = unsafe { &mut *(t as *mut T) };
     t.set_derived_budget(bytes as usize);
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_cache_stats(t: usize) -> u64 {
     let t = unsafe { &*(t as *const T) };
     let (n, bytes) = t.cache_stats();
@@ -430,12 +465,14 @@ pub extern "C" fn table_cache_stats(t: usize) -> u64 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_total_rows(t: usize) -> u32 {
     let t = unsafe { &*(t as *const T) };
     t.catalog().total_rows as u32
 }
 
 /// Column index by name; -1 if absent.
+#[cfg_attr(feature = "small", optimize(size))]
 fn json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -460,6 +497,7 @@ fn json_str(out: &mut String, s: &str) {
 /// each value forms one run in file order. Returns the full length; when it exceeds `cap`
 /// nothing is written and the caller retries with a bigger buffer.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_describe(t: usize, out: *mut u8, cap: usize) -> u32 {
     use facetful_engine::format::Stats;
     let t = unsafe { &mut *(t as *mut T) };
@@ -525,6 +563,7 @@ pub extern "C" fn table_describe(t: usize, out: *mut u8, cap: usize) -> u32 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_col_by_name(t: usize, name_ptr: *const u8, name_len: usize) -> i32 {
     let t = unsafe { &*(t as *const T) };
     let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
@@ -539,6 +578,7 @@ pub extern "C" fn table_col_by_name(t: usize, name_ptr: *const u8, name_len: usi
 /// 0, or -1 when the dictionaries cannot be read.
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_search_index_begin(t: usize, cols: *const u32, n: usize) -> i32 {
     let t = unsafe { &mut *(t as *mut T) };
     let cols: Vec<usize> = unsafe { core::slice::from_raw_parts(cols, n) }.iter().map(|&c| c as usize).collect();
@@ -553,6 +593,7 @@ pub extern "C" fn table_search_index_begin(t: usize, cols: *const u32, n: usize)
 /// 0 yes, -1 no.
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_search_index_check(t: usize, cols: *const u32, n: usize) -> i32 {
     let t = unsafe { &*(t as *const T) };
     let cols: Vec<usize> = unsafe { core::slice::from_raw_parts(cols, n) }.iter().map(|&c| c as usize).collect();
@@ -567,6 +608,7 @@ pub extern "C" fn table_search_index_check(t: usize, cols: *const u32, n: usize)
 /// segment cannot be read (the build is dropped; search() keeps scanning).
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_search_index_step(t: usize, groups: u32) -> f64 {
     let t = unsafe { &mut *(t as *mut T) };
     match t.search_index_step(groups as usize) {
@@ -578,6 +620,7 @@ pub extern "C" fn table_search_index_step(t: usize, groups: u32) -> f64 {
 /// (word, row) pairs the finished index holds, 0 without one.
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_search_index_pairs(t: usize) -> f64 {
     let t = unsafe { &*(t as *const T) };
     t.search_index().map_or(0.0, |i| i.stats().pairs as f64)
@@ -594,6 +637,7 @@ static mut SUGGEST_JSON: String = String::new();
 #[cfg(feature = "search")]
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_search_suggest(
     t: usize,
     cols: *const u32,
@@ -662,6 +706,7 @@ pub extern "C" fn table_search_suggest(
 /// Copy the last `table_search_suggest` JSON into `out` (up to `cap` bytes).
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn search_suggest_read(out: *mut u8, cap: usize) -> u32 {
     let s = unsafe { &*core::ptr::addr_of!(SUGGEST_JSON) };
     let n = s.len().min(cap);
@@ -672,6 +717,7 @@ pub extern "C" fn search_suggest_read(out: *mut u8, cap: usize) -> u32 {
 /// The index build's wasm memory size (MB) at four points.
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_search_index_mem(t: usize, i: u32) -> u32 {
     let t = unsafe { &*(t as *const T) };
     t.search_index().map_or(0, |x| x.stats().mem_mb[i as usize & 3])
@@ -680,6 +726,7 @@ pub extern "C" fn table_search_index_mem(t: usize, i: u32) -> u32 {
 /// Bytes the table's word index holds (row lists + vocabulary), 0 without one.
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_search_index_bytes(t: usize) -> f64 {
     let t = unsafe { &*(t as *const T) };
     t.search_index().map_or(0.0, |i| {
@@ -690,6 +737,7 @@ pub extern "C" fn table_search_index_bytes(t: usize) -> f64 {
 
 #[cfg(feature = "search")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_drop_search_index(t: usize) {
     let t = unsafe { &mut *(t as *mut T) };
     t.drop_search_index();
@@ -716,12 +764,14 @@ static mut NEXT_ID: u64 = 1;
 static mut STRICT_TABLES: bool = false;
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn set_strict_tables(on: u32) {
     unsafe { STRICT_TABLES = on != 0 }
 }
 
 /// Register (or re-register) `handle` under `name`.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn catalog_register(name_ptr: *const u8, name_len: usize, handle: usize) {
     let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
     let Ok(name) = core::str::from_utf8(name) else { return };
@@ -736,6 +786,7 @@ pub extern "C" fn catalog_register(name_ptr: *const u8, name_len: usize, handle:
 
 /// Forget every name bound to `handle` (before the table is freed).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn catalog_unregister(handle: usize) {
     unsafe {
         let cat = &mut *core::ptr::addr_of_mut!(CATALOG);
@@ -751,6 +802,7 @@ struct WasmCatalog {
 impl WasmCatalog {
     /// The entry `name` names: its exact spelling, else the one name equal
     /// to it ignoring ASCII case (SQLite's table names ignore case).
+    #[cfg_attr(feature = "small", optimize(size))]
     fn find(name: &str) -> Option<&'static (String, usize, u64)> {
         let cat = unsafe { &*core::ptr::addr_of!(CATALOG) };
         cat.iter().find(|(n, _, _)| n == name).or_else(|| {
@@ -762,13 +814,16 @@ impl WasmCatalog {
 }
 
 impl Catalog<Src> for WasmCatalog {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn table(&mut self, name: &str) -> Option<(&mut T, u64)> {
         let (_, h, id) = Self::find(name).filter(|(_, h, _)| *h != self.base)?;
         Some((unsafe { &mut *(*h as *mut T) }, *id))
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn is_self(&self, name: &str) -> bool {
         Self::find(name).is_some_and(|(_, h, _)| *h == self.base)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn names_self(&self) -> bool {
         let cat = unsafe { &*core::ptr::addr_of!(CATALOG) };
         let strict = unsafe { STRICT_TABLES };
@@ -800,6 +855,7 @@ pub struct ColBuf {
 }
 
 impl ColBuf {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn dict_len(&self) -> usize {
         self.dict_offsets.len().saturating_sub(1)
     }
@@ -808,6 +864,7 @@ impl ColBuf {
 /// 64-bit word-at-a-time multiply-xor hash of a byte string. The map below is
 /// keyed by this value through an identity hasher: probing compares 8-byte
 /// keys, not byte slices, and every string is hashed exactly once.
+#[cfg_attr(feature = "small", optimize(size))]
 fn str_hash(bytes: &[u8]) -> u64 {
     let mut h = 0x243F_6A88_85A3_08D3u64 ^ (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut chunks = bytes.chunks_exact(8);
@@ -827,12 +884,15 @@ fn str_hash(bytes: &[u8]) -> u64 {
 #[derive(Default)]
 struct Identity(u64);
 impl core::hash::Hasher for Identity {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn finish(&self) -> u64 {
         self.0
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn write(&mut self, _: &[u8]) {
         unreachable!("keys are u64")
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn write_u64(&mut self, k: u64) {
         self.0 = k;
     }
@@ -847,6 +907,7 @@ impl core::hash::Hasher for Identity {
 /// head and repeat everywhere else), and the moment the distinct count
 /// proves the rule cannot hold. A 64-bit hash collision between two
 /// different strings gives up too, so the encoding is exact.
+#[cfg_attr(feature = "small", optimize(size))]
 fn encode_text(offsets: &[u32], bytes: &[u8], valid: &[u8], rows: usize) -> Option<(Vec<u32>, Vec<u32>, Vec<u8>)> {
     use std::collections::HashMap;
     const PROBE: usize = 4096;
@@ -903,6 +964,7 @@ pub enum Outcome {
     Image(Vec<u8>),
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn columnize(mut r: QueryResult, keep_dict: bool, encode: bool) -> Outcome {
     // columnar channel: typed vectors move straight into ColBufs (near-memcpy)
     if let Some(out_cols) = r.cols.take() {
@@ -1077,6 +1139,7 @@ static mut BOUND: String = String::new();
 /// result's byte length, with the top bit set when it is an error message;
 /// `sql_bind_copy` copies it out.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn sql_bind(sql_ptr: *const u8, sql_len: usize, vals_ptr: *const u8, vals_len: usize) -> u32 {
     let sql = unsafe { core::slice::from_raw_parts(sql_ptr, sql_len) };
     let vals = unsafe { core::slice::from_raw_parts(vals_ptr, vals_len) };
@@ -1098,6 +1161,7 @@ pub extern "C" fn sql_bind(sql_ptr: *const u8, sql_len: usize, vals_ptr: *const 
 
 /// Copy the last `sql_bind` result into `out` (its length bytes).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn sql_bind_copy(out: *mut u8) {
     let s = unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(BOUND)) };
     unsafe { core::slice::from_raw_parts_mut(out, s.len()) }.copy_from_slice(s.as_bytes());
@@ -1107,6 +1171,7 @@ pub extern "C" fn sql_bind_copy(out: *mut u8) {
 /// check `outcome_is_err` before reading columns. Dictionary text columns
 /// come expanded to per-row offsets/bytes.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn query_run(t: usize, sql_ptr: *const u8, sql_len: usize) -> usize {
     query_run_opts(t, sql_ptr, sql_len, 0)
 }
@@ -1117,6 +1182,7 @@ pub extern "C" fn query_run(t: usize, sql_ptr: *const u8, sql_len: usize) -> usi
 /// pass over their values). Every allocation the result needs happens here,
 /// so the `col_*` getters never grow the memory under a JS view of it.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn query_run_opts(t: usize, sql_ptr: *const u8, sql_len: usize, flags: u32) -> usize {
     facetful_engine::set_clock(clock);
     let keep_dict = flags & 1 != 0;
@@ -1148,6 +1214,7 @@ pub extern "C" fn query_run_opts(t: usize, sql_ptr: *const u8, sql_len: usize, f
 /// outcomes, each taken with `batch_outcome` (an ordinary outcome handle the
 /// caller frees with `outcome_free`), then `batch_free`.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn query_batch(t: usize, sql_ptr: *const u8, sql_len: usize, flags: u32) -> usize {
     facetful_engine::set_clock(clock);
     let keep_dict = flags & 1 != 0;
@@ -1182,21 +1249,25 @@ pub extern "C" fn query_batch(t: usize, sql_ptr: *const u8, sql_len: usize, flag
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn batch_len(h: usize) -> u32 {
     unsafe { &*(h as *const Vec<usize>) }.len() as u32
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn batch_outcome(h: usize, i: usize) -> usize {
     unsafe { &*(h as *const Vec<usize>) }.get(i).copied().unwrap_or(0)
 }
 
 /// Frees the list only; each outcome is freed by its reader.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn batch_free(h: usize) {
     drop(unsafe { Box::from_raw(h as *mut Vec<usize>) });
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn outcome(h: usize) -> &'static Outcome {
     unsafe { &*(h as *const Outcome) }
 }
@@ -1206,6 +1277,7 @@ fn outcome(h: usize) -> &'static Outcome {
 /// or `image_ptr`/`image_len`) or `Err` with the rendered diagnostic.
 #[cfg(feature = "write")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn table_materialize(
     t: usize,
     sql_ptr: *const u8,
@@ -1235,6 +1307,7 @@ pub extern "C" fn table_materialize(
 /// (0 when the outcome is not an image).
 #[cfg(feature = "write")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn outcome_image(h: usize) -> usize {
     let o = unsafe { &mut *(h as *mut Outcome) };
     match o {
@@ -1244,12 +1317,14 @@ pub extern "C" fn outcome_image(h: usize) -> usize {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn outcome_is_err(h: usize) -> u32 {
     matches!(outcome(h), Outcome::Err(_)) as u32
 }
 
 /// Copy the rendered error into out (cap bytes); returns byte length.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn outcome_error(h: usize, out: *mut u8, cap: usize) -> u32 {
     let Outcome::Err(e) = outcome(h) else { return 0 };
     let b = e.as_bytes();
@@ -1259,6 +1334,7 @@ pub extern "C" fn outcome_error(h: usize, out: *mut u8, cap: usize) -> u32 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn outcome_rows(h: usize) -> u32 {
     match outcome(h) {
         Outcome::Ok { rows, .. } => *rows as u32,
@@ -1267,6 +1343,7 @@ pub extern "C" fn outcome_rows(h: usize) -> u32 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn outcome_cols(h: usize) -> u32 {
     match outcome(h) {
         Outcome::Ok { cols, .. } => cols.len() as u32,
@@ -1275,6 +1352,7 @@ pub extern "C" fn outcome_cols(h: usize) -> u32 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn outcome_scan_stats(h: usize) -> u64 {
     match outcome(h) {
         Outcome::Ok { scanned, total, .. } => ((*total as u64) << 32) | *scanned as u64,
@@ -1282,6 +1360,7 @@ pub extern "C" fn outcome_scan_stats(h: usize) -> u64 {
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn col(h: usize, i: usize) -> Option<&'static ColBuf> {
     match outcome(h) {
         Outcome::Ok { cols, .. } => cols.get(i),
@@ -1290,11 +1369,13 @@ fn col(h: usize, i: usize) -> Option<&'static ColBuf> {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_kind(h: usize, i: usize) -> u32 {
     col(h, i).map_or(0, |c| c.kind)
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_name(h: usize, i: usize, out: *mut u8, cap: usize) -> u32 {
     let Some(c) = col(h, i) else { return 0 };
     let b = c.name.as_bytes();
@@ -1304,11 +1385,13 @@ pub extern "C" fn col_name(h: usize, i: usize, out: *mut u8, cap: usize) -> u32 
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_f64_ptr(h: usize, i: usize) -> *const f64 {
     col(h, i).map_or(core::ptr::null(), |c| c.f64s.as_ptr())
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_bools_ptr(h: usize, i: usize) -> *const u8 {
     col(h, i).map_or(core::ptr::null(), |c| c.bools.as_ptr())
 }
@@ -1319,34 +1402,40 @@ pub extern "C" fn col_bools_ptr(h: usize, i: usize) -> *const u8 {
 // None of these getters allocates.
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_offsets_ptr(h: usize, i: usize) -> *const u32 {
     col(h, i).map_or(core::ptr::null(), |c| c.offsets.as_ptr())
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_bytes_ptr(h: usize, i: usize) -> *const u8 {
     col(h, i).map_or(core::ptr::null(), |c| c.bytes.as_ptr())
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_bytes_len(h: usize, i: usize) -> u32 {
     col(h, i).map_or(0, |c| c.bytes.len() as u32)
 }
 
 /// Dictionary entries behind a text column (0 = plain text, per-row form only).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_dict_len(h: usize, i: usize) -> u32 {
     col(h, i).map_or(0, |c| c.dict_len() as u32)
 }
 
 /// Bytes per code: 2 or 4 (0 when the column has no codes).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_codes_width(h: usize, i: usize) -> u32 {
     col(h, i).map_or(0, |c| if !c.codes32.is_empty() { 4 } else if !c.codes.is_empty() { 2 } else { 0 })
 }
 
 /// One code per row, `col_codes_width` bytes each (valid when `col_dict_len` > 0).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_codes_ptr(h: usize, i: usize) -> *const u8 {
     col(h, i).map_or(core::ptr::null(), |c| {
         if !c.codes32.is_empty() { c.codes32.as_ptr() as *const u8 } else { c.codes.as_ptr() as *const u8 }
@@ -1354,26 +1443,31 @@ pub extern "C" fn col_codes_ptr(h: usize, i: usize) -> *const u8 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_dict_offsets_ptr(h: usize, i: usize) -> *const u32 {
     col(h, i).map_or(core::ptr::null(), |c| c.dict_offsets.as_ptr())
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_dict_bytes_ptr(h: usize, i: usize) -> *const u8 {
     col(h, i).map_or(core::ptr::null(), |c| c.dict_bytes.as_ptr())
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_dict_bytes_len(h: usize, i: usize) -> u32 {
     col(h, i).map_or(0, |c| c.dict_bytes.len() as u32)
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn col_validity_ptr(h: usize, i: usize) -> *const u8 {
     col(h, i).map_or(core::ptr::null(), |c| c.validity.as_ptr())
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn outcome_free(h: usize) {
     drop(unsafe { Box::from_raw(h as *mut Outcome) });
 }
@@ -1394,6 +1488,7 @@ pub struct PreparedH {
 
 type PreparedOutcome = Result<PreparedH, String>;
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn prepared(h: usize) -> &'static mut PreparedOutcome {
     unsafe { &mut *(h as *mut PreparedOutcome) }
 }
@@ -1401,6 +1496,7 @@ fn prepared(h: usize) -> &'static mut PreparedOutcome {
 /// The table behind a handle, unless it has been replaced: every name it was
 /// loaded under now means another table, so its rows are no longer what a
 /// query over that name gives.
+#[cfg_attr(feature = "small", optimize(size))]
 fn prepared_table(h: &PreparedH) -> Result<&'static mut T, String> {
     let cat = unsafe { &*core::ptr::addr_of!(CATALOG) };
     if !h.ids.is_empty() && !cat.iter().any(|(_, t, id)| *t == h.table && h.ids.contains(id)) {
@@ -1410,6 +1506,7 @@ fn prepared_table(h: &PreparedH) -> Result<&'static mut T, String> {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_run(t: usize, sql_ptr: *const u8, sql_len: usize) -> usize {
     facetful_engine::set_clock(clock);
     let table = unsafe { &mut *(t as *mut T) };
@@ -1429,12 +1526,14 @@ pub extern "C" fn prepared_run(t: usize, sql_ptr: *const u8, sql_len: usize) -> 
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_is_err(h: usize) -> u32 {
     prepared(h).is_err() as u32
 }
 
 /// Copy the rendered error into out (cap bytes); returns byte length.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_error(h: usize, out: *mut u8, cap: usize) -> u32 {
     let Err(e) = prepared(h) else { return 0 };
     let b = e.as_bytes();
@@ -1444,6 +1543,7 @@ pub extern "C" fn prepared_error(h: usize, out: *mut u8, cap: usize) -> u32 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_rows(h: usize) -> u32 {
     prepared(h).as_ref().map_or(0, |h| h.p.rows() as u32)
 }
@@ -1451,16 +1551,19 @@ pub extern "C" fn prepared_rows(h: usize) -> u32 {
 /// 2: rows of the table with row ids held; 1: rows of the table in table
 /// order (no ids); 0: a computed result kept whole.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_kind(h: usize) -> u32 {
     prepared(h).as_ref().map_or(0, |h| h.p.is_rows() as u32 + h.p.has_row_ids() as u32)
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_cols(h: usize) -> u32 {
     prepared(h).as_ref().map_or(0, |h| h.p.columns().len() as u32)
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_col_name(h: usize, i: usize, out: *mut u8, cap: usize) -> u32 {
     let Some(name) = prepared(h).as_ref().ok().and_then(|h| h.p.columns().get(i)) else { return 0 };
     let b = name.as_bytes();
@@ -1472,6 +1575,7 @@ pub extern "C" fn prepared_col_name(h: usize, i: usize, out: *mut u8, cap: usize
 /// A column's kind as `col_kind` gives it (a NULL-literal column, whose
 /// pages take their kind from their values, says float).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_col_kind(h: usize, i: usize) -> u32 {
     use facetful_engine::sql::binder::Ty;
     match prepared(h).as_ref().ok().and_then(|h| h.p.col_types().get(i)) {
@@ -1490,6 +1594,7 @@ pub extern "C" fn prepared_col_kind(h: usize, i: usize) -> u32 {
 /// NUL, in that order (`all_cols` != 0: every column). `flags` as
 /// `query_run_opts` takes them.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_page(
     h: usize,
     start: u32,
@@ -1518,6 +1623,7 @@ pub extern "C" fn prepared_page(
 /// Re-order the result by `order` (the text after ORDER BY; empty: none).
 /// Returns 0, or an error outcome handle (the result is then as it was).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_sort(h: usize, order_ptr: *const u8, order_len: usize) -> usize {
     let run = || -> Result<(), String> {
         let h = prepared(h).as_mut().map_err(|e| e.clone())?;
@@ -1533,6 +1639,7 @@ pub extern "C" fn prepared_sort(h: usize, order_ptr: *const u8, order_len: usize
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_free(h: usize) {
     drop(unsafe { Box::from_raw(h as *mut PreparedOutcome) });
 }
@@ -1554,6 +1661,7 @@ pub struct CompileBuilder {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn compile_begin(rows: u32) -> usize {
     Box::into_raw(Box::new(CompileBuilder {
         names: Vec::new(),
@@ -1562,12 +1670,14 @@ pub extern "C" fn compile_begin(rows: u32) -> usize {
     })) as usize
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn read_str(ptr: *const u8, len: usize) -> String {
     let s = unsafe { core::slice::from_raw_parts(ptr, len) };
     String::from_utf8_lossy(s).into_owned()
 }
 
 /// validity: pointer to one byte per row (0 = null), or 0 for no nulls.
+#[cfg_attr(feature = "small", optimize(size))]
 fn read_validity(ptr: *const u8, rows: usize) -> Option<Vec<bool>> {
     if ptr.is_null() {
         return None;
@@ -1586,6 +1696,7 @@ fn read_validity(ptr: *const u8, rows: usize) -> Option<Vec<bool>> {
 /// boundary — acceptable for the baseline profile; the native CLI has no such
 /// limit.)
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn compile_add_num(
     b: usize,
     name_ptr: *const u8,
@@ -1608,6 +1719,7 @@ pub extern "C" fn compile_add_num(
 
 /// Text column as offsets (rows+1 u32s) + utf-8 blob; dict-vs-plain decided here.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn compile_add_text(
     b: usize,
     name_ptr: *const u8,
@@ -1631,6 +1743,7 @@ pub extern "C" fn compile_add_text(
 
 /// Consume the builder, compile, return an image handle (0 = failure).
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn compile_finish(b: usize, group_target: u32) -> usize {
     let b = unsafe { Box::from_raw(b as *mut CompileBuilder) };
     match compile::compile(&b.names, b.cols, group_target) {
@@ -1641,11 +1754,13 @@ pub extern "C" fn compile_finish(b: usize, group_target: u32) -> usize {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_ptr(h: usize) -> *const u8 {
     unsafe { &*(h as *const Vec<u8>) }.as_ptr()
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_len(h: usize) -> usize {
     unsafe { &*(h as *const Vec<u8>) }.len()
 }
@@ -1665,6 +1780,7 @@ use std::sync::Mutex;
 /// Why the last call here returned 0.
 static ERROR: Mutex<String> = Mutex::new(String::new());
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn done(r: Result<Vec<u8>, facetful_engine::format::FormatError>) -> usize {
     match r {
         Ok(bytes) => Box::into_raw(Box::new(bytes)) as usize,
@@ -1675,6 +1791,7 @@ fn done(r: Result<Vec<u8>, facetful_engine::format::FormatError>) -> usize {
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn image(h: usize) -> &'static Vec<u8> {
     unsafe { &*(h as *const Vec<u8>) }
 }
@@ -1682,6 +1799,7 @@ fn image(h: usize) -> &'static Vec<u8> {
 /// An image handle of `len` zero bytes for JS to fill through `image_ptr`
 /// (a file read in, say). 0 when there is no memory for it.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_new(len: usize) -> usize {
     let mut v: Vec<u8> = Vec::new();
     if v.try_reserve_exact(len).is_err() {
@@ -1693,18 +1811,21 @@ pub extern "C" fn image_new(len: usize) -> usize {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_is_packed(h: usize) -> u32 {
     packed::is_packed(image(h)) as u32
 }
 
 /// The packed form of an image, as a new handle; 0 with `image_error`.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_pack(h: usize) -> usize {
     done(pack::pack(image(h)))
 }
 
 /// The image a packed one unpacks to, as a new handle; 0 with `image_error`.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_unpack(h: usize) -> usize {
     done(packed::unpack(image(h)))
 }
@@ -1712,6 +1833,7 @@ pub extern "C" fn image_unpack(h: usize) -> usize {
 /// Each column's share of the packed image, for size reports: a count
 /// (u32), that many lengths (u64 each), then the shares end to end.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_pack_shares(h: usize) -> usize {
     done(pack::pack_columns(image(h), pack::Opts::ALL).map(|shares| {
         let mut out = (shares.len() as u32).to_le_bytes().to_vec();
@@ -1726,6 +1848,7 @@ pub extern "C" fn image_pack_shares(h: usize) -> usize {
 /// laid out like `image_pack_shares`: a count of 2, two lengths, the parts.
 /// `id` is the pair's split id, random and not 0.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_split(h: usize, names: *const u8, names_len: usize, id: u64) -> usize {
     let src: &[u8] = image(h);
     let names = String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(names, names_len) }).into_owned();
@@ -1754,6 +1877,7 @@ pub extern "C" fn image_split(h: usize, names: *const u8, names_len: usize, id: 
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_error(buf: *mut u8, cap: usize) -> usize {
     let e = ERROR.lock().unwrap();
     let n = e.len().min(cap);
@@ -1766,6 +1890,7 @@ pub extern "C" fn image_error(buf: *mut u8, cap: usize) -> usize {
 /// (no copy back out through JS just to load it again).
 #[cfg(feature = "write")]
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_open_table(h: usize) -> usize {
     let image = *unsafe { Box::from_raw(h as *mut Vec<u8>) };
     match Table::open(Src::Mem(image)) {
@@ -1775,6 +1900,7 @@ pub extern "C" fn image_open_table(h: usize) -> usize {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_free(h: usize) {
     drop(unsafe { Box::from_raw(h as *mut Vec<u8>) });
 }
@@ -1811,6 +1937,7 @@ pub struct Converter {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_begin(group_target: u32) -> usize {
     Box::into_raw(Box::new(Converter {
         reader: facetful_engine::format::stream::CsvReader::new(),
@@ -1828,15 +1955,18 @@ pub extern "C" fn convert_begin(group_target: u32) -> usize {
 /// An empty cell in a text column becomes "" rather than NULL. Call before
 /// convert_pass2.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_keep_empty_text(h: usize) {
     converter(h).keep_empty_text = true;
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn converter(h: usize) -> &'static mut Converter {
     unsafe { &mut *(h as *mut Converter) }
 }
 
 impl Converter {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn feed(&mut self, bytes: &[u8], end: bool) {
         if self.error.is_some() {
             return;
@@ -1882,6 +2012,7 @@ impl Converter {
 /// Feed a chunk (pass 1 or pass 2, by phase). Returns 0, or -1 with the
 /// message in `convert_error`.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_feed(h: usize, ptr: *const u8, len: usize) -> i32 {
     let c = converter(h);
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
@@ -1891,6 +2022,7 @@ pub extern "C" fn convert_feed(h: usize, ptr: *const u8, len: usize) -> i32 {
 
 /// End of pass 1: decide the plan, start encoding. Feed the same bytes again.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_pass2(h: usize) -> i32 {
     let c = converter(h);
     c.feed(&[], true);
@@ -1928,6 +2060,7 @@ pub extern "C" fn convert_pass2(h: usize) -> i32 {
 
 /// End of pass 2: the last group and the footer land in the output.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_finish(h: usize) -> i32 {
     let c = converter(h);
     c.feed(&[], true);
@@ -1958,17 +2091,20 @@ pub extern "C" fn convert_finish(h: usize) -> i32 {
 /// Where the image's length goes in its header (u64 LE): the output went
 /// out a piece at a time, so the caller writes it there once it has it all.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_len_offset(h: usize) -> f64 {
     converter(h).len_at as f64
 }
 
 /// Bytes ready to be written; `convert_output_copy` copies and clears them.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_output_len(h: usize) -> u32 {
     converter(h).pending.len() as u32
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_output_copy(h: usize, dst: *mut u8) -> u32 {
     let c = converter(h);
     let n = c.pending.len();
@@ -1978,12 +2114,14 @@ pub extern "C" fn convert_output_copy(h: usize, dst: *mut u8) -> u32 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_rows(h: usize) -> f64 {
     converter(h).rows as f64
 }
 
 /// "name\tkind\n" per column, after `convert_pass2`.
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_schema(h: usize, out: *mut u8, cap: usize) -> u32 {
     let c = converter(h);
     let Some(schema) = &c.schema else { return 0 };
@@ -1999,6 +2137,7 @@ pub extern "C" fn convert_schema(h: usize, out: *mut u8, cap: usize) -> u32 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_error(h: usize, out: *mut u8, cap: usize) -> u32 {
     let msg = converter(h).error.clone().unwrap_or_default();
     let n = msg.len().min(cap);
@@ -2007,6 +2146,7 @@ pub extern "C" fn convert_error(h: usize, out: *mut u8, cap: usize) -> u32 {
 }
 
 #[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn convert_free(h: usize) {
     drop(unsafe { Box::from_raw(h as *mut Converter) });
 }

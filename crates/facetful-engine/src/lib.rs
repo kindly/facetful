@@ -42,6 +42,7 @@ use format::fxhash::HashMap;
 /// Sort a short list (column indices, column names) in place. std's sort is
 /// several KB of code per element type and caller crate; an insertion sort
 /// is a few hundred bytes, and as fast at these lengths. Not for data.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn sort_small<T: Ord>(v: &mut [T]) {
     for i in 1..v.len() {
         let mut j = i;
@@ -62,11 +63,13 @@ static CLOCK: std::sync::OnceLock<fn() -> i64> = std::sync::OnceLock::new();
 
 /// Where 'now' comes from (ms since the epoch): the browser's clock, set by
 /// the wasm layer once. Without one, the system clock (none on wasm: 0).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn set_clock(f: fn() -> i64) {
     let _ = CLOCK.set(f);
 }
 
 /// The time 'now' means in SQL, read once per statement by the binder.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn now_ms() -> i64 {
     if let Some(f) = CLOCK.get() {
         return f();
@@ -85,6 +88,7 @@ pub(crate) fn now_ms() -> i64 {
 /// removed: part of the key of anything cached from query results, so a
 /// result search() gave before is not served after.
 #[cfg(feature = "write")]
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn search_generation() -> u64 {
     SEARCH_GENERATION.with(|g| g.get())
 }
@@ -179,6 +183,7 @@ pub struct FacetResult {
 }
 
 impl<S: ReadAt> Table<S> {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn open(src: S) -> Result<Self, FormatError> {
         // a packed image held in memory is unpacked; one that is not in
         // memory (OPFS) has to be stored unpacked
@@ -194,6 +199,7 @@ impl<S: ReadAt> Table<S> {
 
     /// A table over `src` described by `cat` (from `read::open`, or a
     /// catalog still growing while the image arrives: see `load`).
+    #[cfg_attr(feature = "small", optimize(size))]
     fn from_catalog(src: S, cat: Catalog) -> Self {
         let base_cols = cat.schema.columns.len();
         let dict_cache = cat.schema.columns.iter().map(|_| None).collect();
@@ -229,6 +235,7 @@ impl<S: ReadAt> Table<S> {
     /// valid; derived tables are dropped (a `select *` among them would miss
     /// the new columns). The two word indexes, if built, become one over
     /// both images' columns (a build under way is finished first).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn attach(&mut self, other: Table<S>) -> Result<(), FormatError> {
         let (a, b) = (&self.cat, &other.cat);
         if a.split_id.is_none() || a.split_id != b.split_id {
@@ -278,6 +285,7 @@ impl<S: ReadAt> Table<S> {
     }
 
     /// Where segment `seg` of (`group`, `col`) is: its source and offset.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn locate(&self, group: usize, col: usize, seg: usize) -> (&S, u64) {
         match self.attached.iter().rev().find(|a| col >= a.first) {
             None => (&self.src, read::segment_offset_in(&self.cat.groups[group], self.base_cols, col, seg)),
@@ -290,6 +298,7 @@ impl<S: ReadAt> Table<S> {
     /// In one go; `begin_search_index` and `search_index_step` do the same a
     /// row group at a time.
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn build_search_index(&mut self, cols: &[usize]) -> Result<search_index::IndexStats, FormatError> {
         self.begin_search_index(cols)?;
         self.search_index_step(usize::MAX)?;
@@ -299,6 +308,7 @@ impl<S: ReadAt> Table<S> {
     /// Start building the word index over `cols`, replacing any index or
     /// build in progress. The dictionary columns are read here.
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn begin_search_index(&mut self, cols: &[usize]) -> Result<(), FormatError> {
         // a request that cannot be built leaves the index there is alone
         search_index::check_table(&self.cat, cols)?;
@@ -312,6 +322,7 @@ impl<S: ReadAt> Table<S> {
     /// index takes over when the last group is done. Returns the row groups
     /// still to index (0 when finished, or when no build is in progress).
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn search_index_step(&mut self, groups: usize) -> Result<usize, FormatError> {
         let Some(mut b) = self.search_builder.take() else { return Ok(0) };
         let total = self.group_count();
@@ -334,6 +345,7 @@ impl<S: ReadAt> Table<S> {
     /// The word index as bytes, to keep (in OPFS, say) and give back to
     /// `load_search_index` on a later visit instead of building it again.
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn save_search_index(&self) -> Option<Vec<u8>> {
         self.search_index.as_ref().map(|i| i.to_bytes(self.fingerprint()))
     }
@@ -342,6 +354,7 @@ impl<S: ReadAt> Table<S> {
     /// (and nothing changes) unless it was saved by this build for this very
     /// table over these columns, and is whole: then build it instead.
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn load_search_index(&mut self, bytes: &[u8], cols: &[usize]) -> Result<(), &'static str> {
         let rows: Vec<usize> = self.cat.groups.iter().map(|g| g.row_count as usize).collect();
         let mut dict_len = vec![None; self.cat.schema.columns.len()];
@@ -373,6 +386,7 @@ impl<S: ReadAt> Table<S> {
     /// statistics, the image length and split id, attached parts included.
     /// Images that differ only where no length or statistic changes would
     /// share one, so a cache should also be keyed by the data's version.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn fingerprint(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut eat = |bytes: &[u8]| {
@@ -410,6 +424,7 @@ impl<S: ReadAt> Table<S> {
 
     /// Drop the word index; search() scans again.
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn drop_search_index(&mut self) {
         self.set_search_index(None);
         self.search_builder = None;
@@ -421,6 +436,7 @@ impl<S: ReadAt> Table<S> {
     /// table's derived tables through the generation in their keys (one may
     /// hold a result read from this table).
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn set_search_index(&mut self, idx: Option<std::rc::Rc<search_index::SearchIndex>>) {
         if self.search_index.is_none() && idx.is_none() {
             return;
@@ -436,16 +452,19 @@ impl<S: ReadAt> Table<S> {
     }
 
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn search_index(&self) -> Option<std::rc::Rc<search_index::SearchIndex>> {
         self.search_index.clone()
     }
 
     /// The filter-mask cache (per-conjunct WHERE bitmaps).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn masks(&mut self) -> &mut mask_cache::MaskCache {
         &mut self.masks
     }
 
     /// A cached derived table, touched as most recently used.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn derived_get(&mut self, key: &str) -> Option<&mut Table<S>> {
         self.derived_tick += 1;
         let tick = self.derived_tick;
@@ -464,6 +483,7 @@ impl<S: ReadAt> Table<S> {
 
     /// A derived table known to be present, for running a query against it;
     /// touches it as most recently used without counting as a probe.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn derived_table(&mut self, key: &str) -> Option<&mut Table<S>> {
         self.derived_tick += 1;
         let tick = self.derived_tick;
@@ -474,6 +494,7 @@ impl<S: ReadAt> Table<S> {
     }
 
     /// The keys of every cached derived table (for superset matching).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn derived_keys(&self) -> Vec<String> {
         self.derived.iter().map(|d| d.key.clone()).collect()
     }
@@ -481,6 +502,7 @@ impl<S: ReadAt> Table<S> {
     /// Remove a derived table from the cache, handing it over — so it can be
     /// joined with this table (or another derived one) without two mutable
     /// borrows into the cache. Put it back with `derived_put`.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn derived_take(&mut self, key: &str) -> Option<(Table<S>, usize)> {
         let i = self.derived.iter().position(|d| d.key == key)?;
         let d = self.derived.swap_remove(i);
@@ -488,6 +510,7 @@ impl<S: ReadAt> Table<S> {
         Some((d.table, d.bytes))
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn derived_put(&mut self, key: &str, table: Table<S>, bytes: usize) {
         self.derived_tick += 1;
         self.derived_bytes += bytes;
@@ -495,6 +518,7 @@ impl<S: ReadAt> Table<S> {
     }
 
     /// Drop least-recently-used derived tables until `incoming` more bytes fit.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn evict_derived(&mut self, incoming: usize) {
         while self.derived_bytes + incoming > self.derived_budget && !self.derived.is_empty() {
             let (i, _) = self
@@ -511,6 +535,7 @@ impl<S: ReadAt> Table<S> {
     /// Open `image` as a derived table under `key`, evicting least-recently-
     /// used derived tables past the budget. With a zero budget the table is
     /// still returned for this query but not kept.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn derived_insert(&mut self, key: &str, image: Vec<u8>) -> Result<&mut Table<S>, FormatError> {
         let bytes = image.len();
         let src = S::from_memory(image)
@@ -527,23 +552,27 @@ impl<S: ReadAt> Table<S> {
         Ok(&mut self.derived.last_mut().expect("just pushed").table)
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn set_derived_budget(&mut self, bytes: usize) {
         self.derived_budget = bytes;
         self.evict_derived(0);
     }
 
     /// (entries, bytes, hits, misses) of the derived-table cache.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn derived_stats(&self) -> (usize, usize, u64, u64) {
         (self.derived.len(), self.derived_bytes, self.derived_hits, self.derived_misses)
     }
 
     /// Bound the segment cache (bytes). Exceeding it evicts least-recently-used
     /// segments — a plain drop, nothing to write back.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn set_cache_budget(&mut self, bytes: usize) {
         self.cache_budget = Some(bytes);
         self.evict_to_budget(0);
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn evict_to_budget(&mut self, incoming: usize) {
         let Some(budget) = self.cache_budget else { return };
         while self.cache_bytes + incoming > budget && !self.cache.is_empty() {
@@ -556,6 +585,7 @@ impl<S: ReadAt> Table<S> {
     }
 
     /// (cached segments, cached bytes) — cache observability for tests/JS.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn cache_stats(&self) -> (usize, usize) {
         (self.cache.len(), self.cache_bytes)
     }
@@ -563,6 +593,7 @@ impl<S: ReadAt> Table<S> {
     /// Touch every segment of `col` (all groups) so later queries hit cache.
     /// Returns bytes read. With a budget, warming beyond it just churns —
     /// callers warm the hot columns first.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn warm_column(&mut self, col: usize) -> Result<u64, FormatError> {
         let mut total = 0u64;
         let nsegs = format::seg_count(&self.cat.schema.columns[col]);
@@ -577,6 +608,7 @@ impl<S: ReadAt> Table<S> {
         Ok(total)
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn catalog(&self) -> &Catalog {
         &self.cat
     }
@@ -584,6 +616,7 @@ impl<S: ReadAt> Table<S> {
     /// Integer column of any storage width, widened to i64 (Date/Timestamp too).
     /// `n` caps materialization (min'd with the group's rows): limit-only
     /// queries decode only the rows they can output.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn i64s(&mut self, group: usize, col: usize, n: usize) -> Result<Vec<i64>, FormatError> {
         let ty = self.cat.schema.columns[col].ty;
         let w = ty.fixed_width().ok_or(FormatError::Corrupt("not a fixed-width column"))?;
@@ -599,6 +632,7 @@ impl<S: ReadAt> Table<S> {
 
     /// Plain (non-dict) Utf8 column as raw (offsets, bytes) — the zero-copy
     /// shape the LIKE blob scan wants. Offsets are group-local, offsets[0]=0.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn texts_raw(
         &mut self,
         group: usize,
@@ -623,6 +657,7 @@ impl<S: ReadAt> Table<S> {
     /// `texts_raw` does) would cost more than the verification itself.
     /// `Ok(None)` when the segments could not all be held resident at once
     /// (tiny positional-cache budgets) — callers fall back to the copy path.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn with_text_segments<R>(
         &mut self,
         group: usize,
@@ -657,6 +692,7 @@ impl<S: ReadAt> Table<S> {
     /// narrow int column into a `Vec<i64>` just to compare it to a literal.
     /// `Ok(None)` when the segments could not be held resident at once (tiny
     /// positional-cache budgets) — callers fall back to the lane path.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn with_fixed_segments<R>(
         &mut self,
         group: usize,
@@ -689,6 +725,7 @@ impl<S: ReadAt> Table<S> {
     }
 
     /// A segment already in memory (borrowed source, or LRU-resident), if so.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn resident(&self, group: usize, col: usize, seg: usize) -> Option<&[u8]> {
         let len = self.cat.groups[group].cols[col].seg_lens[seg] as usize;
         let (src, off) = self.locate(group, col, seg);
@@ -697,17 +734,21 @@ impl<S: ReadAt> Table<S> {
         })
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn group_count(&self) -> usize {
         self.cat.groups.len()
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn group_rows(&self, g: usize) -> usize {
         self.cat.groups[g].row_count as usize
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.cat.schema.columns.iter().position(|c| c.name == name)
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn segment(&mut self, group: usize, col: usize, seg: usize) -> Result<&[u8], FormatError> {
         // In-memory sources are borrowed zero-copy: no cache entry, no 2x
         // resident cost. Only positional sources (OPFS) fill the LRU below.
@@ -739,6 +780,7 @@ impl<S: ReadAt> Table<S> {
     /// borrowed, no copy, so a caller can walk row by row across columns.
     /// `Ok(None)` when they could not all be held resident at once.
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn with_text_columns<R>(
         &mut self,
         group: usize,
@@ -775,6 +817,7 @@ impl<S: ReadAt> Table<S> {
     /// the search index's per-word lookups. `Ok(None)` when the segments
     /// could not both be held resident; callers fall back to `codes`.
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn with_code_segments<R>(
         &mut self,
         group: usize,
@@ -802,6 +845,7 @@ impl<S: ReadAt> Table<S> {
         Ok(Some(f(codes, width, valid)))
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn codes(&mut self, group: usize, col: usize, n: usize) -> Result<Vec<u16>, FormatError> {
         debug_assert!(self.cat.schema.columns[col].is_dict());
         let rows = (self.cat.groups[group].row_count as usize).min(n);
@@ -817,6 +861,7 @@ impl<S: ReadAt> Table<S> {
     }
 
     /// Validity bitmap for (group, col): None when the chunk has no nulls.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn validity(&mut self, group: usize, col: usize) -> Result<Option<Vec<u8>>, FormatError> {
         if self.cat.groups[group].cols[col].null_count == 0 {
             return Ok(None);
@@ -824,6 +869,7 @@ impl<S: ReadAt> Table<S> {
         Ok(Some(self.segment(group, col, 2)?.to_vec()))
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn f64s(&mut self, group: usize, col: usize, n: usize) -> Result<Vec<f64>, FormatError> {
         debug_assert_eq!(self.cat.schema.columns[col].ty, ColumnType::Float64);
         let rows = (self.cat.groups[group].row_count as usize).min(n);
@@ -835,6 +881,7 @@ impl<S: ReadAt> Table<S> {
     }
 
     /// Dictionary values of `col`, from the file-level dictionary block (cached).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn dictionary(&mut self, col: usize) -> Result<Vec<String>, FormatError> {
         if self.dict_cache[col].is_none() {
             // the merged catalog's dictionary locations are within each
@@ -847,6 +894,7 @@ impl<S: ReadAt> Table<S> {
     }
 
     /// Executor form: shared outer Rc, one Rc<String> per entry. Built once.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn dictionary_rc(
         &mut self,
         col: usize,
@@ -861,6 +909,7 @@ impl<S: ReadAt> Table<S> {
 
     /// One facet-interface refresh with correct filters-except-own semantics,
     /// executed per row group on dictionary codes.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn facet_refresh(&mut self, q: &FacetQuery) -> Result<FacetResult, FormatError> {
         let d = q.dims.len();
         assert_eq!(q.selected.len(), d);
@@ -944,6 +993,7 @@ impl<S: ReadAt> Table<S> {
 
     /// Top-k global row indices by Float64 column `by` (descending) among
     /// mask-set rows — the table view sorted by a column under current filters.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn sort_topk(&mut self, by: usize, mask: &[u8], k: usize) -> Result<Vec<u32>, FormatError> {
         let mut pairs: Vec<(f64, u32)> = Vec::new();
         let mut base = 0usize;
@@ -980,6 +1030,7 @@ impl<S: ReadAt> Table<S> {
     /// Materialize output values of one column for the given global row indices
     /// (table-viewer page fetch). Dict columns decode to their strings here —
     /// output is the only place strings materialize.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn gather(&mut self, col: usize, indices: &[u32]) -> Result<GatherResult, FormatError> {
         // group start offsets
         let mut starts = Vec::with_capacity(self.cat.groups.len() + 1);

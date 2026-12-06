@@ -21,3 +21,5 @@ write = ["facetful-engine/write"]
 # never does. Only in the build the facetful command loads
 # (facetful_cli.wasm), so pages do not download it.
 publish = ["write"]
+# size-optimize the cold functions here and in the engine and format crates
+small = ["facetful-engine/small"]

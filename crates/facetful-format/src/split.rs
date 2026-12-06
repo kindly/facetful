@@ -12,6 +12,7 @@ use crate::*;
 /// order. Both have the same row groups and carry `split_id` (non-zero),
 /// which attaching checks. The sort order stays with the first image when all
 /// its columns do.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn split(src: &impl ReadAt, second: &[usize], split_id: u64) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
     let cat = read::open(src)?;
     let ncols = cat.schema.columns.len();
@@ -71,6 +72,7 @@ struct Owned {
 }
 
 impl Owned {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn read(src: &impl ReadAt, cat: &Catalog, g: usize, c: usize) -> Result<Owned, FormatError> {
         let meta = &cat.groups[g].cols[c];
         let rows = cat.groups[g].row_count as usize;
@@ -94,6 +96,7 @@ impl Owned {
         Ok(Owned { segs, null_count: meta.null_count, offsets, codes })
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn chunk(&self, def: &ColumnDef, rows: usize) -> ColumnChunk<'_> {
         let bits = rows.div_ceil(8);
         let data = match (def.ty, def.is_dict()) {

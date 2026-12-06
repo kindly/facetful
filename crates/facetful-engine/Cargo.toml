@@ -16,6 +16,10 @@ write = []
 # search('q', col, …): word search over text columns (docs/full-text-search.sv).
 # Off for the lite build: cargo build -p facetful-wasm --no-default-features
 search = []
+# Size-optimize the cold functions (parser, binder, joins, the search index,
+# table bookkeeping); the exec kernels stay at opt-level 3. On in the shipped
+# wasm builds. Needs a toolchain where #[optimize] is stable (Rust 1.101+).
+small = ["facetful-format/small"]
 
 [[example]]
 name = "index_build"

@@ -56,6 +56,7 @@ const SPLIT_ID_AFTER_LEN: usize = 8;
 impl Writer {
     /// `dicts` must align with the schema: `Some(DictData)` exactly for columns
     /// flagged DICTIONARY.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(
         schema: Schema,
         sorted_by: Vec<SortKey>,
@@ -88,21 +89,26 @@ impl Writer {
         w
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn put_u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn put_u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn put_u64(&mut self, v: u64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn pad(&mut self) {
         while self.buf.len() % ALIGN != 0 {
             self.buf.push(0);
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn write_header(&mut self) {
         self.buf.extend_from_slice(&MAGIC);
         let len_pos = self.buf.len();
@@ -142,6 +148,7 @@ impl Writer {
     /// Dictionary block: a lens table (offsets_len, bytes_len per dict column,
     /// in schema order), then the padded payloads. Self-framing for streaming
     /// readers; random-access readers recompute the same offsets from the lens.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn write_dict_block(&mut self, dicts: &[Option<DictData>]) {
         let present: Vec<&DictData> = dicts.iter().flatten().collect();
         if present.is_empty() {
@@ -164,6 +171,7 @@ impl Writer {
 
     /// Append one row group. `cols` must match the schema order and all describe
     /// `row_count` rows.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn write_group(&mut self, row_count: u32, cols: &[ColumnChunk<'_>]) {
         assert_eq!(cols.len(), self.schema.columns.len(), "column count mismatch");
         assert!(row_count > 0, "empty row group");
@@ -261,17 +269,20 @@ impl Writer {
     /// appends them to a file or drains them across the wasm boundary after
     /// each group). Callers that never take keep getting the whole file
     /// from `finish`.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn take_output(&mut self) -> Vec<u8> {
         self.flushed += self.buf.len() as u64;
         core::mem::take(&mut self.buf)
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn total_rows(&self) -> u64 {
         self.total_rows
     }
 
     /// Mark the image as one part of a split (see `split`): the parts share
     /// `id`. Before any output is taken: it goes in the header.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn set_split_id(&mut self, id: u64) {
         assert_eq!(self.flushed, 0, "the header was already handed out");
         let at = self.len_at + SPLIT_ID_AFTER_LEN;
@@ -281,12 +292,14 @@ impl Writer {
     /// File position of the header's image-length field (u64 LE). `finish`
     /// fills it in when it still holds the header; a caller that took the
     /// header out with `take_output` writes the image's length there itself.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn len_offset(&self) -> u64 {
         self.len_at as u64
     }
 
     /// Write the footer and return the finished file bytes (the remainder,
     /// after any `take_output`).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn finish(mut self) -> Vec<u8> {
         self.pad();
         let footer_start = self.buf.len();
@@ -339,6 +352,7 @@ impl Writer {
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn u32s_as_bytes(v: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for x in v {
@@ -347,6 +361,7 @@ fn u32s_as_bytes(v: &[u32]) -> Vec<u8> {
     out
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn u16s_as_bytes(v: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 2);
     for x in v {
@@ -355,6 +370,7 @@ fn u16s_as_bytes(v: &[u16]) -> Vec<u8> {
     out
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn compute_numeric_stats(bytes: &[u8], ty: ColumnType, validity: Option<&[u8]>) -> Stats {
     let valid = |i: usize| validity.map_or(true, |v| v[i / 8] & (1 << (i % 8)) != 0);
     match ty {
@@ -387,6 +403,7 @@ fn compute_numeric_stats(bytes: &[u8], ty: ColumnType, validity: Option<&[u8]>) 
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn int_stats(
     bytes: &[u8],
     w: usize,

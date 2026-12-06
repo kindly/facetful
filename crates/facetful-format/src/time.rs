@@ -7,6 +7,7 @@
 pub const MS_PER_DAY: i64 = 86_400_000;
 
 /// days since epoch -> (year, month 1-12, day 1-31), proleptic Gregorian.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -21,6 +22,7 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// (year, month 1-12, day 1-31) -> days since epoch.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - (m <= 2) as i64;
     let era = y.div_euclid(400);
@@ -31,6 +33,7 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn digits(s: &[u8], n: usize) -> Option<i64> {
     if s.len() < n {
         return None;
@@ -46,6 +49,7 @@ fn digits(s: &[u8], n: usize) -> Option<i64> {
 }
 
 /// Strict "YYYY-MM-DD" -> days since epoch.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn parse_date(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
@@ -59,6 +63,7 @@ pub fn parse_date(s: &str) -> Option<i64> {
 }
 
 /// "YYYY-MM-DD[ T]HH:MM[:SS[.fff]]" (or a bare date) -> ms since epoch, UTC.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn parse_timestamp(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() == 10 {
@@ -91,12 +96,14 @@ pub fn parse_timestamp(s: &str) -> Option<i64> {
 }
 
 /// days -> "YYYY-MM-DD"
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn format_date(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// ms -> "YYYY-MM-DD HH:MM:SS" (fractional ms dropped)
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn format_timestamp(ms: i64) -> String {
     let days = ms.div_euclid(MS_PER_DAY);
     let t = ms.rem_euclid(MS_PER_DAY) / 1000;

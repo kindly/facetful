@@ -7,3 +7,9 @@ description = ".facetful columnar format: read/write, footer codec, stats"
 
 [dependencies]
 # none, by design — this crate is compiled into the wasm engine
+
+[features]
+# Size-optimize the functions that run once per image or per query text, not
+# per row (the shipped wasm builds turn this on: scripts/size-check.sh).
+# Needs a toolchain where #[optimize] is stable (Rust 1.101+).
+small = []

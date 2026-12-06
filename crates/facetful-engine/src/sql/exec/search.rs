@@ -43,6 +43,7 @@ pub(super) struct Word {
 impl Word {
     /// The mask cache key of the word as typed: the scan and the index agree
     /// on it, quoted or not; finished words and prefixes never share one.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn key(&self, scope: &str) -> String {
         format!("search:{scope}:{}{}", if self.prefix { "" } else { "=" }, self.text)
     }
@@ -56,11 +57,13 @@ pub(super) struct Phrase {
 }
 
 impl Phrase {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn key(&self, scope: &str) -> String {
         format!("search:{scope}:\"{}\"{}", self.words.join(" "), if self.prefix { "…" } else { "" })
     }
     /// The phrase's words as quoted words: the rows holding all of them are
     /// its candidates.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn word_items(&self) -> Vec<Word> {
         let n = self.words.len();
         self.words
@@ -101,6 +104,7 @@ pub(super) struct Spec {
 /// splits text. The last item's last word is a prefix unless the query ends
 /// in a separator or a closing quote. An unclosed quote runs to the end.
 /// Repeats are dropped.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(super) fn parse(q: &str) -> Vec<Item> {
     let open_end = q.chars().next_back().is_some_and(|c| c.is_alphanumeric());
     let mut buf = Vec::new();
@@ -148,10 +152,12 @@ pub(super) fn parse(q: &str) -> Vec<Item> {
 /// Does `text` hold the word `w` as typed (whole, or as a word prefix)?
 /// Text the byte matchers read as the tokenizer does: ASCII without an
 /// apostrophe (which may join or end a word; see `for_each_word`).
+#[cfg_attr(feature = "small", optimize(size))]
 fn bytes_alone(text: &[u8]) -> bool {
     text.is_ascii() && !text.contains(&b'\'')
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn has_word(text: &[u8], w: &Word, buf: &mut Vec<u8>) -> bool {
     if w.text.is_ascii() && bytes_alone(text) {
         return crate::text::word_ci(text, w.text.as_bytes(), !w.prefix);
@@ -163,6 +169,7 @@ fn has_word(text: &[u8], w: &Word, buf: &mut Vec<u8>) -> bool {
 }
 
 /// Does `text` hold the phrase's words consecutively, in order?
+#[cfg_attr(feature = "small", optimize(size))]
 fn has_phrase(text: &[u8], p: &Phrase, buf: &mut Vec<u8>) -> bool {
     if bytes_alone(text) && p.words.iter().all(|w| w.is_ascii()) {
         return has_phrase_ascii(text, p);
@@ -171,6 +178,7 @@ fn has_phrase(text: &[u8], p: &Phrase, buf: &mut Vec<u8>) -> bool {
 }
 
 /// `has_phrase` by splitting the text into words (any text).
+#[cfg_attr(feature = "small", optimize(size))]
 fn has_phrase_words(text: &[u8], p: &Phrase, buf: &mut Vec<u8>) -> bool {
     let n = p.words.len();
     let mut states = 0u64; // bit i: the first i words end at the previous word
@@ -202,6 +210,7 @@ fn has_phrase_words(text: &[u8], p: &Phrase, buf: &mut Vec<u8>) -> bool {
 /// `has_phrase` for ASCII text: find the first word as a whole word (a SIMD
 /// search), and at each hit compare the words that follow, skipping the
 /// separators between them, instead of splitting the whole text into words.
+#[cfg_attr(feature = "small", optimize(size))]
 fn has_phrase_ascii(text: &[u8], p: &Phrase) -> bool {
     use crate::text::{at_word_end, at_word_start, eq_ci, find_ci};
     let (n, len) = (p.words.len(), text.len());
@@ -231,6 +240,7 @@ fn has_phrase_ascii(text: &[u8], p: &Phrase) -> bool {
 }
 
 /// `search('literal', column, …)` as a WHERE conjunct.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(super) fn spec_of(b: &Bound) -> Option<Spec> {
     let Bound::Call { func, args, .. } = b else { return None };
     if func.name != "search" {
@@ -252,6 +262,7 @@ pub(super) fn spec_of(b: &Bound) -> Option<Spec> {
 }
 
 /// The conjunct's mask for row group `g`: the AND of its items' masks.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(super) fn group_mask<S: ReadAt>(
     table: &mut Table<S>,
     g: usize,
@@ -277,6 +288,7 @@ pub(super) fn group_mask<S: ReadAt>(
 
 /// One word's rows in group `g` (packed bits), from the mask cache or
 /// computed and cached: through the index when there is one, else scanned.
+#[cfg_attr(feature = "small", optimize(size))]
 fn word_bits<S: ReadAt>(
     table: &mut Table<S>,
     g: usize,
@@ -338,6 +350,7 @@ fn word_bits<S: ReadAt>(
 /// A phrase's rows in group `g` (packed bits): the rows holding each of its
 /// words as typed are the candidates, then their text is checked for the
 /// words in a row, in order, within one field.
+#[cfg_attr(feature = "small", optimize(size))]
 fn phrase_bits<S: ReadAt>(
     table: &mut Table<S>,
     g: usize,
@@ -412,6 +425,7 @@ fn phrase_bits<S: ReadAt>(
 /// Rows of group `g` where a word in any of the columns is `w` as typed
 /// (whole, or as a prefix), by scanning. With `sup`, only the rows set there
 /// are checked (every other row is known not to match).
+#[cfg_attr(feature = "small", optimize(size))]
 fn word_mask<S: ReadAt>(
     table: &mut Table<S>,
     g: usize,
@@ -489,6 +503,7 @@ fn word_mask<S: ReadAt>(
 /// the index's forms when it covers these columns, from its row lists where
 /// the rows line up and from each row's words elsewhere; phrases are checked
 /// in the text, as everywhere.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(super) fn eval_search(args: &[Bound], ctx: &GroupCtx) -> VV {
     let rows = ctx.rows;
     let Bound::Str(q) = &args[0] else { unreachable!("the binder checks the query literal") };
@@ -593,11 +608,13 @@ pub struct Suggestions {
     pub did_you_mean: Option<String>,
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn spec_for(cols: &[usize], items: Vec<Item>) -> Spec {
     Spec { cols: cols.to_vec(), items, scope: format!("{cols:?}"), dict_tables: Default::default(), index_forms: Default::default(), phrase_values: Default::default() }
 }
 
 /// The query again from its items, the last word left open if it was.
+#[cfg_attr(feature = "small", optimize(size))]
 fn render(items: &[Item]) -> String {
     let mut out: Vec<String> = Vec::new();
     for it in items {
@@ -615,6 +632,7 @@ fn render(items: &[Item]) -> String {
 }
 
 /// Rows `spec` matches in each group, ANDed with `filter`.
+#[cfg_attr(feature = "small", optimize(size))]
 fn matching<S: ReadAt>(
     table: &mut Table<S>,
     spec: &Spec,
@@ -648,6 +666,7 @@ fn matching<S: ReadAt>(
 ///   by its best correction (the word being typed by its first completion),
 ///   and each real word whose neighbour has `DID_YOU_MEAN_RATIO` times its
 ///   rows replaced by it; offered when it finds a row.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(super) fn suggest<S: ReadAt>(
     table: &mut Table<S>,
     cols: &[usize],
@@ -795,6 +814,7 @@ struct RankForms {
 }
 
 /// The tag of a word id among a word's forms: reached, exact, not a typo.
+#[cfg_attr(feature = "small", optimize(size))]
 fn rank_tag(f: &Forms, id: u32) -> u8 {
     let within = |rs: &[crate::search_index::Ids]| rs.iter().any(|r| r.contains(&id));
     HIT | if within(&f.exact) { EXACT } else { 0 } | if within(&f.typo) { 0 } else { NOT_TYPO }
@@ -825,6 +845,7 @@ struct Stmt {
 }
 
 impl SearchCtx {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(super) fn for_table<S: ReadAt>(table: &Table<S>) -> SearchCtx {
         let stmt = table.search_index().map(|idx| Rc::new(Stmt { idx, forms: Default::default() }));
         SearchCtx { stmt, group: None }
@@ -832,6 +853,7 @@ impl SearchCtx {
 
     /// For a context whose rows are row group `g`'s, from its first;
     /// `keep`: the rows its WHERE keeps (others need no answer).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(super) fn in_group(&self, g: usize, keep: Option<&[u8]>) -> SearchCtx {
         match &self.stmt {
             None => SearchCtx::default(),
@@ -841,6 +863,7 @@ impl SearchCtx {
 
     /// The statement's index when it covers exactly `cols` (sorted, no
     /// repeats): a search over them takes its forms.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn index_for(&self, cols: &[usize]) -> Option<&Stmt> {
         self.stmt.as_deref().filter(|st| st.idx.cols == cols)
     }
@@ -848,6 +871,7 @@ impl SearchCtx {
 
 impl Stmt {
     /// A word's forms and their dictionary values, once per statement.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn forms_of(&self, w: &Word) -> Rc<RankForms> {
         self.forms
             .borrow_mut()
@@ -867,6 +891,7 @@ impl Stmt {
     /// Plain columns come from the row lists, dictionary columns from the
     /// codes in `lanes` against the values holding a form; NULLs never match.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn word_in_group(
         &self,
         g: usize,
@@ -906,6 +931,7 @@ impl Stmt {
 
 /// The OR of the tags of a word's forms among the words of `text` (0: none
 /// of its forms there): for rows that do not line up with the index.
+#[cfg_attr(feature = "small", optimize(size))]
 fn token_tags(idx: &SearchIndex, f: &Forms, text: &[u8], buf: &mut Vec<u8>) -> u8 {
     let mut t = 0;
     for_each_word(text, buf, |w| {
@@ -919,6 +945,7 @@ fn token_tags(idx: &SearchIndex, f: &Forms, text: &[u8], buf: &mut Vec<u8>) -> u
 }
 
 /// One cell's text, a dictionary value or plain text; None when NULL.
+#[cfg_attr(feature = "small", optimize(size))]
 fn cell_text(v: &VV, i: usize) -> Option<String> {
     if !v.is_valid(i) {
         return None;
@@ -930,6 +957,7 @@ fn cell_text(v: &VV, i: usize) -> Option<String> {
 }
 /// search_rank's words: the query's words, and its phrases' words as
 /// quoted words (phrases themselves do not rank).
+#[cfg_attr(feature = "small", optimize(size))]
 fn rank_words(q: &str) -> Vec<Word> {
     let mut out = Vec::new();
     for it in parse(q) {
@@ -953,6 +981,7 @@ fn rank_words(q: &str) -> Vec<Word> {
 /// With a word index over these columns the words match as search() matches
 /// them, with respellings, inflections and corrections (see `SearchCtx`);
 /// without one, as typed.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(super) fn eval_rank(args: &[Bound], ctx: &GroupCtx) -> VV {
     let rows = ctx.rows;
     let Bound::Str(q) = &args[0] else { unreachable!("the binder checks the query literal") };

@@ -27,6 +27,7 @@ pub enum InCol {
 }
 
 impl InCol {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn len(&self) -> usize {
         match self {
             InCol::Dict { codes, .. } => codes.len(),
@@ -48,6 +49,7 @@ enum Planned {
     Text { v: Vec<String>, valid: Option<Vec<bool>> },
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn narrowest_int(min: i64, max: i64) -> ColumnType {
     if min >= i8::MIN as i64 && max <= i8::MAX as i64 {
         ColumnType::Int8
@@ -60,6 +62,7 @@ pub(crate) fn narrowest_int(min: i64, max: i64) -> ColumnType {
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn plan(col: InCol) -> Planned {
     match col {
         // pre-encoded input takes the same payoff test as text: a handful of
@@ -121,6 +124,7 @@ fn plan(col: InCol) -> Planned {
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn utf8_offsets(strings: &[String]) -> (Vec<u32>, Vec<u8>) {
     let mut offsets = Vec::with_capacity(strings.len() + 1);
     let mut bytes = Vec::new();
@@ -133,6 +137,7 @@ pub(crate) fn utf8_offsets(strings: &[String]) -> (Vec<u32>, Vec<u8>) {
 }
 
 /// Bitmap for rows [start, end); None if that slice has no nulls.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn validity_bitmap(valids: &Option<Vec<bool>>, start: usize, end: usize) -> Option<(Vec<u8>, u32)> {
     let valids = valids.as_ref()?;
     let slice = &valids[start..end];
@@ -158,6 +163,7 @@ enum OwnedChunk {
 
 /// A human-readable one-liner per column ("utf8/dict[42] (u8 codes)") for
 /// callers that want to report what the compiler decided.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn describe(schema: &Schema) -> Vec<String> {
     schema
         .columns
@@ -174,6 +180,7 @@ pub fn describe(schema: &Schema) -> Vec<String> {
 
 /// Compile named columns into a complete `.facetful` image.
 /// All columns must share one length; `group_target` rows per row group.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn compile(
     names: &[String],
     cols: Vec<InCol>,
@@ -185,6 +192,7 @@ pub fn compile(
 /// `compile`, recording that the rows arrive sorted by `sorted_by` (a
 /// materialized `ORDER BY`): readers then prune by disjoint ranges and skip
 /// the sort for a matching `ORDER BY`.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn compile_sorted(
     names: &[String],
     cols: Vec<InCol>,

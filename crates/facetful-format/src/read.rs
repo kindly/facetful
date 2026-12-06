@@ -12,6 +12,7 @@ pub trait ReadAt {
     /// Borrow a range directly when the source is already in memory —
     /// callers then skip their copy-cache entirely (zero-copy read path).
     /// Positional sources (OPFS, HTTP) keep the `None` default.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn read_ref(&self, _offset: u64, _len: usize) -> Option<&[u8]> {
         None
     }
@@ -19,6 +20,7 @@ pub trait ReadAt {
     /// (a materialized CTE or join) uses the same `S` as its source and the
     /// executor is instantiated once. Borrowed sources cannot own bytes and
     /// keep the `None` default.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn from_memory(_bytes: Vec<u8>) -> Option<Self>
     where
         Self: Sized,
@@ -27,24 +29,30 @@ pub trait ReadAt {
     }
     /// The bytes of an in-memory source, to append to while an image is
     /// still arriving (see `open_prefix`). Positional sources keep `None`.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn memory_mut(&mut self) -> Option<&mut Vec<u8>> {
         None
     }
 }
 
 impl ReadAt for Vec<u8> {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn from_memory(bytes: Vec<u8>) -> Option<Self> {
         Some(bytes)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn memory_mut(&mut self) -> Option<&mut Vec<u8>> {
         Some(self)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn len(&self) -> u64 {
         Vec::len(self) as u64
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FormatError> {
         self.as_slice().read_at(offset, buf)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn read_ref(&self, offset: u64, len: usize) -> Option<&[u8]> {
         let start = offset as usize;
         self.get(start..start.checked_add(len)?)
@@ -52,9 +60,11 @@ impl ReadAt for Vec<u8> {
 }
 
 impl ReadAt for &[u8] {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn len(&self) -> u64 {
         <[u8]>::len(self) as u64
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FormatError> {
         let start = offset as usize;
         let end = start.checked_add(buf.len()).ok_or(FormatError::Truncated)?;
@@ -64,6 +74,7 @@ impl ReadAt for &[u8] {
         buf.copy_from_slice(&self[start..end]);
         Ok(())
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn read_ref(&self, offset: u64, len: usize) -> Option<&[u8]> {
         let start = offset as usize;
         self.get(start..start.checked_add(len)?)
@@ -76,9 +87,11 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn new(b: &'a [u8]) -> Self {
         Self { b, p: 0 }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
         if self.p + n > self.b.len() {
             return Err(FormatError::Truncated);
@@ -87,17 +100,21 @@ impl<'a> Cursor<'a> {
         self.p += n;
         Ok(s)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u8(&mut self) -> Result<u8, FormatError> {
         Ok(self.take(1)?[0])
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u16(&mut self) -> Result<u16, FormatError> {
         let s = self.take(2)?;
         Ok(u16::from_le_bytes([s[0], s[1]]))
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u32(&mut self) -> Result<u32, FormatError> {
         let s = self.take(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn u64(&mut self) -> Result<u64, FormatError> {
         let s = self.take(8)?;
         Ok(u64::from_le_bytes(s.try_into().unwrap()))
@@ -106,6 +123,7 @@ impl<'a> Cursor<'a> {
 
 /// Parse the header bytes (which begin at file offset 0, magic included).
 /// `buf` must contain at least the whole header; pass the first few KB.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn parse_header(buf: &[u8]) -> Result<(Schema, Vec<SortKey>, u16, u32, u32), FormatError> {
     parse_header_len(buf).map(|(schema, sorted_by, version, target, hlen, _)| (schema, sorted_by, version, target, hlen))
 }
@@ -119,6 +137,7 @@ pub(crate) struct Later {
 }
 
 /// `parse_header`, and the fields added since.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn parse_header_len(buf: &[u8]) -> Result<(Schema, Vec<SortKey>, u16, u32, u32, Later), FormatError> {
     let mut c = Cursor::new(buf);
     if c.take(4)? != MAGIC {
@@ -161,6 +180,7 @@ pub(crate) fn parse_header_len(buf: &[u8]) -> Result<(Schema, Vec<SortKey>, u16,
 }
 
 /// Open a file: reads header + footer through `src`, returns the parsed catalog.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn open(src: &impl ReadAt) -> Result<Catalog, FormatError> {
     let file_len = src.len();
     if file_len < 24 {
@@ -255,6 +275,7 @@ pub fn open(src: &impl ReadAt) -> Result<Catalog, FormatError> {
 
 /// Bytes of the dictionary lens table that follows the header (0 without
 /// dictionary columns).
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn dict_table_len(schema: &Schema) -> usize {
     let ndict = schema.columns.iter().filter(|c| c.is_dict()).count();
     if ndict == 0 { 0 } else { crate::align_up(ndict * 8) }
@@ -262,6 +283,7 @@ pub(crate) fn dict_table_len(schema: &Schema) -> usize {
 
 /// Where each dictionary's payload lies, from the lens table at `hlen`, and
 /// where the dictionary block ends (the first row group starts there).
+#[cfg_attr(feature = "small", optimize(size))]
 fn dict_locs(schema: &Schema, hlen: u64, table: &[u8]) -> (Vec<Option<DictLoc>>, u64) {
     let mut dicts: Vec<Option<DictLoc>> = vec![None; schema.columns.len()];
     let mut off = hlen + table.len() as u64;
@@ -282,6 +304,7 @@ fn dict_locs(schema: &Schema, hlen: u64, table: &[u8]) -> (Vec<Option<DictLoc>>,
 /// beginning (header and dictionaries, no row groups yet, `total_rows` 0) and
 /// the offset of the first row group, once `bytes` (the image's first bytes)
 /// hold all of that; `None` until then.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn open_prefix(bytes: &[u8]) -> Result<Option<(Catalog, u64)>, FormatError> {
     if bytes.len() < 8 {
         return Ok(None);
@@ -336,6 +359,7 @@ pub enum NextGroup {
 /// segment the length its column's type gives for that many rows (only text
 /// bytes vary), validity exactly when there are NULLs. The footer's start
 /// fails that; a reader should still check the groups against the footer.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn next_group(cat: &Catalog, bytes: &[u8], at: u64) -> NextGroup {
     let ncols = cat.schema.columns.len();
     let header_len = align_up(4 + ncols * (4 + 4 * MAX_SEGS));
@@ -391,12 +415,14 @@ pub fn next_group(cat: &Catalog, bytes: &[u8], at: u64) -> NextGroup {
 
 /// Absolute file offset of segment `seg` of column `col` within group `g`.
 /// Segments follow the (padded) group header in column order.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn segment_offset(cat: &Catalog, g: &GroupMeta, col: usize, seg: usize) -> u64 {
     segment_offset_in(g, cat.schema.columns.len(), col, seg)
 }
 
 /// `segment_offset` for a group of an image with `ncols` columns, whose
 /// metadata may list more after them (a table with an image attached).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn segment_offset_in(g: &GroupMeta, ncols: usize, col: usize, seg: usize) -> u64 {
     let header_len = align_up(4 + ncols * (4 + 4 * MAX_SEGS));
     let mut off = g.offset + header_len as u64;
@@ -412,6 +438,7 @@ pub fn segment_offset_in(g: &GroupMeta, ncols: usize, col: usize, seg: usize) ->
 }
 
 /// Read one segment's padded bytes into a fresh 8-aligned buffer.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn read_segment(
     src: &impl ReadAt,
     cat: &Catalog,
@@ -428,6 +455,7 @@ pub fn read_segment(
 }
 
 /// Decode one dictionary's values (dict columns only).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn read_dictionary(
     src: &impl ReadAt,
     cat: &Catalog,

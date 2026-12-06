@@ -58,6 +58,7 @@ pub enum ColumnType {
 }
 
 impl ColumnType {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn from_tag(t: u8) -> Option<Self> {
         Some(match t {
             0 => Self::Bool,
@@ -74,6 +75,7 @@ impl ColumnType {
     }
 
     /// Byte width of one value for fixed-width types (Bool is bit-packed: None).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn fixed_width(self) -> Option<usize> {
         Some(match self {
             Self::Int8 => 1,
@@ -114,10 +116,12 @@ pub struct ColumnDef {
 }
 
 impl ColumnDef {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn is_dict(&self) -> bool {
         self.flags & flags::DICTIONARY != 0
     }
     /// Byte width of this column's dictionary codes (1 or 2).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn code_width(&self) -> usize {
         if self.flags & flags::CODES_U8 != 0 { 1 } else { 2 }
     }
@@ -181,11 +185,13 @@ pub struct Catalog {
     pub split_id: Option<u64>,
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn align_up(n: usize) -> usize {
     (n + ALIGN - 1) & !(ALIGN - 1)
 }
 
 /// Number of segments a column occupies in every row group.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn seg_count(col: &ColumnDef) -> usize {
     match (col.ty, col.is_dict()) {
         (ColumnType::Utf8, true) => 1,  // codes only; the dictionary lives in the dict block
@@ -215,6 +221,7 @@ pub enum FormatError {
 }
 
 impl core::fmt::Display for FormatError {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::BadMagic => write!(f, "not a .facetful file (bad magic)"),

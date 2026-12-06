@@ -52,6 +52,7 @@ pub struct KeySet {
 impl KeySet {
     /// `nums` for Int / Float / Bool / Date / Timestamp members, `texts` for
     /// Text; `ty` the members' type (Null when both are empty).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(ty: Ty, mut nums: Vec<f64>, mut texts: Vec<Vec<u8>>, has_null: bool) -> KeySet {
         let mut bits: Vec<u64> = nums.iter().map(|x| x.to_bits()).collect();
         bits.sort_unstable();
@@ -108,27 +109,33 @@ impl KeySet {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn ty(&self) -> Ty {
         self.ty
     }
     /// Whether a NULL is among the members: a miss is then NULL, not FALSE
     /// (so `NOT IN` is never TRUE).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn has_null(&self) -> bool {
         self.has_null
     }
     /// The number of distinct non-NULL members.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn len(&self) -> usize {
         self.len
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
     /// Smallest and largest numeric member, for row-group pruning.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn range(&self) -> Option<(f64, f64)> {
         self.range
     }
 
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn contains_i64(&self, x: i64) -> bool {
         match &self.dense {
             Some((lo, words)) => {
@@ -140,6 +147,7 @@ impl KeySet {
         }
     }
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn contains_f64(&self, x: f64) -> bool {
         match &self.dense {
             // the dense members are exact integers other than -0.0
@@ -148,6 +156,7 @@ impl KeySet {
         }
     }
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn contains_bytes(&self, s: &[u8]) -> bool {
         self.texts.contains(s)
     }
@@ -155,12 +164,14 @@ impl KeySet {
 
 impl std::fmt::Debug for KeySet {
     // the mask cache keys a conjunct on its Debug form: the digest, never the members
+    #[cfg_attr(feature = "small", optimize(size))]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "KeySet({}, {}, {}, {:016x}{:016x})", self.ty.name(), self.len, self.has_null, self.digest.0, self.digest.1)
     }
 }
 
 impl PartialEq for KeySet {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn eq(&self, other: &Self) -> bool {
         (self.ty, self.has_null, self.len, self.digest) == (other.ty, other.has_null, other.len, other.digest)
     }
@@ -170,12 +181,15 @@ impl PartialEq for KeySet {
 struct Digest(u64);
 
 impl Digest {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn new(seed: u64) -> Digest {
         Digest(seed)
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn word(&mut self, w: u64) {
         self.0 = (self.0 ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29) ^ self.0.rotate_right(17);
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn bytes(&mut self, b: &[u8]) {
         self.word(b.len() as u64);
         for c in b.chunks(8) {
@@ -184,6 +198,7 @@ impl Digest {
             self.word(u64::from_le_bytes(w));
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn finish(&self) -> u64 {
         let mut h = self.0;
         h ^= h >> 33;

@@ -28,6 +28,7 @@ pub enum Kind {
 }
 
 impl Kind {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn from_u8(k: u8) -> Option<Kind> {
         Some(match k {
             0 => Kind::Int,
@@ -39,6 +40,7 @@ impl Kind {
             _ => return None,
         })
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn ty(self) -> Ty {
         match self {
             Kind::Int => Ty::Int,
@@ -49,6 +51,7 @@ impl Kind {
             Kind::Timestamp => Ty::Timestamp,
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn of(ty: Ty) -> Kind {
         match ty {
             Ty::Int | Ty::Null => Kind::Int,
@@ -92,6 +95,7 @@ pub struct Output {
 }
 
 impl Output {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(kind: Kind, len: usize) -> Output {
         let out = match kind {
             Kind::Bool => Out::Bool(vec![0; len]),
@@ -122,6 +126,7 @@ thread_local! {
 
 /// A failing function body noted mid-scan; the driver turns it into the
 /// query's error once the scan returns.
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn note_error(e: String) {
     LAST_ERROR.with(|s| {
         let mut s = s.borrow_mut();
@@ -131,11 +136,13 @@ pub(crate) fn note_error(e: String) {
     });
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn take_error() -> Option<String> {
     LAST_ERROR.with(|s| s.borrow_mut().take())
 }
 
 /// Install the host that evaluates registered functions.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn set_host(h: Box<dyn Host>) {
     HOST.with(|s| *s.borrow_mut() = Some(h));
 }
@@ -145,6 +152,7 @@ pub fn set_host(h: Box<dyn Host>) {
 /// last repeat. Re-registering a name replaces it under a fresh id, so cached
 /// masks keyed on the old definition are never served for the new body. Core
 /// function names are refused.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn register(name: &str, params: &[Ty], ret: Ty, strict: bool, variadic: bool, optional: usize) -> Result<u32, String> {
     let name = name.to_ascii_lowercase();
     if crate::sql::binder::FUNCS.iter().any(|f| f.name == name) {
@@ -180,6 +188,7 @@ pub fn register(name: &str, params: &[Ty], ret: Ty, strict: bool, variadic: bool
     Ok(id)
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn unregister(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     DEFS.with(|d| {
@@ -190,14 +199,17 @@ pub fn unregister(name: &str) -> bool {
     })
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn lookup(name: &str) -> Option<&'static FuncDef> {
     DEFS.with(|d| d.borrow().iter().copied().find(|f| f.name == name))
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn names() -> Vec<&'static str> {
     DEFS.with(|d| d.borrow().iter().map(|f| f.name).collect())
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn call(id: u32, args: &[Arg], len: usize, out: &mut Output) -> Result<(), String> {
     HOST.with(|h| match h.borrow_mut().as_mut() {
         Some(h) => h.call(id, args, len, out),

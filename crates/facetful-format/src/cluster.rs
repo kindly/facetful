@@ -36,6 +36,7 @@ pub(crate) enum Cluster {
 }
 
 impl Cluster {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn new(def: &ColumnDef, dict_len: usize) -> Cluster {
         if def.is_dict() {
             return Cluster::Codes { last: None, ended: vec![0; dict_len.div_ceil(64)], card: dict_len };
@@ -48,11 +49,13 @@ impl Cluster {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn clustered(&self) -> bool {
         !matches!(self, Cluster::Off)
     }
 
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn int(&mut self, v: i64) {
         let Cluster::Ints { last, asc, desc, ended } = self else { return };
         let fail = match *last {
@@ -80,6 +83,7 @@ impl Cluster {
     }
 
     #[inline]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn code(&mut self, c: u16) {
         let Cluster::Codes { last, ended, card } = self else { return };
         let c = c as usize;
@@ -103,6 +107,7 @@ impl Cluster {
     }
 
     /// Feed one group's chunk of this column, in row order.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn feed(&mut self, data: &write::SegmentData<'_>, ty: ColumnType, validity: Option<&[u8]>, rows: usize) {
         use write::SegmentData;
         if matches!(self, Cluster::Off) {

@@ -45,6 +45,7 @@ impl<S: ReadAt> TableLoad<S> {
     /// `expected_len`: the image's size when known (an uncompressed
     /// Content-Length), so the buffer is allocated once instead of growing.
     /// Images whose header gives their length need none.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(expected_len: usize) -> TableLoad<S> {
         // a hint (Content-Length, say): room for it when there is room,
         // and growth as the bytes arrive when there is not
@@ -67,6 +68,7 @@ impl<S: ReadAt> TableLoad<S> {
     }
 
     /// Append the next bytes of the image, or of its packed form.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), FormatError> {
         if let Some(first) = &mut self.sniff {
             first.extend_from_slice(chunk);
@@ -83,6 +85,7 @@ impl<S: ReadAt> TableLoad<S> {
     }
 
     /// `push` once the first bytes have said which form is arriving.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn take(&mut self, chunk: &[u8]) -> Result<(), FormatError> {
         let image = match &mut self.table {
             None => &mut self.pending,
@@ -131,12 +134,14 @@ impl<S: ReadAt> TableLoad<S> {
     }
 
     /// The image is arriving packed (known from its first 10 bytes on).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn packed(&self) -> bool {
         self.unpacker.is_some()
     }
 
     /// The image's bytes so far. For a packed image these are what a
     /// loader keeps for the next visit (OPFS), not the bytes it was sent.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn image(&self) -> &[u8] {
         match &self.table {
             Some(t) => t.src.read_ref(0, t.src.len() as usize).unwrap_or(&[]),
@@ -145,17 +150,20 @@ impl<S: ReadAt> TableLoad<S> {
     }
 
     /// The header and dictionaries are in: the schema is known.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn header_ready(&self) -> bool {
         self.table.is_some()
     }
 
     /// Row groups whose bytes are complete.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn groups_ready(&self) -> usize {
         self.table.as_ref().map_or(0, |t| t.cat.groups.len())
     }
 
     /// Bytes of the image so far: those received, or for a packed image
     /// those unpacked.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn bytes(&self) -> usize {
         let sniffed = self.sniff.as_ref().map_or(0, |s| s.len());
         sniffed + self.table.as_ref().map_or(self.pending.len(), |t| t.src.len() as usize)
@@ -164,6 +172,7 @@ impl<S: ReadAt> TableLoad<S> {
     /// Build the word index over these columns while the image arrives
     /// (started as soon as the dictionaries are in).
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn index_columns(&mut self, names: &[&str]) -> Result<(), FormatError> {
         self.index_names = Some(names.iter().map(|s| s.to_string()).collect());
         self.index = None;
@@ -171,6 +180,7 @@ impl<S: ReadAt> TableLoad<S> {
     }
 
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     fn start_index(&mut self) -> Result<(), FormatError> {
         let (Some(t), Some(names)) = (&mut self.table, &self.index_names) else { return Ok(()) };
         self.index_cols = names
@@ -184,6 +194,7 @@ impl<S: ReadAt> TableLoad<S> {
     /// Index up to `groups` of the row groups that have arrived. Returns the
     /// groups indexed so far.
     #[cfg(feature = "search")]
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn index_step(&mut self, groups: usize) -> Result<usize, FormatError> {
         let (Some(t), Some(b)) = (&mut self.table, &mut self.index) else { return Ok(0) };
         let mut n = 0;
@@ -199,6 +210,7 @@ impl<S: ReadAt> TableLoad<S> {
     /// build (`search_index_step` finishes it). A footer that disagrees with
     /// what was streamed, or a length that differs from the header's, is an
     /// error: the image is damaged.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn finish(self) -> Result<Table<S>, FormatError> {
         if self.unpacker.as_ref().is_some_and(|un| !un.done()) {
             return Err(FormatError::Truncated);

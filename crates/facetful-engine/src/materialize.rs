@@ -18,6 +18,7 @@ use crate::Table;
 /// Run `sql` against `table` (CTEs and subqueries included) and compile the
 /// result into a `.facetful` image. Every SELECT item needs a distinct name
 /// (alias it if not).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn materialize<S: ReadAt>(
     table: &mut Table<S>,
     sql: &str,
@@ -27,6 +28,7 @@ pub fn materialize<S: ReadAt>(
 }
 
 /// `materialize` with other tables in scope for JOIN / FROM.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn materialize_with<S: ReadAt>(
     table: &mut Table<S>,
     sql: &str,
@@ -40,6 +42,7 @@ pub fn materialize_with<S: ReadAt>(
 /// A finished query's result as an image: the columns typed from the bound
 /// query, nulls kept, the leading ORDER BY keys that are SELECT items
 /// recorded as the table's sort.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn compile_result(bound: &BoundQuery, mut r: QueryResult, group_target: u32) -> Result<Vec<u8>, Diagnostic> {
     let err = |m: String| Diagnostic::new(m, Span::new(0, 0));
     let names: Vec<String> = bound.select.iter().map(|s| s.name.clone()).collect();
@@ -62,6 +65,7 @@ pub fn compile_result(bound: &BoundQuery, mut r: QueryResult, group_target: u32)
 
 /// The leading ORDER BY keys that are SELECT items, as the new table's sort
 /// metadata; the first key that isn't a selected column ends the prefix.
+#[cfg_attr(feature = "small", optimize(size))]
 fn sorted_by_of(q: &BoundQuery) -> Vec<SortKey> {
     let mut keys = Vec::new();
     for (expr, dir) in &q.order_by {
@@ -74,12 +78,14 @@ fn sorted_by_of(q: &BoundQuery) -> Vec<SortKey> {
     keys
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn valid_of(bits: &[u8], n: usize) -> Option<Vec<bool>> {
     let v: Vec<bool> = (0..n).map(|i| bits[i / 8] >> (i % 8) & 1 != 0).collect();
     if v.iter().all(|&b| b) { None } else { Some(v) }
 }
 
 /// One result column, columnar channel, into the compiler's input shape.
+#[cfg_attr(feature = "small", optimize(size))]
 fn from_outcol(c: &OutCol, ty: Ty, n: usize) -> InCol {
     match (c, ty) {
         (OutCol::I64 { v, valid }, Ty::Date) => {
@@ -121,6 +127,7 @@ fn from_outcol(c: &OutCol, ty: Ty, n: usize) -> InCol {
 
 /// One result column from the row channel (the top-k path still returns
 /// rows) into the compiler's input shape.
+#[cfg_attr(feature = "small", optimize(size))]
 fn from_rows(r: &QueryResult, col: usize, ty: Ty) -> InCol {
     let n = r.rows.len();
     let at = |i: usize| &r.rows[i][col];

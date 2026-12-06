@@ -9,6 +9,7 @@ use super::ast::*;
 use super::lexer::{lex, SpannedTok, Tok};
 use super::span::{Diagnostic, Span};
 
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn parse_query(src: &str) -> Result<Query, Diagnostic> {
     let toks = lex(src)?;
     let mut p = Parser { toks, pos: 0 };
@@ -18,6 +19,7 @@ pub fn parse_query(src: &str) -> Result<Query, Diagnostic> {
 }
 
 /// Parse a bare expression (used by tests and later by materialize options).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn parse_expr(src: &str) -> Result<Expr, Diagnostic> {
     let toks = lex(src)?;
     let mut p = Parser { toks, pos: 0 };
@@ -42,12 +44,15 @@ const BP_MUL: u8 = 70;
 const BP_UNARY: u8 = 80;
 
 impl Parser {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn peek(&self) -> &Tok {
         &self.toks[self.pos].tok
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn peek_span(&self) -> Span {
         self.toks[self.pos].span
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn next(&mut self) -> SpannedTok {
         let t = self.toks[self.pos].clone();
         if self.pos < self.toks.len() - 1 {
@@ -55,6 +60,7 @@ impl Parser {
         }
         t
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn eat(&mut self, t: &Tok) -> bool {
         if self.peek() == t {
             self.next();
@@ -63,6 +69,7 @@ impl Parser {
             false
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn expect(&mut self, t: Tok, ctx: &str) -> Result<Span, Diagnostic> {
         if self.peek() == &t {
             Ok(self.next().span)
@@ -73,6 +80,7 @@ impl Parser {
             ))
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn expect_eof(&mut self) -> Result<(), Diagnostic> {
         if self.peek() == &Tok::Eof {
             Ok(())
@@ -86,6 +94,7 @@ impl Parser {
 
     // ---------------- query skeleton ----------------
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn query(&mut self) -> Result<Query, Diagnostic> {
         let start = self.peek_span().start;
         // WITH name AS (query) [, …] — each body is a full query, recursively
@@ -280,6 +289,7 @@ impl Parser {
         })
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn select_item(&mut self) -> Result<SelectItem, Diagnostic> {
         let expr = self.expr(0)?;
         let alias = if self.eat(&Tok::As) {
@@ -293,11 +303,13 @@ impl Parser {
         Ok(SelectItem { expr, alias })
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn table_name(&mut self) -> Result<(String, Span), Diagnostic> {
         self.ident("as the table name after 'from'")
     }
 
     /// `[AS] alias` after a table or subquery; a bare identifier counts.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn table_alias(&mut self) -> Result<Option<String>, Diagnostic> {
         if self.eat(&Tok::As) {
             return Ok(Some(self.ident("after 'as'")?.0));
@@ -308,6 +320,7 @@ impl Parser {
         Ok(None)
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn ident(&mut self, ctx: &str) -> Result<(String, Span), Diagnostic> {
         match self.peek().clone() {
             Tok::Ident(name) => {
@@ -325,6 +338,7 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn integer(&mut self, ctx: &str) -> Result<u64, Diagnostic> {
         match *self.peek() {
             Tok::Number(n, false) if n >= 0.0 && n.fract() == 0.0 => {
@@ -340,6 +354,7 @@ impl Parser {
 
     // ---------------- expressions (Pratt) ----------------
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn expr(&mut self, min_bp: u8) -> Result<Expr, Diagnostic> {
         let mut lhs = self.prefix()?;
         loop {
@@ -374,6 +389,7 @@ impl Parser {
         Ok(lhs)
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn infix(&mut self, lhs: Expr, bp: u8, negated: bool) -> Result<Expr, Diagnostic> {
         let op_tok = self.next();
         let wrap_not = |e: Expr| {
@@ -500,12 +516,14 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn binary(&mut self, op: BinOp, lhs: Expr, bp: u8) -> Result<Expr, Diagnostic> {
         let rhs = self.expr(bp + 1)?;
         let span = lhs.span().to(rhs.span());
         Ok(Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), span })
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn prefix(&mut self) -> Result<Expr, Diagnostic> {
         let t = self.next();
         match t.tok {
@@ -582,6 +600,7 @@ impl Parser {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn call(&mut self, name: String, name_span: Span) -> Result<Expr, Diagnostic> {
         self.expect(Tok::LParen, "to open the argument list")?;
         // COUNT(DISTINCT x) sugar -> count_distinct(x)
@@ -611,6 +630,7 @@ impl Parser {
 
     /// CASE WHEN c THEN v [WHEN c THEN v]* [ELSE e] END
     /// -> case(c1, v1, c2, v2, …, else?) — the binder gives case() its semantics.
+    #[cfg_attr(feature = "small", optimize(size))]
     fn case_expr(&mut self, start: Span) -> Result<Expr, Diagnostic> {
         let mut args = Vec::new();
         self.expect(Tok::When, "after 'case'")
@@ -631,6 +651,7 @@ impl Parser {
     }
 
     /// CAST(x AS type) -> int(x) / float(x) / text(x)
+    #[cfg_attr(feature = "small", optimize(size))]
     fn cast_expr(&mut self, start: Span) -> Result<Expr, Diagnostic> {
         self.expect(Tok::LParen, "after 'cast'")?;
         let inner = self.expr(0)?;
@@ -655,6 +676,7 @@ impl Parser {
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
 fn describe(t: &Tok) -> String {
     match t {
         Tok::Number(n, _) => format!("the number {n}"),
@@ -684,6 +706,7 @@ fn describe(t: &Tok) -> String {
 
 
 /// `a = b [and c = d …]` into key pairs; anything else is not a join condition.
+#[cfg_attr(feature = "small", optimize(size))]
 fn flatten_equalities(e: Expr, out: &mut Vec<(Expr, Expr)>) -> Result<(), Diagnostic> {
     match e {
         Expr::Binary { op: BinOp::And, lhs, rhs, .. } => {
@@ -705,6 +728,7 @@ fn flatten_equalities(e: Expr, out: &mut Vec<(Expr, Expr)>) -> Result<(), Diagno
 }
 
 /// An aggregate call anywhere in the expression (not inside a subquery).
+#[cfg_attr(feature = "small", optimize(size))]
 fn has_aggregate(e: &Expr) -> bool {
     match e {
         Expr::Call { name, args, .. } => {

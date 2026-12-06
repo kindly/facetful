@@ -7,6 +7,13 @@
 # The command's build (the full build plus the publishing commands: pack,
 # unpack, split, size reports) is built too and kept as facetful_cli.wasm
 # beside the others; no page downloads it, so it has no budget.
+# The shipped builds come from a pinned nightly: std is rebuilt with
+# panic=immediate-abort (a panic was already a bare `unreachable` trap to the
+# page, there is no hook; this drops the message formatting behind it), and
+# the `small` feature size-optimizes the cold functions. Measured 2026-12-05:
+# full 405 -> 351 KB gz, lite 264 -> 234, the bench queries 4-7% faster.
+# Without that toolchain the build falls back to stable, larger (locally it
+# degrades gracefully; CI installs it).
 # Runs wasm-opt -O3 when available (CI installs it; locally it degrades gracefully).
 # The full build runs last, so it is the artifact left for build-package.sh.
 set -euo pipefail
@@ -16,13 +23,28 @@ BUDGET_GZ=${BUDGET_GZ:-512000}           # 500 KB (raised from 300 KB on 2026-09
 LITE_BUDGET_GZ=${LITE_BUDGET_GZ:-307200} # 300 KB: the lite build keeps the old budget
 SQL_BUDGET_GZ=${SQL_BUDGET_GZ:-358400}   # 350 KB: lite with joins, CTEs, subqueries and writing images
 
+# rustup toolchain install $NIGHTLY --profile minimal -c rust-src
+NIGHTLY=${NIGHTLY:-nightly-2026-12-05}
+# CI installs it here, so the pin lives in one place and a failed install
+# fails the job instead of quietly shipping the stable build
+if [ -n "${CI:-}" ]; then rustup toolchain install "$NIGHTLY" --profile minimal -c rust-src; fi
+if rustup component list --toolchain "$NIGHTLY" --installed 2>/dev/null | grep -q '^rust-src'; then
+    # --config appends to the rustflags in .cargo/config.toml (simd128, inline threshold)
+    BUILD=(cargo "+$NIGHTLY" build -Z build-std=std,panic_abort
+        --config 'target.wasm32-unknown-unknown.rustflags=["-Zunstable-options", "-Cpanic=immediate-abort"]'
+        --features small)
+else
+    echo "note: $NIGHTLY with rust-src not found — building on stable, without build-std or the small feature (CI uses the nightly)"
+    BUILD=(cargo build)
+fi
+
 WASM=target/wasm32-unknown-unknown/release/facetful_wasm.wasm
 status=0
 
 check() { # <label> <budget> <cargo feature flags…>
     local label=$1 budget=$2
     shift 2
-    cargo build --release --target wasm32-unknown-unknown -p facetful-wasm "$@"
+    "${BUILD[@]}" --release --target wasm32-unknown-unknown -p facetful-wasm "$@"
     local out=$WASM
     if command -v wasm-opt >/dev/null 2>&1; then
         # -O3, not -Oz: size-first reoptimization would undo the speed the

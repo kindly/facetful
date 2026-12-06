@@ -55,6 +55,7 @@ pub enum BinOp {
 }
 
 impl Expr {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn span(&self) -> Span {
         match self {
             Expr::Number(_, _, s)
@@ -71,6 +72,7 @@ impl Expr {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn call(name: &str, args: Vec<Expr>, span: Span) -> Expr {
         Expr::Call { name: name.into(), args, span }
     }

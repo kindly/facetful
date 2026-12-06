@@ -10,9 +10,11 @@ pub struct Span {
 }
 
 impl Span {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(start: usize, end: usize) -> Self {
         Self { start, end }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn to(self, other: Span) -> Span {
         Span::new(self.start, other.end.max(self.end))
     }
@@ -26,9 +28,11 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(message: impl Into<String>, span: Span) -> Self {
         Self { message: message.into(), span, hint: None }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self
@@ -36,6 +40,7 @@ impl Diagnostic {
 
     /// Render as: message, the offending source line, and a caret underline.
     /// Multi-line queries show the line containing the span start.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn render(&self, src: &str) -> String {
         let start = self.span.start.min(src.len());
         let end = self.span.end.clamp(start, src.len());
@@ -62,6 +67,7 @@ impl Diagnostic {
 }
 
 /// Edit distance for did-you-mean suggestions (binder). Small inputs only.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -79,6 +85,7 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Best did-you-mean candidate from `options`, if any is close enough.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn suggest<'a>(input: &str, options: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let max = (input.len() / 3).max(1).min(3);
     options

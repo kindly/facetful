@@ -37,17 +37,20 @@ pub struct CsvReader {
 }
 
 impl Default for CsvReader {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl CsvReader {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new() -> Self {
         CsvReader { field: Vec::new(), row: Vec::new(), in_quotes: false, quote_pending: false, at_start: true, rows_seen: 0 }
     }
 
     /// Feed a chunk; `on_row` sees each completed row (cells in order).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn push(&mut self, mut bytes: &[u8], mut on_row: impl FnMut(&[String])) {
         if self.at_start {
             if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -90,6 +93,7 @@ impl CsvReader {
         }
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn end_field(&mut self) {
         let s = String::from_utf8_lossy(&self.field).into_owned();
         self.field.clear();
@@ -97,6 +101,7 @@ impl CsvReader {
     }
 
     /// End of input: a final unterminated row is delivered.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn finish(&mut self, mut on_row: impl FnMut(&[String])) {
         if self.quote_pending {
             self.in_quotes = false;
@@ -128,6 +133,7 @@ struct ColState {
 }
 
 impl ColState {
+    #[cfg_attr(feature = "small", optimize(size))]
     fn new() -> Self {
         ColState {
             all_int: true,
@@ -141,6 +147,7 @@ impl ColState {
             distinct: Some((HashMap::default(), Vec::new())),
         }
     }
+    #[cfg_attr(feature = "small", optimize(size))]
     fn see(&mut self, v: &str) {
         self.rows += 1;
         // dictionary candidates: every value including "" (the slot under a
@@ -201,6 +208,7 @@ pub struct Plan {
 }
 
 impl Plan {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn schema(&self) -> Schema {
         Schema {
             columns: self
@@ -234,12 +242,14 @@ pub struct Sniffer {
 }
 
 impl Sniffer {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(names: Vec<String>) -> Self {
         let n = names.len();
         Sniffer { names, cols: vec![ColState::new(); n], rows: 0 }
     }
 
     /// One data row (header excluded). Ragged rows are an error.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn row(&mut self, cells: &[String]) -> Result<(), String> {
         if cells.len() != self.cols.len() {
             return Err(format!("row {} has {} cells, header has {}", self.rows + 2, cells.len(), self.cols.len()));
@@ -254,6 +264,7 @@ impl Sniffer {
     /// The same decisions as `compile::plan`, in this order: int, float, date,
     /// timestamp (all over non-empty cells, empty = NULL), else text, which is
     /// dictionary-encoded when distinct * 2 < rows and distinct ≤ 65,535.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn finish(self) -> Plan {
         let rows = self.rows;
         let mut kinds = Vec::with_capacity(self.cols.len());
@@ -305,6 +316,7 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(plan: Plan, group_target: u32) -> Result<Encoder, String> {
         if group_target == 0 {
             return Err("row group target must be positive".into());
@@ -353,16 +365,19 @@ impl Encoder {
     /// Keep an empty cell in a text column as "" instead of NULL. A number,
     /// date or timestamp column has no empty value: its empty cell is NULL
     /// either way. Call before the first row.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn keep_empty_text(&mut self) {
         self.empty_text_null = false;
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn schema(&self) -> &Schema {
         &self.schema
     }
 
     /// One data row. Cells must parse as the plan decided in pass 1; a cell
     /// that no longer does means the input changed between passes.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn row(&mut self, cells: &[String]) -> Result<(), String> {
         if cells.len() != self.bufs.len() {
             return Err(format!("row {} has {} cells, header has {}", self.rows + 2, cells.len(), self.bufs.len()));
@@ -412,6 +427,7 @@ impl Encoder {
         Ok(())
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     fn flush_group(&mut self) {
         let n = self.in_group;
         if n == 0 {
@@ -478,21 +494,25 @@ impl Encoder {
     }
 
     /// Bytes of finished groups (and, first time, the header and dictionaries).
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn take_output(&mut self) -> Vec<u8> {
         self.writer.take_output()
     }
 
     /// Where the image's length goes in the header (u64 LE): a caller that
     /// took the header out with `take_output` writes it there at the end.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn len_offset(&self) -> u64 {
         self.writer.len_offset()
     }
 
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn rows(&self) -> u64 {
         self.rows
     }
 
     /// The last group and the footer; returns the remaining bytes.
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
         if self.rows != self.plan.rows {
             return Err(format!("first pass saw {} rows, second {}: the input changed", self.plan.rows, self.rows));
@@ -507,12 +527,14 @@ impl Encoder {
 
 /// Convenience: a complete CSV in memory, streamed through both passes with
 /// `chunk`-byte feeds — the drivers' loop in one place, and the test oracle.
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn convert_csv(csv: &[u8], group_target: u32, chunk: usize) -> Result<(Vec<u8>, Schema), String> {
     convert_csv_with(csv, group_target, chunk, false)
 }
 
 /// `convert_csv`, choosing whether an empty text cell stays "" (see
 /// `Encoder::keep_empty_text`).
+#[cfg_attr(feature = "small", optimize(size))]
 pub fn convert_csv_with(csv: &[u8], group_target: u32, chunk: usize, keep_empty_text: bool) -> Result<(Vec<u8>, Schema), String> {
     let chunk = chunk.max(1);
     // pass 1
