@@ -1159,3 +1159,232 @@ fn date_of_a_date_is_the_date() {
     assert_eq!(tq("select count(*) from t where date(ts) = d"), vec![vec!["5"]]);
     assert_eq!(tq("select count(*) from t where timestamp(d) = ts"), vec![vec!["1"]]);
 }
+
+#[test]
+fn scalar_num_grouping_and_computed_buckets_preserve_nulls() {
+    // computed integer bucket (count_only fused) and with sum
+    assert_eq!(
+        q("select (year / 2) * 2 as b, count(*) as n from t group by (year / 2) * 2 order by b"),
+        vec![vec!["2000", "4"], vec!["2002", "4"], vec!["2004", "2"]]
+    );
+    assert_eq!(
+        q("select (year / 2) * 2 as b, count(*) as n, sum(capacity) as s from t group by (year / 2) * 2 order by b"),
+        vec![
+            vec!["2000", "4", "16.0"],
+            vec!["2002", "4", "24.0"],
+            vec!["2004", "2", "10.0"],
+        ]
+    );
+    // computed float bucket with NULL input -> NULL group kept
+    assert_eq!(
+        q("select floor(capacity / 5) * 5 as b, count(*) as n from t group by floor(capacity / 5) * 5 order by b"),
+        vec![
+            vec!["NULL", "1"],
+            vec!["0.0", "4"],
+            vec!["5.0", "4"],
+            vec!["10.0", "1"],
+        ]
+    );
+    // bare float column grouping with NULL
+    assert_eq!(
+        q("select capacity, count(*) as n from t where capacity is null or capacity >= 8 group by capacity order by capacity"),
+        vec![
+            vec!["NULL", "1"],
+            vec!["8.0", "1"],
+            vec!["9.0", "1"],
+            vec!["10.0", "1"],
+        ]
+    );
+    // boolean expression grouping with NULL
+    assert_eq!(
+        q("select capacity >= 5 as big, count(*) as n from t group by capacity >= 5 order by big"),
+        vec![vec!["NULL", "1"], vec!["false", "4"], vec!["true", "5"]]
+    );
+    // multi-key computed expression (scratch Vec lookup)
+    assert_eq!(
+        q("select region, (year / 2) * 2 as b, count(*) as n from t group by region, (year / 2) * 2 order by region, b"),
+        vec![
+            vec!["asia", "2002", "2"],
+            vec!["eu", "2000", "2"],
+            vec!["eu", "2002", "2"],
+            vec!["eu", "2004", "1"],
+            vec!["us", "2000", "2"],
+            vec!["us", "2004", "1"],
+        ]
+    );
+}
+
+#[test]
+fn dict_scalar_dedup_handles_collisions_and_nulls() {
+    // "Coal" and "coal" collapse under lower(); downstream '=' and IN must match both
+    let mut t = text_table(&["Coal", "coal", "WIND", "Wind", "solar"]);
+    assert_eq!(count(&mut t, "select count(*) from t where lower(d) = 'coal'"), 2);
+    assert_eq!(count(&mut t, "select count(*) from t where lower(d) in ('coal', 'wind')"), 4);
+    assert_eq!(count(&mut t, "select count(*) from t where upper(d) = 'SOLAR'"), 1);
+    assert_eq!(count(&mut t, "select count(*) from t where length(d) = 4"), 4);
+    // nullif turns matching dict entries into NULL
+    assert_eq!(count(&mut t, "select count(*) from t where nullif(d, 'Coal') is null"), 1);
+    assert_eq!(count(&mut t, "select count(*) from t where nullif(d, 'Coal') = 'coal'"), 1);
+}
+
+#[test]
+fn topk_text_and_dict_orders_with_ties_and_nulls() {
+    // plain text primary sort, tiebreaks, dict sort, LIMIT 0
+    let mut t = text_table(&["delta", "alpha", "charlie", "bravo", "alpha", "echo"]);
+    let strs = |t: &mut Table<Vec<u8>>, sql: &str| -> Vec<String> {
+        let mut r = run_query(t, sql).unwrap_or_else(|d| panic!("{}", d.render(sql)));
+        r.ensure_rows();
+        r.rows.iter().map(|row| match &row[0] { Val::Text(s) => s.to_string(), v => panic!("{v:?}") }).collect()
+    };
+    assert_eq!(strs(&mut t, "select p from t order by p asc limit 3"), vec!["alpha", "alpha", "bravo"]);
+    assert_eq!(strs(&mut t, "select p from t order by p desc limit 2"), vec!["echo", "delta"]);
+    assert_eq!(strs(&mut t, "select d from t order by d asc limit 3"), vec!["alpha", "alpha", "bravo"]);
+    assert_eq!(strs(&mut t, "select d from t order by d desc limit 2"), vec!["echo", "delta"]);
+    assert!(strs(&mut t, "select p from t order by p asc limit 0").is_empty());
+    // full sort on dict column (uses dict_ranks)
+    assert_eq!(
+        strs(&mut t, "select d from t order by d desc"),
+        vec!["echo", "delta", "charlie", "bravo", "alpha", "alpha"]
+    );
+    // plain-text GROUP BY with count_only fused + single-arena move
+    let mut r = run_query(&mut t, "select p, count(*) as n from t group by p").unwrap();
+    r.ensure_rows();
+    let mut pairs: Vec<(String, i64)> = r
+        .rows
+        .iter()
+        .map(|row| match (&row[0], &row[1]) {
+            (Val::Text(s), Val::Int(n)) => (s.to_string(), *n),
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        vec![
+            ("alpha".into(), 2),
+            ("bravo".into(), 1),
+            ("charlie".into(), 1),
+            ("delta".into(), 1),
+            ("echo".into(), 1),
+        ]
+    );
+}
+
+#[test]
+fn fast_filters_case_and_const_div_edge_cases() {
+    // BETWEEN: normal, inverted (empty), out-of-range, float with NULL
+    assert_eq!(q("select count(*) from t where year between 2001 and 2003"), vec![vec!["6"]]);
+    assert_eq!(q("select count(*) from t where year between 2003 and 2001"), vec![vec!["0"]]);
+    assert_eq!(q("select count(*) from t where year between 3000 and 4000"), vec![vec!["0"]]);
+    assert_eq!(q("select count(*) from t where capacity between 2.0 and 8.0"), vec![vec!["6"]]);
+    // Numeric IN (with and without NULLs)
+    assert_eq!(q("select count(*) from t where year in (2000, 2002, 2099)"), vec![vec!["4"]]);
+    assert_eq!(q("select count(*) from t where capacity in (2.0, 7.0)"), vec![vec!["2"]]);
+    assert_eq!(q("select count(*) from t where year not in (2000, null)"), vec![vec!["0"]]);
+    // CASE: 2-arg without ELSE, int const branches with nullable condition
+    assert_eq!(
+        q("select sum(case when capacity > 5 then 1 else 0 end), sum(case when region = 'eu' then capacity end) from t"),
+        vec![vec!["5", "28.0"]]
+    );
+    // Division/modulo by zero still produces NULL
+    assert_eq!(q("select count(year / 0), count(year % 0), count(capacity / 0.0) from t"), vec![vec!["0", "0", "0"]]);
+}
+
+#[test]
+fn dict_scalar_65536_entries_and_small_groups() {
+    // Full 65,536-entry u16 dictionary: entry 65,535 must never collide with a NULL sentinel.
+    let schema = Schema {
+        columns: vec![ColumnDef {
+            name: "d".into(),
+            ty: ColumnType::Utf8,
+            flags: flags::DICTIONARY,
+        }],
+    };
+    let n = 65_536usize;
+    let mut doff = Vec::with_capacity(n + 1);
+    doff.push(0u32);
+    let mut dbytes = Vec::with_capacity(n * 6);
+    for i in 0..n {
+        use std::io::Write;
+        write!(&mut dbytes, "v{i:05}").unwrap();
+        doff.push(dbytes.len() as u32);
+    }
+    let mut w = Writer::new(schema, vec![], n as u32, &[Some(DictData { offsets: doff, bytes: dbytes })]);
+    let codes: Vec<u16> = (0..n).map(|i| i as u16).collect();
+    w.write_group(
+        n as u32,
+        &[ColumnChunk { data: SegmentData::Codes16(&codes), validity: None, null_count: 0 }],
+    );
+    let mut t = Table::open(w.finish()).unwrap();
+    // Bijective: all 65,536 entries survive, including index 65,535
+    assert_eq!(count(&mut t, "select count(upper(d)) from t"), 65_536);
+    assert_eq!(count(&mut t, "select count(*) from t where upper(d) = 'V65535'"), 1);
+    // Remapped with a NULL: 65,535 non-null entries, and index 65,535 stays non-null
+    assert_eq!(count(&mut t, "select count(nullif(d, 'v00000')) from t"), 65_535);
+    assert_eq!(count(&mut t, "select count(*) from t where nullif(d, 'v00000') = 'v65535'"), 1);
+
+    // Reverse-sorted dict top-k across multiple flushes (exercises dict_cutoff ASC/DESC)
+    let mut r = run_query(&mut t, "select d from t order by d desc limit 3").unwrap();
+    r.ensure_rows();
+    let top_desc: Vec<String> = r.rows.iter().map(|row| match &row[0] { Val::Text(s) => s.to_string(), v => panic!("{v:?}") }).collect();
+    assert_eq!(top_desc, vec!["v65535", "v65534", "v65533"]);
+
+    // Small group where dlen > rows bypasses eval_dict_scalar cleanly
+    let mut small = dict_table(&["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"], &[&[0, 1], &[2, 3]]);
+    assert_eq!(count(&mut small, "select count(*) from t where lower(s) = 'gamma'"), 1);
+}
+
+#[test]
+fn topk_plain_text_under_tiny_cache_and_reverse_dict_order() {
+    // Plain-text Top-K with tiny segment cache (forces the non-resident single-load path)
+    // and multiple flushes (reverse-ordered input).
+    let strs: Vec<String> = (0..120).rev().map(|i| format!("row_{i:04}")).collect();
+    let refs: Vec<&str> = strs.iter().map(|s| s.as_str()).collect();
+    let schema = Schema {
+        columns: vec![
+            ColumnDef { name: "d".into(), ty: ColumnType::Utf8, flags: flags::DICTIONARY | flags::CODES_U8 },
+            ColumnDef { name: "p".into(), ty: ColumnType::Utf8, flags: 0 },
+        ],
+    };
+    let pack = |xs: &[&str]| {
+        let mut offs = vec![0u32];
+        let mut bytes = Vec::new();
+        for s in xs {
+            bytes.extend_from_slice(s.as_bytes());
+            offs.push(bytes.len() as u32);
+        }
+        (offs, bytes)
+    };
+    let (doffs, dbytes) = pack(&refs);
+    let mut w = Writer::new(schema, vec![], 40, &[Some(DictData { offsets: doffs, bytes: dbytes }), None]);
+    for (g, part) in refs.chunks(40).enumerate() {
+        let codes: Vec<u8> = (0..part.len()).map(|i| (g * 40 + i) as u8).collect();
+        let (po, pb) = pack(part);
+        w.write_group(part.len() as u32, &[
+            ColumnChunk { data: SegmentData::Codes8(&codes), validity: None, null_count: 0 },
+            ColumnChunk { data: SegmentData::Utf8 { offsets: &po, bytes: &pb }, validity: None, null_count: 0 },
+        ]);
+    }
+    let img = w.finish();
+    // Positional ReadAt wrapper with tiny cache budget (forces non-resident fallback)
+    struct SliceAt(Vec<u8>);
+    impl facetful_engine::format::read::ReadAt for SliceAt {
+        fn len(&self) -> u64 { self.0.len() as u64 }
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), facetful_engine::format::FormatError> {
+            let s = off as usize;
+            buf.copy_from_slice(&self.0[s..s + buf.len()]);
+            Ok(())
+        }
+    }
+    let mut t = Table::open(SliceAt(img)).unwrap();
+    t.set_cache_budget(16);
+    let run_s = |t: &mut Table<SliceAt>, sql: &str| -> Vec<String> {
+        let mut r = run_query(t, sql).unwrap();
+        r.ensure_rows();
+        r.rows.iter().map(|row| match &row[0] { Val::Text(s) => s.to_string(), v => panic!("{v:?}") }).collect()
+    };
+    assert_eq!(run_s(&mut t, "select p from t order by p asc limit 5"), vec!["row_0000", "row_0001", "row_0002", "row_0003", "row_0004"]);
+    assert_eq!(run_s(&mut t, "select p from t order by p desc limit 3"), vec!["row_0119", "row_0118", "row_0117"]);
+    assert_eq!(run_s(&mut t, "select d from t order by d asc limit 5"), vec!["row_0000", "row_0001", "row_0002", "row_0003", "row_0004"]);
+    assert_eq!(run_s(&mut t, "select d from t order by d desc limit 3"), vec!["row_0119", "row_0118", "row_0117"]);
+}

@@ -93,12 +93,12 @@ pub(super) fn temporal_fn(name: &str, aty: Ty, args: &[Val]) -> Val {
 }
 
 /// scalar function on materialized values — cold path + grouped-context eval
-pub(super) fn scalar_fn(name: &str, mut args: Vec<Val>) -> Val {
+pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
     match name {
         "isnull" => Val::Bool(args[0].is_null()),
-        "coalesce" | "ifnull" => args.into_iter().find(|v| !v.is_null()).unwrap_or(Val::Null),
+        "coalesce" | "ifnull" => args.iter().find(|v| !v.is_null()).cloned().unwrap_or(Val::Null),
         "nullif" => {
-            if args[0] == args[1] { Val::Null } else { args.swap_remove(0) }
+            if args[0] == args[1] { Val::Null } else { args[0].clone() }
         }
         "trim" | "ltrim" | "rtrim" => match (&args[0], args.get(1)) {
             (Val::Text(s), sel) => {
@@ -158,12 +158,12 @@ pub(super) fn scalar_fn(name: &str, mut args: Vec<Val>) -> Val {
             if r.is_nan() { Val::Null } else { Val::Float(r) }
         }
         "in" => {
-            let needle = args.remove(0);
+            let needle = &args[0];
             if needle.is_null() {
                 return Val::Null;
             }
             let mut saw_null = false;
-            for v in &args {
+            for v in &args[1..] {
                 match needle.eq_sql(v) {
                     Some(true) => return Val::Bool(true),
                     None => saw_null = true,
@@ -204,7 +204,7 @@ pub(super) fn scalar_fn(name: &str, mut args: Vec<Val>) -> Val {
         }
         "concat" => {
             let mut out = String::new();
-            for v in &args {
+            for v in args {
                 match v {
                     Val::Null => return Val::Null,
                     Val::Text(s) => out.push_str(s),

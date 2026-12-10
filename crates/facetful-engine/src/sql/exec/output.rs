@@ -156,28 +156,27 @@ pub(super) fn sel_srcs_for_group(
 
 /// Run `f` over one group's plain-text column as `(offset(k), blob, validity)`:
 /// borrowed from the resident image segments when they are, else from a lane
-/// loaded for the purpose (tiny positional-cache budgets).
-fn with_texts<S: ReadAt, R>(
+/// loaded for the purpose (tiny positional-cache budgets). Non-generic in `f`
+/// so every caller shares one copy in wasm.
+#[cfg_attr(feature = "small", optimize(size))]
+pub(super) fn with_texts<S: ReadAt>(
     table: &mut Table<S>,
     g: usize,
     col: usize,
     rows: usize,
-    f: impl FnOnce(&dyn Fn(usize) -> u32, &[u8], Option<&[u8]>) -> R,
-) -> Result<R, FormatError> {
-    let mut f = Some(f);
+    f: &mut dyn FnMut(&dyn Fn(usize) -> u32, &[u8], Option<&[u8]>),
+) -> Result<(), FormatError> {
     let got = table.with_text_segments(g, col, |offs, blob, valid| {
         let at = |k: usize| u32::from_le_bytes(offs[k * 4..k * 4 + 4].try_into().unwrap());
-        (f.take().unwrap())(&at, blob, valid)
+        f(&at, blob, valid);
     })?;
-    match got {
-        Some(r) => Ok(r),
-        None => {
-            let (offs, blob) = table.texts_raw(g, col, rows)?;
-            let valid = table.validity(g, col)?;
-            let at = |k: usize| offs[k];
-            Ok((f.take().unwrap())(&at, &blob, valid.as_deref()))
-        }
+    if got.is_none() {
+        let (offs, blob) = table.texts_raw(g, col, rows)?;
+        let valid = table.validity(g, col)?;
+        let at = |k: usize| offs[k];
+        f(&at, &blob, valid.as_deref());
     }
+    Ok(())
 }
 
 /// A plain-text column for `refs`, gathered straight off the image: one pass
@@ -201,7 +200,7 @@ pub(super) fn gather_segments<S: ReadAt>(
             continue;
         }
         let rows = idxs.iter().map(|&i| refs[i as usize].1 as usize + 1).max().unwrap();
-        with_texts(table, groups[gs], col, rows, |at, _blob, v| {
+        with_texts(table, groups[gs], col, rows, &mut |at, _blob, v| {
             for &i in idxs {
                 let (i, r) = (i as usize, refs[i as usize].1 as usize);
                 if v.is_some_and(|v| v[r / 8] >> (r % 8) & 1 == 0) {
@@ -221,7 +220,7 @@ pub(super) fn gather_segments<S: ReadAt>(
             continue;
         }
         let rows = idxs.iter().map(|&i| refs[i as usize].1 as usize + 1).max().unwrap();
-        with_texts(table, groups[gs], col, rows, |at, blob, _v| {
+        with_texts(table, groups[gs], col, rows, &mut |at, blob, _v| {
             for &i in idxs {
                 let (i, r) = (i as usize, refs[i as usize].1 as usize);
                 let (o, e) = (offsets[i] as usize, offsets[i + 1] as usize);
@@ -332,17 +331,66 @@ pub(super) fn substitute_grouped(
     }
 }
 
-/// Order-preserving (validity, bits) key for one numeric ORDER BY lane value,
-/// so sorting is an integer compare. Validity first so NULLs sort first
-/// ascending (and last after a DESC flip), matching `cmp_sql`.
-pub(super) fn encode_order(vv: &VV, i: usize, ty: Ty, desc: bool) -> (u8, u64) {
+/// Lexicographic rank of each dictionary entry (`0..dict.len()`) and the
+/// sorted code permutation. Equal strings receive equal ranks.
+#[cfg_attr(feature = "small", optimize(size))]
+pub(super) fn dict_rank_perm(dict: &[VStr]) -> (Vec<u32>, Vec<u32>) {
+    let mut perm: Vec<u32> = (0..dict.len() as u32).collect();
+    crate::format::sort::sort_u32_by(&mut perm, &mut |a, b| dict[a as usize].cmp(&dict[b as usize]));
+    let mut rank = vec![0u32; dict.len()];
+    let mut cur = 0u32;
+    for (pos, &code) in perm.iter().enumerate() {
+        if pos > 0 && dict[code as usize] != dict[perm[pos - 1] as usize] {
+            cur = pos as u32;
+        }
+        rank[code as usize] = cur;
+    }
+    (rank, perm)
+}
+
+/// Lexicographic rank of each dictionary entry (`0..dict.len()`), so sorting
+/// by a dictionary column packs into the integer sort path.
+#[cfg_attr(feature = "small", optimize(size))]
+pub(super) fn dict_ranks(dict: &[VStr]) -> Vec<u32> {
+    dict_rank_perm(dict).0
+}
+
+#[inline]
+pub(super) fn encode_f64_bits(x: f64) -> u64 {
+    let b = x.to_bits();
+    if b >> 63 == 1 { !b } else { b | (1u64 << 63) }
+}
+
+#[inline]
+pub(super) fn encode_i64_bits(x: i64) -> u64 {
+    (x as u64) ^ (1u64 << 63)
+}
+
+#[inline]
+pub(super) fn encode_order_val(v: &Val, ty: Ty, desc: bool) -> (u8, u64) {
+    let (ok, k) = match (v, ty) {
+        (Val::Null, _) => (0u8, 0u64),
+        (Val::Float(f), _) => (1, encode_f64_bits(*f)),
+        (Val::Int(i), Ty::Float) => (1, encode_f64_bits(*i as f64)),
+        (Val::Int(i), _) => (1, encode_i64_bits(*i)),
+        _ => (0, 0),
+    };
+    if desc { (1 - ok, !k) } else { (ok, k) }
+}
+
+/// Order-preserving (validity, bits) key for one numeric or ranked-dict ORDER
+/// BY lane value, so sorting is an integer compare. Validity first so NULLs
+/// sort first ascending (and last after a DESC flip), matching `cmp_sql`.
+pub(super) fn encode_order(vv: &VV, i: usize, ty: Ty, desc: bool, rank: Option<&[u32]>) -> (u8, u64) {
     let (v, k) = if !vv.is_valid(i) {
         (0u8, 0u64)
+    } else if let (Some(rk), Data::Codes { codes, dict }) = (rank, &vv.data) {
+        let c = codes[i] as usize;
+        if c < dict.len() { (1, rk[c] as u64) } else { (0, 0) }
     } else if ty == Ty::Float {
-        let b = vv.f64_at(i).to_bits();
-        (1, if b >> 63 == 1 { !b } else { b | (1u64 << 63) })
+        (1, encode_f64_bits(vv.f64_at(i)))
     } else {
-        (1, (vv.i64_at(i) as u64) ^ (1u64 << 63))
+        (1, encode_i64_bits(vv.i64_at(i)))
     };
     if desc { (1 - v, !k) } else { (v, k) }
 }

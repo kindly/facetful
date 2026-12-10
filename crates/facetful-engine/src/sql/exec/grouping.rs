@@ -419,8 +419,8 @@ pub(super) fn composite_of(fast: &[FastDim<'_>], i: usize) -> u64 {
 }
 
 /// Group-table key lanes for packed codes: peel each group's mixed-radix
-/// code (last dimension first) into a dictionary code lane or an int lane,
-/// with the null lane as invalid. No string is touched.
+/// code directly into dictionary code lanes or int lanes, with the null lane
+/// as invalid. No string is touched, and no intermediate `Vec<Vec<usize>>`.
 pub(super) fn packed_key_lanes(
     codes: &[u64],
     cols: &[usize],
@@ -429,34 +429,40 @@ pub(super) fn packed_key_lanes(
     dicts: &super::ColMap<Rc<Vec<VStr>>>,
 ) -> Vec<(GroupCol, Option<Rc<Vec<u8>>>)> {
     let (nd, n) = (cols.len(), codes.len());
-    let mut per_dim: Vec<Vec<usize>> = vec![vec![0; n]; nd];
+    enum OutBuf {
+        Dict(Vec<u16>),
+        Int { v: Vec<i64>, min: i64 },
+    }
+    let mut bufs: Vec<OutBuf> = dims
+        .iter()
+        .map(|d| match *d {
+            DirectDim::Dict => OutBuf::Dict(vec![0u16; n]),
+            DirectDim::Int { min } => OutBuf::Int { v: vec![0i64; n], min },
+        })
+        .collect();
+    let mut valids: Vec<Vec<u8>> = (0..nd).map(|_| vec![0u8; n.div_ceil(8)]).collect();
     for (g, &code) in codes.iter().enumerate() {
         let mut code = code;
         for k in (0..nd).rev() {
             let card = cards[k] as u64;
-            per_dim[k][g] = (code % card) as usize;
+            let c = code % card;
             code /= card;
+            if c != card - 1 {
+                valids[k][g / 8] |= 1 << (g % 8);
+            }
+            match &mut bufs[k] {
+                OutBuf::Dict(v) => v[g] = c as u16,
+                OutBuf::Int { v, min } => v[g] = *min + c as i64,
+            }
         }
     }
-    per_dim
-        .into_iter()
+    bufs.into_iter()
+        .zip(valids)
         .enumerate()
-        .map(|(k, dim_codes)| {
-            let null_lane = cards[k] - 1;
-            let mut valid = vec![0u8; n.div_ceil(8)];
-            for (g, &c) in dim_codes.iter().enumerate() {
-                if c != null_lane {
-                    valid[g / 8] |= 1 << (g % 8);
-                }
-            }
-            let col = match dims[k] {
-                DirectDim::Dict => GroupCol::Dict {
-                    codes: Rc::new(dim_codes.iter().map(|&c| c as u16).collect()),
-                    dict: dicts[&cols[k]].clone(),
-                },
-                DirectDim::Int { min } => {
-                    GroupCol::I64(Rc::new(dim_codes.iter().map(|&c| min + c as i64).collect()))
-                }
+        .map(|(k, (buf, valid))| {
+            let col = match buf {
+                OutBuf::Dict(v) => GroupCol::Dict { codes: Rc::new(v), dict: dicts[&cols[k]].clone() },
+                OutBuf::Int { v, .. } => GroupCol::I64(Rc::new(v)),
             };
             (col, Some(Rc::new(valid)))
         })

@@ -191,7 +191,7 @@ impl AggAcc {
                     if let RowsSrc::Mask { keep, n } = src {
                         c[0] += match keep {
                             None => n as i64,
-                            Some(k) => k.iter().filter(|&&b| b != 0).count() as i64,
+                            Some(k) => k.iter().map(|&b| b as u64).sum::<u64>() as i64,
                         };
                         return;
                     }
@@ -437,10 +437,9 @@ impl AggAcc {
     }
 
     /// The finished values of all `n` groups as one typed lane — this
-    /// aggregate's column in the group table. Direct per variant, no `Val`
-    /// per group (a `dyn` producer here measured −15% on a 183K-group query
-    /// in wasm); the rare aggregates go through `finish`.
-    pub(super) fn finish_lane(&self, n: usize, ty: Ty) -> VV {
+    /// aggregate's column in the group table. Consumes `self` to move
+    /// accumulator buffers directly without cloning.
+    pub(super) fn finish_lane(self, n: usize, ty: Ty) -> VV {
         fn bools(b: &[bool], n: usize) -> Option<Rc<Vec<u8>>> {
             let mut v = vec![0u8; n.div_ceil(8)];
             for (i, &ok) in b[..n].iter().enumerate() {
@@ -450,33 +449,50 @@ impl AggAcc {
             }
             Some(Rc::new(v))
         }
-        let ints = |v: Vec<i64>| VV { data: Data::I64(Rc::new(v)), valid: None };
+        let ints = |mut v: Vec<i64>| {
+            v.truncate(n);
+            VV { data: Data::I64(Rc::new(v)), valid: None }
+        };
         match self {
-            AggAcc::Count(c) => ints(c[..n].to_vec()),
+            AggAcc::Count(c) => ints(c),
             AggAcc::DistinctCodes { bits, .. } => {
                 ints(bits[..n].iter().map(|b| b.iter().map(|w| w.count_ones() as i64).sum()).collect())
             }
-            AggAcc::DistinctNum(d) => ints(d.counts[..n].to_vec()),
-            AggAcc::DistinctRuns { n: c, .. } => ints(c[..n].to_vec()),
+            AggAcc::DistinctNum(d) => ints(d.counts),
+            AggAcc::DistinctRuns { n: c, .. } => ints(c),
             AggAcc::DistinctStr { sets, .. } => ints(sets[..n].iter().map(|s| s.len() as i64).collect()),
-            AggAcc::SumI { v, any } => VV { data: Data::I64(Rc::new(v[..n].to_vec())), valid: bools(any, n) },
-            AggAcc::SumF { v, any } => VV { data: Data::F64(Rc::new(v[..n].to_vec())), valid: bools(any, n) },
-            AggAcc::Avg { sum, n: cnt } => {
-                let seen: Vec<bool> = cnt[..n].iter().map(|&c| c > 0).collect();
-                let v: Vec<f64> =
-                    (0..n).map(|g| if cnt[g] == 0 { 0.0 } else { sum[g] / cnt[g] as f64 }).collect();
-                VV { data: Data::F64(Rc::new(v)), valid: bools(&seen, n) }
+            AggAcc::SumI { mut v, any } => {
+                v.truncate(n);
+                VV { data: Data::I64(Rc::new(v)), valid: bools(&any, n) }
             }
-            AggAcc::MinMaxNum { v, seen, int, .. } => {
-                let valid = bools(seen, n);
-                if *int {
+            AggAcc::SumF { mut v, any } => {
+                v.truncate(n);
+                VV { data: Data::F64(Rc::new(v)), valid: bools(&any, n) }
+            }
+            AggAcc::Avg { mut sum, n: cnt } => {
+                let mut valid = vec![0u8; n.div_ceil(8)];
+                sum.truncate(n);
+                for g in 0..n {
+                    if cnt[g] == 0 {
+                        sum[g] = 0.0;
+                    } else {
+                        sum[g] /= cnt[g] as f64;
+                        valid[g / 8] |= 1 << (g % 8);
+                    }
+                }
+                VV { data: Data::F64(Rc::new(sum)), valid: Some(Rc::new(valid)) }
+            }
+            AggAcc::MinMaxNum { mut v, seen, int, .. } => {
+                let valid = bools(&seen, n);
+                if int {
                     VV { data: Data::I64(Rc::new(v[..n].iter().map(|&x| x as i64).collect())), valid }
                 } else {
-                    VV { data: Data::F64(Rc::new(v[..n].to_vec())), valid }
+                    v.truncate(n);
+                    VV { data: Data::F64(Rc::new(v)), valid }
                 }
             }
-            AggAcc::MinMaxStr { .. } | AggAcc::Median(_) | AggAcc::Stddev { .. } | AggAcc::GroupConcat { .. } => {
-                lanes_to_vv(n, ty, &|g| self.finish(g))
+            other @ (AggAcc::MinMaxStr { .. } | AggAcc::Median(_) | AggAcc::Stddev { .. } | AggAcc::GroupConcat { .. }) => {
+                lanes_to_vv(n, ty, &mut |g| other.finish(g))
             }
         }
     }

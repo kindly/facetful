@@ -165,6 +165,14 @@ const QUERIES: &[&str] = &[
     // group_concat: default and explicit separator, scan order matches
     "select country, group_concat(status) as gs, group_concat(fuel, '|') as gf from t \
      where id < 300 group by country order by country",
+    // computed numeric GROUP BY, bare float GROUP BY, CASE without ELSE, numeric IN, dict scalars, dict full sort
+    "select (id / 50000) * 50000 as bucket, count(*) as n, round(sum(capacity), 1) as mw from t group by (id / 50000) * 50000 order by bucket",
+    "select floor(capacity / 100) * 100 as b, count(*) as n from t group by floor(capacity / 100) * 100 order by b",
+    "select status, sum(case when fuel = 'fuel_0' then 1 else 0 end) as f0_n, round(sum(case when fuel = 'fuel_0' then capacity end), 1) as f0_mw from t group by status order by status",
+    "select count(*) as n from t where id in (0, 5, 10, 50, 100)",
+    "select count(*) as n from t where lower(status) = 'status_0' and length(country) > 9",
+    "select country, id from t where id < 500 order by country desc, id asc",
+    "select id, owner, capacity from t where capacity is not null order by capacity desc, owner asc limit 25",
 ];
 
 #[test]
@@ -297,6 +305,12 @@ const GENERATED: &[(&str, &[(&str, &str)])] = &[
     // a row page
     (r#"select rowid, * from gip where rowid = :p0"#, &[("p0", "'1234'")]),
     (r#"select rowid, * from gip where rowid in (:p0, :p1, :p2) order by rowid"#, &[("p0", "'7'"), ("p1", "'4000'"), ("p2", "'99999'")]),
+    // plain-text ORDER BY top-k, text tiebreak, BETWEEN (normal + inverted), computed decade
+    (r#"select "Plant / Project name", "Capacity (MW)" from gip order by "Plant / Project name" asc, rowid limit 20"#, &[]),
+    (r#"select "Plant / Project name", "Capacity (MW)" from gip where "Capacity (MW)" is not null order by "Capacity (MW)" desc, "Plant / Project name" asc limit 20"#, &[]),
+    (r#"select "Status", count(*) as n from gip where "Start year" between 2000 and 2020 group by "Status" order by "Status""#, &[]),
+    (r#"select count(*) as n from gip where "Start year" between 2020 and 2000"#, &[]),
+    (r#"select ("Start year" / 10) * 10 as decade, count(*) as n from gip group by ("Start year" / 10) * 10 order by decade"#, &[]),
 ];
 
 /// A deterministic GIP-like table: names with spaces and punctuation, text

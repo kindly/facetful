@@ -66,6 +66,20 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
     use BinOp::*;
     match op {
         And | Or => {
+            if let (Data::Bool(ax), None, Data::Bool(bx), None) = (&a.data, &a.valid, &b.data, &b.valid) {
+                let (ax, bx) = (&ax[..rows], &bx[..rows]);
+                let mut out = vec![0u8; rows];
+                if op == And {
+                    for i in 0..rows {
+                        out[i] = (ax[i] != 0 && bx[i] != 0) as u8;
+                    }
+                } else {
+                    for i in 0..rows {
+                        out[i] = (ax[i] != 0 || bx[i] != 0) as u8;
+                    }
+                }
+                return VV::all_valid(Data::Bool(Rc::new(out)));
+            }
             let mut out = vec![0u8; rows];
             let mut valid = vec![0u8; (rows + 7) / 8];
             for i in 0..rows {
@@ -93,20 +107,41 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
         Eq | Ne | Lt | Le | Gt | Ge => cmp_vec(op, a, b, rows),
         Add | Sub | Mul | Mod | Div => {
             let valid = valid_and(rows, &a, &b);
-            if ty == Ty::Int && op != Div && op != Mod {
-                let out: Vec<i64> = (0..rows)
-                    .map(|i| {
-                        let (x, y) = (a.i64_at(i), b.i64_at(i));
+            if ty == Ty::Int {
+                // Fast slice-vs-const int arithmetic: Add/Sub share one loop,
+                // and non-zero const Div/Mod skip the bitmap clone & y==0 check.
+                if let (Data::I64(xs), Data::Const(Val::Int(c))) = (&a.data, &b.data) {
+                    let c = *c;
+                    if !matches!(op, Div | Mod) || c != 0 {
+                        let xs = &xs[..rows];
+                        let mut out = vec![0i64; rows];
                         match op {
-                            Add => x.wrapping_add(y),
-                            Sub => x.wrapping_sub(y),
-                            Mul => x.wrapping_mul(y),
+                            Add | Sub => {
+                                let d = if op == Sub { c.wrapping_neg() } else { c };
+                                for i in 0..rows { out[i] = xs[i].wrapping_add(d); }
+                            }
+                            Mul => for i in 0..rows { out[i] = xs[i].wrapping_mul(c); },
+                            Div => for i in 0..rows { out[i] = xs[i].wrapping_div(c); },
+                            Mod => for i in 0..rows { out[i] = xs[i].wrapping_rem(c); },
                             _ => unreachable!(),
                         }
-                    })
-                    .collect();
-                VV { data: Data::I64(Rc::new(out)), valid }
-            } else if ty == Ty::Int {
+                        return VV { data: Data::I64(Rc::new(out)), valid };
+                    }
+                }
+                if op != Div && op != Mod {
+                    let out: Vec<i64> = (0..rows)
+                        .map(|i| {
+                            let (x, y) = (a.i64_at(i), b.i64_at(i));
+                            match op {
+                                Add => x.wrapping_add(y),
+                                Sub => x.wrapping_sub(y),
+                                Mul => x.wrapping_mul(y),
+                                _ => unreachable!(),
+                            }
+                        })
+                        .collect();
+                    return VV { data: Data::I64(Rc::new(out)), valid };
+                }
                 // SQLite: int/int truncates; /0 and %0 -> NULL
                 let mut v = to_bitmap(rows, &valid);
                 let out: Vec<i64> = (0..rows)
@@ -116,33 +151,57 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
                             v[i / 8] &= !(1 << (i % 8));
                             0
                         } else if op == Div {
-                            a.i64_at(i) / y
+                            a.i64_at(i).wrapping_div(y)
                         } else {
-                            a.i64_at(i) % y
+                            a.i64_at(i).wrapping_rem(y)
                         }
                     })
                     .collect();
                 VV { data: Data::I64(Rc::new(out)), valid: Some(Rc::new(v)) }
             } else {
+                if let (Data::F64(xs), Data::Const(cv)) = (&a.data, &b.data) {
+                    if let Some(c) = cv.as_f64() {
+                        if op != Mod && (op != Div || c != 0.0) {
+                            let xs = &xs[..rows];
+                            let mut out = vec![0f64; rows];
+                            match op {
+                                Add | Sub => {
+                                    let d = if op == Sub { -c } else { c };
+                                    for i in 0..rows { out[i] = xs[i] + d; }
+                                }
+                                Mul => for i in 0..rows { out[i] = xs[i] * c; },
+                                Div => for i in 0..rows { out[i] = xs[i] / c; },
+                                _ => unreachable!(),
+                            }
+                            return VV { data: Data::F64(Rc::new(out)), valid };
+                        }
+                    }
+                }
+                if op != Div && op != Mod {
+                    let out: Vec<f64> = (0..rows)
+                        .map(|i| {
+                            let (x, y) = (a.f64_at(i), b.f64_at(i));
+                            match op {
+                                Add => x + y,
+                                Sub => x - y,
+                                Mul => x * y,
+                                _ => unreachable!(),
+                            }
+                        })
+                        .collect();
+                    return VV { data: Data::F64(Rc::new(out)), valid };
+                }
                 let mut v = to_bitmap(rows, &valid);
                 let out: Vec<f64> = (0..rows)
                     .map(|i| {
                         let (x, y) = (a.f64_at(i), b.f64_at(i));
-                        match op {
-                            Add => x + y,
-                            Sub => x - y,
-                            Mul => x * y,
-                            Mod | Div => {
-                                if y == 0.0 {
-                                    v[i / 8] &= !(1 << (i % 8));
-                                    0.0
-                                } else if op == Div {
-                                    x / y
-                                } else {
-                                    x % y
-                                }
-                            }
-                            _ => unreachable!(),
+                        if y == 0.0 {
+                            v[i / 8] &= !(1 << (i % 8));
+                            0.0
+                        } else if op == Div {
+                            x / y
+                        } else {
+                            x % y
                         }
                     })
                     .collect();
@@ -557,6 +616,17 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             let x = eval_vec(&args[0], ctx);
             let lo = eval_vec(&args[1], ctx);
             let hi = eval_vec(&args[2], ctx);
+            if let (Data::F64(xs), Data::Const(lo_c), Data::Const(hi_c)) = (&x.data, &lo.data, &hi.data) {
+                if let (Some(lo_f), Some(hi_f)) = (lo_c.as_f64(), hi_c.as_f64()) {
+                    let mut out = vec![0u8; rows];
+                    for i in 0..rows {
+                        let v = xs[i];
+                        out[i] = (v.total_cmp(&lo_f) != core::cmp::Ordering::Less
+                            && v.total_cmp(&hi_f) != core::cmp::Ordering::Greater) as u8;
+                    }
+                    return VV { data: Data::Bool(Rc::new(out)), valid: x.valid.clone() };
+                }
+            }
             let ge = cmp_vec(BinOp::Ge, x.clone(), lo, rows);
             let le = cmp_vec(BinOp::Le, x, hi, rows);
             eval_binary_vec(BinOp::And, ge, le, Ty::Bool, rows)
@@ -578,6 +648,39 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                         .map(|s| lits.iter().any(|l| *l == s.as_str()) as u8)
                         .collect();
                     let out: Vec<u8> = codes.iter().map(|&c| table[c as usize]).collect();
+                    return VV { data: Data::Bool(Rc::new(out)), valid: needle.valid.clone() };
+                }
+            }
+            // numeric literal lists without NULLs: scan the typed slice directly
+            if let Data::I64(xs) = &needle.data {
+                let lits: Option<Vec<i64>> = args[1..]
+                    .iter()
+                    .map(|a| match a {
+                        Bound::Number(n, _) if n.fract() == 0.0 && n.abs() <= 9e15 => Some(*n as i64),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(lits) = lits {
+                    let mut out = vec![0u8; rows];
+                    for i in 0..rows {
+                        out[i] = lits.contains(&xs[i]) as u8;
+                    }
+                    return VV { data: Data::Bool(Rc::new(out)), valid: needle.valid.clone() };
+                }
+            }
+            if let Data::F64(xs) = &needle.data {
+                let lits: Option<Vec<f64>> = args[1..]
+                    .iter()
+                    .map(|a| match a {
+                        Bound::Number(n, _) => Some(*n),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(lits) = lits {
+                    let mut out = vec![0u8; rows];
+                    for i in 0..rows {
+                        out[i] = lits.iter().any(|l| xs[i].total_cmp(l).is_eq()) as u8;
+                    }
                     return VV { data: Data::Bool(Rc::new(out)), valid: needle.valid.clone() };
                 }
             }
@@ -718,33 +821,54 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             let items: Vec<VV> = std::iter::once(first)
                 .chain(args[1..].iter().map(|a| eval_vec(a, ctx)))
                 .collect();
-            lanes_to_vv(rows, ty, &|i| {
+            lanes_to_vv(rows, ty, &mut |i| {
                 items.iter().find(|v| v.is_valid(i)).map(|v| lane_val(v, i)).unwrap_or(Val::Null)
             })
         }
         "if" | "case" => {
             let items: Vec<VV> = args.iter().map(|a| eval_vec(a, ctx)).collect();
-            // numeric two-branch fast path: case when <cond> then <num> else <num> end
-            if matches!(ty, Ty::Int | Ty::Float) && items.len() == 3 {
-                let numeric = |v: &VV| {
+            // numeric 1-condition fast path: `case when c then t [else e] end`
+            if matches!(ty, Ty::Int | Ty::Float) && (items.len() == 2 || items.len() == 3) {
+                let numeric_or_null = |v: &VV| {
                     matches!(v.data, Data::F64(_) | Data::I64(_))
+                        || matches!(&v.data, Data::Const(Val::Null))
                         || matches!(&v.data, Data::Const(c) if c.as_f64().is_some())
                 };
-                if numeric(&items[1]) && numeric(&items[2]) {
-                    let (cond, then_v, else_v) = (&items[0], &items[1], &items[2]);
-                    let mut out = vec![0f64; rows];
-                    let mut valid = vec![0u8; (rows + 7) / 8];
-                    for i in 0..rows {
-                        let src = if cond.bool3_at(i) == Some(true) { then_v } else { else_v };
-                        if src.is_valid(i) {
-                            out[i] = src.f64_at(i);
-                            valid[i / 8] |= 1 << (i % 8);
+                let cond = &items[0];
+                let then_v = &items[1];
+                let else_null = VV::const_val(Val::Null);
+                let else_v = items.get(2).unwrap_or(&else_null);
+                if let Data::Bool(cb) = &cond.data {
+                    let cv = cond.valid.as_deref().map(|v| v.as_slice());
+                    // `case when c then const_i else const_i end` (conditional count):
+                    // all-valid I64 lane, no bitmap allocation or bit writes
+                    if let (Ty::Int, Data::Const(Val::Int(a)), Data::Const(Val::Int(b))) =
+                        (ty, &then_v.data, &else_v.data)
+                    {
+                        let (a, b) = (*a, *b);
+                        let mut out = vec![0i64; rows];
+                        for i in 0..rows {
+                            let c_true = cb[i] != 0 && cv.map_or(true, |v| v[i / 8] >> (i % 8) & 1 != 0);
+                            out[i] = if c_true { a } else { b };
                         }
+                        return VV::all_valid(Data::I64(Rc::new(out)));
                     }
-                    return VV { data: Data::F64(Rc::new(out)), valid: Some(Rc::new(valid)) };
+                    if numeric_or_null(then_v) && numeric_or_null(else_v) {
+                        let mut out = vec![0f64; rows];
+                        let mut valid = vec![0u8; (rows + 7) / 8];
+                        for i in 0..rows {
+                            let c_true = cb[i] != 0 && cv.map_or(true, |v| v[i / 8] >> (i % 8) & 1 != 0);
+                            let src = if c_true { then_v } else { else_v };
+                            if src.is_valid(i) {
+                                out[i] = src.f64_at(i);
+                                valid[i / 8] |= 1 << (i % 8);
+                            }
+                        }
+                        return VV { data: Data::F64(Rc::new(out)), valid: Some(Rc::new(valid)) };
+                    }
                 }
             }
-            lanes_to_vv(rows, ty, &|i| {
+            lanes_to_vv(rows, ty, &mut |i| {
                 let mut k = 0;
                 while k + 1 < items.len() {
                     if items[k].bool3_at(i) == Some(true) {
@@ -758,6 +882,40 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                     Val::Null
                 }
             })
+        }
+        "floor" | "ceil" | "abs" | "round" if args.len() == 1 => {
+            let a = eval_vec(&args[0], ctx);
+            match (&a.data, name) {
+                (Data::F64(xs), _) => {
+                    let f: fn(f64) -> f64 = match name {
+                        "floor" => f64::floor,
+                        "ceil" => f64::ceil,
+                        "abs" => f64::abs,
+                        _ => f64::round,
+                    };
+                    let mut out = vec![0f64; rows];
+                    for i in 0..rows {
+                        out[i] = f(xs[i]);
+                    }
+                    VV { data: Data::F64(Rc::new(out)), valid: a.valid }
+                }
+                (Data::I64(_), "floor" | "ceil") => a,
+                (Data::I64(xs), "abs") => {
+                    let mut out = vec![0i64; rows];
+                    for i in 0..rows {
+                        out[i] = xs[i].abs();
+                    }
+                    VV { data: Data::I64(Rc::new(out)), valid: a.valid }
+                }
+                _ => {
+                    let mut s = Vec::with_capacity(1);
+                    lanes_to_vv(rows, ty, &mut |i| {
+                        s.clear();
+                        s.push(lane_val(&a, i));
+                        scalar_fn(name, &s)
+                    })
+                }
+            }
         }
         "substr" => {
             let a = eval_vec(&args[0], ctx);
@@ -790,8 +948,13 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             }
             let items: Vec<VV> =
                 std::iter::once(a).chain(args[1..].iter().map(|e| eval_vec(e, ctx))).collect();
-            lanes_to_vv(rows, ty, &|i| {
-                scalar_fn(name, items.iter().map(|v| lane_val(v, i)).collect())
+            let mut s = Vec::with_capacity(items.len());
+            lanes_to_vv(rows, ty, &mut |i| {
+                s.clear();
+                for v in &items {
+                    s.push(lane_val(v, i));
+                }
+                scalar_fn(name, &s)
             })
         }
         "int" | "float" => {
@@ -914,9 +1077,11 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 Data::I64(_) if want_int => a,
                 Data::F64(_) if !want_int => a,
                 _ => {
-                    let items = vec![a];
-                    lanes_to_vv(rows, ty, &|i| {
-                        scalar_fn(name, items.iter().map(|v| lane_val(v, i)).collect())
+                    let mut s = Vec::with_capacity(1);
+                    lanes_to_vv(rows, ty, &mut |i| {
+                        s.clear();
+                        s.push(lane_val(&a, i));
+                        scalar_fn(name, &s)
                     })
                 }
             }
@@ -924,20 +1089,123 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
         _ if TEMPORAL_FNS.contains(&name) => {
             let aty = args[temporal_arg_index(name)].ty();
             let items: Vec<VV> = args.iter().map(|a| eval_vec(a, ctx)).collect();
-            lanes_to_vv(rows, ty, &|i| {
-                let vals: Vec<Val> = items.iter().map(|v| lane_val(v, i)).collect();
-                temporal_fn(name, aty, &vals)
+            let mut s = Vec::with_capacity(items.len());
+            lanes_to_vv(rows, ty, &mut |i| {
+                s.clear();
+                for v in &items {
+                    s.push(lane_val(v, i));
+                }
+                temporal_fn(name, aty, &s)
             })
         }
         // remaining scalars through lanes (cold path)
         _ => {
             let items: Vec<VV> = args.iter().map(|a| eval_vec(a, ctx)).collect();
-            lanes_to_vv(rows, ty, &|i| {
-                let vals: Vec<Val> = items.iter().map(|v| lane_val(v, i)).collect();
-                scalar_fn(name, vals)
+            // Dictionary fast path: one dict arg + constant other args, only
+            // when the dictionary is no larger than the current batch (avoids
+            // scanning a large dict for tiny tail groups or gathered pages).
+            let dict_arg = items.iter().position(|v| matches!(v.data, Data::Codes { .. }));
+            if let Some(d) = dict_arg.filter(|&d| {
+                matches!(&items[d].data, Data::Codes { dict, .. } if dict.len() <= rows)
+                    && items.iter().enumerate().all(|(i, v)| i == d || matches!(v.data, Data::Const(_)))
+            }) {
+                return eval_dict_scalar(name, &items, d, ty, rows);
+            }
+            let mut s = Vec::with_capacity(items.len());
+            lanes_to_vv(rows, ty, &mut |i| {
+                s.clear();
+                for v in &items {
+                    s.push(lane_val(v, i));
+                }
+                scalar_fn(name, &s)
             })
         }
     }
+}
+
+#[inline(never)]
+#[cfg_attr(feature = "small", optimize(size))]
+fn eval_dict_scalar(name: &str, items: &[VV], d: usize, ty: Ty, rows: usize) -> VV {
+    let Data::Codes { codes, dict } = &items[d].data else { unreachable!() };
+    let dlen = dict.len();
+    let mut scratch: Vec<Val> = items
+        .iter()
+        .map(|v| match &v.data {
+            Data::Const(c) => c.clone(),
+            _ => Val::Null,
+        })
+        .collect();
+    let mut table: Vec<Val> = Vec::with_capacity(dlen);
+    for entry in dict.iter() {
+        scratch[d] = Val::Text(entry.clone());
+        table.push(scalar_fn(name, &scratch));
+    }
+    if ty == Ty::Text {
+        // Deduplicate results into a unique dictionary so downstream
+        // =/IN/LIKE/GROUP BY stay on dictionary fast paths.
+        let mut perm: Vec<u32> = (0..dlen as u32)
+            .filter(|&c| matches!(table[c as usize], Val::Text(_)))
+            .collect();
+        crate::format::sort::sort_u32_by(&mut perm, &mut |a, b| {
+            let (Val::Text(sa), Val::Text(sb)) = (&table[a as usize], &table[b as usize]) else {
+                unreachable!()
+            };
+            sa.cmp(sb)
+        });
+        let mut unique: Vec<VStr> = Vec::with_capacity(perm.len());
+        let mut remap = vec![u32::MAX; dlen];
+        for &c in &perm {
+            let Val::Text(s) = &table[c as usize] else { unreachable!() };
+            let id = match unique.last() {
+                Some(prev) if prev == s => (unique.len() - 1) as u32,
+                _ => {
+                    unique.push(s.clone());
+                    (unique.len() - 1) as u32
+                }
+            };
+            remap[c as usize] = id;
+        }
+        if unique.len() == dlen {
+            let direct_dict: Vec<VStr> = table
+                .into_iter()
+                .map(|v| match v {
+                    Val::Text(s) => s,
+                    _ => unreachable!(),
+                })
+                .collect();
+            return VV {
+                data: Data::Codes { codes: codes.clone(), dict: Rc::new(direct_dict) },
+                valid: items[d].valid.clone(),
+            };
+        }
+        let mut out_codes = vec![0u16; rows];
+        let mut valid = vec![0u8; rows.div_ceil(8)];
+        let mut any_null = false;
+        let dv = items[d].valid.as_deref().map(|v| v.as_slice());
+        for i in 0..rows {
+            let c = codes[i] as usize;
+            let ok = dv.map_or(true, |v| v[i / 8] >> (i % 8) & 1 != 0) && c < dlen;
+            if ok && remap[c] != u32::MAX {
+                out_codes[i] = remap[c] as u16;
+                valid[i / 8] |= 1 << (i % 8);
+            } else {
+                any_null = true;
+            }
+        }
+        return VV {
+            data: Data::Codes { codes: Rc::new(out_codes), dict: Rc::new(unique) },
+            valid: any_null.then(|| Rc::new(valid)),
+        };
+    }
+    let dv = items[d].valid.as_deref().map(|v| v.as_slice());
+    lanes_to_vv(rows, ty, &mut |i| {
+        let c = codes[i] as usize;
+        if dv.map_or(true, |v| v[i / 8] >> (i % 8) & 1 != 0) && c < dlen {
+            table[c].clone()
+        } else {
+            Val::Null
+        }
+    })
 }
 
 /// A user-defined function over whole lanes (crate::udf). Arguments are
@@ -953,7 +1221,7 @@ fn udf_call_vec(id: u32, strict: bool, args: &[Bound], ty: Ty, ctx: &GroupCtx) -
     // strict + a NULL literal: every row is NULL, the host is never called (a
     // literal carries no validity bitmap, so the null_any mask below misses it)
     if strict && items.iter().any(|v| matches!(v.data, Data::Const(Val::Null))) {
-        return lanes_to_vv(rows, ty, &|_| Val::Null);
+        return lanes_to_vv(rows, ty, &mut |_| Val::Null);
     }
     // the dictionary path
     let dict_arg = items.iter().position(|v| matches!(v.data, Data::Codes { .. }));
@@ -1160,8 +1428,8 @@ pub(super) fn lane_val(v: &VV, i: usize) -> Val {
 }
 
 /// Build a typed vector from a per-lane Val producer (cold-op path).
-/// `dyn`: every `impl Fn` caller was its own copy of the four typed loops.
-pub(super) fn lanes_to_vv(rows: usize, ty: Ty, f: &dyn Fn(usize) -> Val) -> VV {
+/// `dyn`: every `impl FnMut` caller was its own copy of the four typed loops.
+pub(super) fn lanes_to_vv(rows: usize, ty: Ty, f: &mut dyn FnMut(usize) -> Val) -> VV {
     let mut valid = vec![0u8; (rows + 7) / 8];
     match ty {
         Ty::Int | Ty::Date | Ty::Timestamp => {

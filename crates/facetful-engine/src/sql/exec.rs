@@ -390,8 +390,11 @@ struct Shared<'q> {
     /// columns the projection, grouping and ordering read (the filter's own
     /// columns load only when a conjunct misses the mask cache)
     proj_needed: Vec<usize>,
-    /// just the ORDER BY columns — all a top-k scan needs
+    /// just the ORDER BY columns — all a rowset sort needs
     ord_needed: Vec<usize>,
+    /// ORDER BY columns excluding direct plain-text columns (TopK reads those
+    /// straight off resident segments)
+    topk_ord_needed: Vec<usize>,
     sel_tys: Vec<Ty>,
     ord_tys: Vec<Ty>,
     scanned_groups: usize,
@@ -399,6 +402,10 @@ struct Shared<'q> {
     /// as-is — gathered off the resident image segments at finish, never
     /// copied into a lane (the copy doubled the memory of every text result)
     direct_text: Vec<Option<usize>>,
+    /// per ORDER BY item: the plain-text column it is (non-aggregate), so TopK
+    /// reads raw bytes straight off the resident segments without copying the
+    /// blob or materializing Strings for rejected rows
+    direct_text_ord: Vec<Option<usize>>,
 }
 
 impl<'q> Shared<'q> {
@@ -421,6 +428,17 @@ impl<'q> Shared<'q> {
                 _ => None,
             })
             .collect();
+        let direct_text_ord: Vec<Option<usize>> = q
+            .order_by
+            .iter()
+            .map(|(e, _)| match e {
+                Bound::Column { index, ty: Ty::Text } if !q.is_aggregate => {
+                    let def = &table.catalog().schema.columns[*index];
+                    (def.ty == ColumnType::Utf8 && !def.is_dict()).then_some(*index)
+                }
+                _ => None,
+            })
+            .collect();
         // lanes: every select expression except the direct text columns
         let sel: Vec<&Bound> = q
             .select
@@ -430,24 +448,36 @@ impl<'q> Shared<'q> {
             .map(|(s, _)| &s.expr)
             .collect();
         let ord: Vec<&Bound> = q.order_by.iter().map(|(e, _)| e).collect();
+        let ord_non_text: Vec<&Bound> = q
+            .order_by
+            .iter()
+            .zip(&direct_text_ord)
+            .filter(|(_, d)| d.is_none())
+            .map(|((e, _), _)| e)
+            .collect();
         let grp: Vec<&Bound> = q.group_by.iter().collect();
         let proj_needed = cols_of(&[sel.as_slice(), grp.as_slice(), ord.as_slice()].concat());
         let ord_needed = cols_of(&ord);
+        let topk_ord_needed = cols_of(&ord_non_text);
         // a search_rank() over the index's columns reads plain columns from
         // the row lists, not the column (top-k only: there every row group
         // is evaluated whole, so it lines up with the index)
         #[cfg(feature = "search")]
-        let ord_needed = match table.search_index() {
+        let filter_search_plain = |cols: Vec<usize>| match table.search_index() {
             Some(idx) => {
                 let mut other = Vec::new();
                 let mut ranked = Vec::new();
                 for e in &ord {
                     collect_ranked(e, &idx.cols, &mut ranked, &mut other);
                 }
-                ord_needed.into_iter().filter(|c| other.contains(c) || !(ranked.contains(c) && idx.plain.contains(c))).collect()
+                cols.into_iter().filter(|c| other.contains(c) || !(ranked.contains(c) && idx.plain.contains(c))).collect()
             }
-            None => ord_needed,
+            None => cols,
         };
+        #[cfg(feature = "search")]
+        let ord_needed = filter_search_plain(ord_needed);
+        #[cfg(feature = "search")]
+        let topk_ord_needed = filter_search_plain(topk_ord_needed);
         let mut needed = proj_needed.clone();
         if let Some(f) = &q.filter {
             collect_columns(f, &mut needed);
@@ -467,10 +497,12 @@ impl<'q> Shared<'q> {
             conjuncts: conjuncts_of(table, q.filter.as_ref()),
             proj_needed,
             ord_needed,
+            topk_ord_needed,
             sel_tys: q.select.iter().map(|s| s.expr.ty()).collect(),
             ord_tys: q.order_by.iter().map(|(e, _)| e.ty()).collect(),
             scanned_groups: 0,
             direct_text,
+            direct_text_ord,
         })
     }
 
@@ -554,7 +586,7 @@ impl Strategy {
     /// rows to evaluate.
     fn load_plan<'s>(&self, sh: &'s Shared, keep: Option<&[u8]>, rows: usize) -> (&'s [usize], usize, usize) {
         match self {
-            Strategy::TopK(_) => (&sh.ord_needed, usize::MAX, rows),
+            Strategy::TopK(_) => (&sh.topk_ord_needed, usize::MAX, rows),
             Strategy::Plain(p) => {
                 let depth = p.depth(keep, rows);
                 (&sh.proj_needed, depth, depth)
@@ -563,14 +595,21 @@ impl Strategy {
         }
     }
 
-    fn scan_group(&mut self, sh: &Shared, g: usize, ctx: &GroupCtx, keep: Option<&[u8]>) -> Flow {
+    fn scan_group<S: ReadAt>(
+        &mut self,
+        table: &mut Table<S>,
+        sh: &Shared,
+        g: usize,
+        ctx: &GroupCtx,
+        keep: Option<&[u8]>,
+    ) -> Result<Flow, FormatError> {
         match self {
             Strategy::Aggregate(a) => a.scan_group(sh, ctx, keep),
-            Strategy::TopK(t) => t.scan_group(sh, g, ctx, keep),
+            Strategy::TopK(t) => t.scan_group(table, sh, g, ctx, keep)?,
             Strategy::FullSort(f) => f.scan_group(sh, g, ctx, keep),
-            Strategy::Plain(p) => return p.scan_group(sh, g, ctx, keep),
+            Strategy::Plain(p) => return Ok(p.scan_group(sh, g, ctx, keep)),
         }
-        Flow::Continue
+        Ok(Flow::Continue)
     }
 
     fn finish<S: ReadAt>(self, table: &mut Table<S>, sh: &Shared) -> Result<QueryResult, FormatError> {
@@ -645,7 +684,7 @@ pub fn execute<S: ReadAt>(
         // the context's rows are this group's from its first: search()
         // and search_rank() read the index's row lists for them
         let ctx = GroupCtx { cols, rows: eval_rows, search: sh.search.in_group(g, keep.as_deref()) };
-        let flow = strategy.scan_group(&sh, g, &ctx, keep.as_deref());
+        let flow = strategy.scan_group(table, &sh, g, &ctx, keep.as_deref())?;
         if let Flow::Stop = flow {
             break;
         }

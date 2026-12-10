@@ -12,7 +12,9 @@ enum Grouping {
     Packed { plan: PackedGroups, codes: Vec<u64> },
     /// plain-text keys hashed off the blob into an arena
     Text(TextGroups),
-    /// expression keys: materialized tuples
+    /// single numeric/bool expression (or float/wide-int column): hashed via GroupMap
+    ScalarNum { map: GroupMap, null_gid: Option<u32>, vals: Vec<u64>, is_null: Vec<bool>, ty: Ty },
+    /// multi-key or text expression keys: materialized tuples
     Expr { map: HashMap<Vec<Val>, usize>, keys: Vec<Vec<Val>> },
 }
 
@@ -55,6 +57,16 @@ impl Aggregate {
             Grouping::Packed { plan, codes: Vec::new() }
         } else if let Some(tg) = text_plan(table, &q.group_by) {
             Grouping::Text(tg)
+        } else if q.group_by.len() == 1
+            && matches!(q.group_by[0].ty(), Ty::Int | Ty::Float | Ty::Date | Ty::Timestamp | Ty::Bool)
+        {
+            Grouping::ScalarNum {
+                map: GroupMap::new(),
+                null_gid: None,
+                vals: Vec::new(),
+                is_null: Vec::new(),
+                ty: q.group_by[0].ty(),
+            }
         } else {
             Grouping::Expr { map: HashMap::default(), keys: Vec::new() }
         };
@@ -131,12 +143,7 @@ impl Aggregate {
                     a.grow(*n_groups);
                 }
                 if count_only {
-                    for a in accs.iter_mut() {
-                        let AggAcc::Count(c) = a else { unreachable!("count_only") };
-                        for (g, &n) in local_counts.iter().enumerate() {
-                            c[g] += n;
-                        }
-                    }
+                    merge_counts(accs, &local_counts);
                     return; // this group's aggregates are done
                 }
                 Some(gids)
@@ -168,7 +175,8 @@ impl Aggregate {
                     })
                     .collect();
                 let mut texts: Vec<Option<&[u8]>> = vec![None; tlanes.len()];
-                let mut gids = vec![u32::MAX; rows];
+                let mut gids = if count_only { Vec::new() } else { vec![u32::MAX; rows] };
+                let mut local_counts: Vec<i64> = if count_only { vec![0; *n_groups] } else { Vec::new() };
                 for i in 0..rows {
                     if !kept(i) {
                         continue;
@@ -185,30 +193,125 @@ impl Aggregate {
                     let gid = tg.get_or_insert(hash, composite, &texts, *n_groups as u32);
                     if gid as usize == *n_groups {
                         *n_groups += 1;
+                        if count_only {
+                            local_counts.push(0);
+                        }
                     }
-                    gids[i] = gid;
+                    if count_only {
+                        local_counts[gid as usize] += 1;
+                    } else {
+                        gids[i] = gid;
+                    }
                 }
                 for a in accs.iter_mut() {
                     a.grow(*n_groups);
+                }
+                if count_only {
+                    merge_counts(accs, &local_counts);
+                    return;
+                }
+                Some(gids)
+            }
+            Grouping::ScalarNum { map, null_gid, vals, is_null, ty } => {
+                let vv = eval_vec(&sh.q.group_by[0], ctx);
+                let ty = *ty;
+                let valid = vv.valid.as_deref().map(|v| v.as_slice());
+                let mut gids = if count_only { Vec::new() } else { vec![u32::MAX; rows] };
+                let mut local_counts: Vec<i64> = if count_only { vec![0; *n_groups] } else { Vec::new() };
+                let f64_key = |x: f64| if x == 0.0 { 0u64 } else { x.to_bits() };
+                let const_key = match (&vv.data, ty) {
+                    (Data::Const(Val::Null), _) => None,
+                    (Data::Const(Val::Bool(b)), _) => Some(*b as u64),
+                    (Data::Const(Val::Int(x)), Ty::Float) => Some(f64_key(*x as f64)),
+                    (Data::Const(Val::Int(x)), _) => Some(*x as u64),
+                    (Data::Const(Val::Float(x)), Ty::Float) => Some(f64_key(*x)),
+                    (Data::Const(Val::Float(x)), _) => Some((*x as i64) as u64),
+                    _ => None,
+                };
+                for i in 0..rows {
+                    if !kept(i) {
+                        continue;
+                    }
+                    let ok = valid.map_or(true, |v| v[i / 8] >> (i % 8) & 1 != 0);
+                    let opt_key = if !ok {
+                        None
+                    } else {
+                        match (&vv.data, ty) {
+                            (Data::I64(xs), Ty::Float) => Some(f64_key(xs[i] as f64)),
+                            (Data::I64(xs), _) => Some(xs[i] as u64),
+                            (Data::F64(xs), Ty::Float) => Some(f64_key(xs[i])),
+                            (Data::F64(xs), _) => Some((xs[i] as i64) as u64),
+                            (Data::Bool(xs), _) => Some((xs[i] != 0) as u64),
+                            (Data::Const(_), _) => const_key,
+                            _ => None,
+                        }
+                    };
+                    let gid: u32 = match opt_key {
+                        None => match *null_gid {
+                            Some(g) => g,
+                            None => {
+                                let g = *n_groups as u32;
+                                *null_gid = Some(g);
+                                vals.push(0);
+                                is_null.push(true);
+                                *n_groups += 1;
+                                if count_only {
+                                    local_counts.push(0);
+                                }
+                                g
+                            }
+                        },
+                        Some(key) => {
+                            let g = map.get_or_insert(key, *n_groups as u32);
+                            if g as usize == *n_groups {
+                                vals.push(key);
+                                is_null.push(false);
+                                *n_groups += 1;
+                                if count_only {
+                                    local_counts.push(0);
+                                }
+                            }
+                            g
+                        }
+                    };
+                    if count_only {
+                        local_counts[gid as usize] += 1;
+                    } else {
+                        gids[i] = gid;
+                    }
+                }
+                for a in accs.iter_mut() {
+                    a.grow(*n_groups);
+                }
+                if count_only {
+                    merge_counts(accs, &local_counts);
+                    return;
                 }
                 Some(gids)
             }
             Grouping::Expr { map, keys } => {
                 let key_vvs: Vec<VV> = sh.q.group_by.iter().map(|e| eval_vec(e, ctx)).collect();
+                let mut scratch: Vec<Val> = Vec::with_capacity(key_vvs.len());
                 let mut gids = vec![u32::MAX; rows];
                 for i in 0..rows {
                     if !kept(i) {
                         continue;
                     }
-                    let key: Vec<Val> = key_vvs.iter().map(|v| lane_val(v, i)).collect();
-                    let next = *n_groups;
-                    let gid = *map.entry(key).or_insert_with_key(|k| {
-                        keys.push(k.clone());
-                        next
-                    });
-                    if gid == next {
-                        *n_groups += 1;
+                    scratch.clear();
+                    for v in &key_vvs {
+                        scratch.push(lane_val(v, i));
                     }
+                    let gid = match map.get(scratch.as_slice()) {
+                        Some(&g) => g,
+                        None => {
+                            let next = *n_groups;
+                            let owned = scratch.clone();
+                            keys.push(owned.clone());
+                            map.insert(owned, next);
+                            *n_groups += 1;
+                            next
+                        }
+                    };
                     gids[i] = gid as u32;
                 }
                 for a in accs.iter_mut() {
@@ -246,15 +349,15 @@ impl Aggregate {
         let n_groups = self.n_groups;
         let base = table.catalog().schema.columns.len();
         let mut gcols: Cols = ColMap::default();
-        for (i, (acc, call)) in self.accs.iter().zip(&self.calls).enumerate() {
+        for (i, (acc, call)) in self.accs.into_iter().zip(&self.calls).enumerate() {
             let vv = acc.finish_lane(n_groups, call.ty());
             gcols.insert(base + i, (GroupCol::Ready(vv), None));
         }
         let key_base = base + self.calls.len();
-        match &self.grouping {
+        match self.grouping {
             Grouping::Ungrouped => {}
             Grouping::Packed { plan, codes } => {
-                let lanes = packed_key_lanes(codes, &plan.cols, &plan.dims, &plan.cards, &sh.dicts);
+                let lanes = packed_key_lanes(&codes, &plan.cols, &plan.dims, &plan.cards, &sh.dicts);
                 for (k, lane) in lanes.into_iter().enumerate() {
                     gcols.insert(key_base + k, lane);
                 }
@@ -263,25 +366,42 @@ impl Aggregate {
                 let mut packed =
                     packed_key_lanes(&tg.codes, &tg.pcols, &tg.pdims, &tg.pcards, &sh.dicts).into_iter();
                 let nt = tg.n_text();
+                let TextGroups { dims, spans, arena, .. } = tg;
+                let mut arena_opt = Some(arena);
                 let mut tk = 0;
-                for (k, dim) in tg.dims.iter().enumerate() {
+                for (k, dim) in dims.into_iter().enumerate() {
                     let lane = match dim {
                         TextDim::Packed => packed.next().unwrap(),
                         TextDim::Text(_) => {
-                            // the arena, compacted per text dim: a raw text column
                             let mut offsets = Vec::with_capacity(n_groups + 1);
                             offsets.push(0u32);
-                            let mut bytes = Vec::new();
                             let mut valid = vec![0u8; n_groups.div_ceil(8)];
-                            for g in 0..n_groups {
-                                let (start, len) = tg.spans[g * nt + tk];
-                                if len != u32::MAX {
-                                    bytes.extend_from_slice(&tg.arena[start as usize..(start + len) as usize]);
-                                    valid[g / 8] |= 1 << (g % 8);
+                            let bytes = if nt == 1 {
+                                // Single text dim: `arena` is already contiguous in group order.
+                                let mut pos = 0u32;
+                                for g in 0..n_groups {
+                                    let (_, len) = spans[g];
+                                    if len != u32::MAX {
+                                        pos += len;
+                                        valid[g / 8] |= 1 << (g % 8);
+                                    }
+                                    offsets.push(pos);
                                 }
-                                offsets.push(bytes.len() as u32);
-                            }
-                            tk += 1;
+                                arena_opt.take().unwrap()
+                            } else {
+                                let arena = arena_opt.as_ref().unwrap();
+                                let mut bytes = Vec::new();
+                                for g in 0..n_groups {
+                                    let (start, len) = spans[g * nt + tk];
+                                    if len != u32::MAX {
+                                        bytes.extend_from_slice(&arena[start as usize..(start + len) as usize]);
+                                        valid[g / 8] |= 1 << (g % 8);
+                                    }
+                                    offsets.push(bytes.len() as u32);
+                                }
+                                tk += 1;
+                                bytes
+                            };
                             (
                                 GroupCol::Text {
                                     strs: std::cell::OnceCell::new(),
@@ -295,50 +415,88 @@ impl Aggregate {
                     gcols.insert(key_base + k, lane);
                 }
             }
+            Grouping::ScalarNum { null_gid, vals, is_null, ty, .. } => {
+                let valid = null_gid.map(|_| {
+                    let mut v = vec![0u8; n_groups.div_ceil(8)];
+                    for (g, &n) in is_null.iter().enumerate() {
+                        if !n {
+                            v[g / 8] |= 1 << (g % 8);
+                        }
+                    }
+                    Rc::new(v)
+                });
+                let data = match ty {
+                    Ty::Float => Data::F64(Rc::new(vals.into_iter().map(f64::from_bits).collect())),
+                    Ty::Bool => Data::Bool(Rc::new(vals.into_iter().map(|x| (x != 0) as u8).collect())),
+                    _ => Data::I64(Rc::new(vals.into_iter().map(|x| x as i64).collect())),
+                };
+                gcols.insert(key_base, (GroupCol::Ready(VV { data, valid }), None));
+            }
             Grouping::Expr { keys, .. } => {
                 for (k, g_expr) in q.group_by.iter().enumerate() {
-                    let vv = lanes_to_vv(n_groups, g_expr.ty(), &|g| keys[g][k].clone());
+                    let vv = lanes_to_vv(n_groups, g_expr.ty(), &mut |g| keys[g][k].clone());
                     gcols.insert(key_base + k, (GroupCol::Ready(vv), None));
                 }
             }
         }
         // one row per output group: nothing lines up with the index
-        let gctx = GroupCtx { cols: gcols, rows: n_groups, search: sh.search.clone() };
+        let mut gctx = GroupCtx { cols: gcols, rows: n_groups, search: sh.search.clone() };
         let rewrite = |b: &Bound| substitute_grouped(b, &q.group_by, &self.calls, base, key_base);
+        let (offset, limit) = sh.window();
+        let identity = q.order_by.is_empty() && offset == 0 && limit >= n_groups;
 
-        // ORDER BY over every group; numeric keys pack to u64 and sort as
+        // ORDER BY over every group; numeric/dict keys pack to u64 and sort as
         // integers, anything else compares through cmp_sql. Ties keep group
         // discovery order.
-        let order: Vec<u32> = if q.order_by.is_empty() {
-            (0..n_groups as u32).collect()
+        let mut refs_opt: Option<Vec<(u32, u32)>> = if identity {
+            None
+        } else if q.order_by.is_empty() {
+            let start = offset.min(n_groups);
+            let end = start.saturating_add(limit).min(n_groups);
+            Some((start..end).map(|g| (0, g as u32)).collect())
         } else {
             let ord_vvs: Vec<VV> = q.order_by.iter().map(|(e, _)| eval_vec(&rewrite(e), &gctx)).collect();
             let nk = ord_vvs.len();
-            let numeric = sh
-                .ord_tys
-                .iter()
-                .all(|t| matches!(t, Ty::Int | Ty::Float | Ty::Date | Ty::Timestamp));
+            let mut ranks: Vec<Option<Vec<u32>>> = Vec::with_capacity(nk);
+            let mut packable = true;
+            for ki in 0..nk {
+                if matches!(sh.ord_tys[ki], Ty::Int | Ty::Float | Ty::Date | Ty::Timestamp) {
+                    ranks.push(None);
+                } else if let Data::Codes { dict, .. } = &ord_vvs[ki].data {
+                    ranks.push(Some(dict_ranks(dict)));
+                } else {
+                    packable = false;
+                    break;
+                }
+            }
             let mut perm: Vec<u32> = (0..n_groups as u32).collect();
-            if numeric && nk == 1 {
+            if packable && nk == 1 {
                 let (_, dir) = &q.order_by[0];
                 let desc = *dir == SortDir::Desc;
+                let rk = ranks[0].as_deref();
                 // gid as the tiebreak: ties keep discovery order and the
                 // sort can be unstable
                 let mut keyed: Vec<(u8, u64, u32)> = (0..n_groups)
                     .map(|g| {
-                        let (v, k) = encode_order(&ord_vvs[0], g, sh.ord_tys[0], desc);
+                        let (v, k) = encode_order(&ord_vvs[0], g, sh.ord_tys[0], desc, rk);
                         (v, k, g as u32)
                     })
                     .collect();
                 sort_keyed3(&mut keyed);
                 perm = keyed.into_iter().map(|t| t.2).collect();
-            } else if numeric {
+            } else if packable {
                 // the gid rides along as one more key: ties keep discovery
                 // order, through the same sort as the row path
                 let mut flat: Vec<(u8, u64)> = Vec::with_capacity(n_groups * (nk + 1));
                 for g in 0..n_groups {
                     for (ki, (_, dir)) in q.order_by.iter().enumerate() {
-                        flat.push(encode_order(&ord_vvs[ki], g, sh.ord_tys[ki], *dir == SortDir::Desc));
+                        flat.push(encode_order(
+                            &ord_vvs[ki],
+                            g,
+                            sh.ord_tys[ki],
+                            *dir == SortDir::Desc,
+                            ranks[ki].as_deref(),
+                        ));
                     }
                     flat.push((0, g as u64));
                 }
@@ -349,37 +507,99 @@ impl Aggregate {
                     .collect();
                 sort_perm_keys(&mut perm, &keys, &q.order_by);
             }
-            perm
+            Some(perm.into_iter().skip(offset).take(limit).map(|g| (0, g)).collect())
         };
+        let rewritten: Vec<Bound> = q.select.iter().map(|s| rewrite(&s.expr)).collect();
+        let mut col_uses: Vec<usize> = Vec::new();
+        if identity {
+            for e in &rewritten {
+                collect_columns(e, &mut col_uses);
+            }
+        }
         // project only the survivors, straight into the columnar channel
-        let (offset, limit) = sh.window();
-        let refs: Vec<(u32, u32)> = order.into_iter().skip(offset).take(limit).map(|g| (0, g)).collect();
-        let cols: Vec<OutCol> = q
-            .select
+        let cols: Vec<OutCol> = rewritten
             .iter()
             .zip(&sh.sel_tys)
-            .map(|(sel, ty)| {
-                let expr = rewrite(&sel.expr);
+            .map(|(expr, &ty)| {
+                if identity {
+                    if let Bound::Column { index, .. } = expr {
+                        if col_uses.iter().filter(|&&c| c == *index).count() == 1 {
+                            if let Some(out) = try_take_outcol(&mut gctx.cols, *index, ty, n_groups) {
+                                return out;
+                            }
+                        }
+                    }
+                }
+                let refs = refs_opt.get_or_insert_with(|| (0..n_groups as u32).map(|g| (0, g)).collect());
                 // a text key selected as-is gathers off its raw lane: no
                 // Rc<String> is ever built for it
-                if let Bound::Column { index, ty: Ty::Text } = &expr {
+                if let Bound::Column { index, ty: Ty::Text } = expr {
                     match gctx.cols.get(index) {
                         Some((GroupCol::Text { offsets, bytes, .. }, valid)) => {
                             let src = SelSrc::RawText(vec![(offsets.clone(), bytes.clone(), valid.clone())]);
-                            return gather_outcol(&src, &refs, *ty);
+                            return gather_outcol(&src, refs, ty);
                         }
                         // a dictionary key stays codes: the group table already holds them
                         Some((GroupCol::Dict { codes, dict }, valid)) => {
                             let src = SelSrc::Dict { groups: vec![(codes.clone(), valid.clone())], dict: dict.clone() };
-                            return gather_outcol(&src, &refs, *ty);
+                            return gather_outcol(&src, refs, ty);
                         }
                         _ => {}
                     }
                 }
-                gather_outcol(&SelSrc::Vv(vec![eval_vec(&expr, &gctx)]), &refs, *ty)
+                gather_outcol(&SelSrc::Vv(vec![eval_vec(expr, &gctx)]), refs, ty)
             })
             .collect();
-        let n = refs.len();
+        let n = if identity { n_groups } else { refs_opt.as_ref().map_or(0, Vec::len) };
         Ok(sh.result(table, Vec::new(), Some(cols), n))
+    }
+}
+
+fn merge_counts(accs: &mut [AggAcc], local_counts: &[i64]) {
+    for a in accs.iter_mut() {
+        let AggAcc::Count(c) = a else { unreachable!("count_only") };
+        for (g, &n) in local_counts.iter().enumerate() {
+            c[g] += n;
+        }
+    }
+}
+
+#[cfg_attr(feature = "small", optimize(size))]
+fn try_take_outcol(cols: &mut Cols, index: usize, ty: Ty, n: usize) -> Option<OutCol> {
+    let take_valid = |v: Option<Rc<Vec<u8>>>| match v {
+        Some(b) => Rc::try_unwrap(b).unwrap_or_else(|r| (*r).clone()),
+        None => {
+            let mut bits = vec![0xffu8; n.div_ceil(8)];
+            if n % 8 != 0 {
+                *bits.last_mut().unwrap() = (1u8 << (n % 8)) - 1;
+            }
+            bits
+        }
+    };
+    let (gc, gv) = cols.remove(&index)?;
+    match (gc, ty) {
+        (GroupCol::Text { offsets, bytes, .. }, Ty::Text) => Some(OutCol::Text {
+            offsets: Rc::try_unwrap(offsets).unwrap_or_else(|r| (*r).clone()),
+            bytes: Rc::try_unwrap(bytes).unwrap_or_else(|r| (*r).clone()),
+            valid: take_valid(gv),
+        }),
+        (GroupCol::Dict { codes, dict }, Ty::Text) => Some(OutCol::Dict {
+            codes: Rc::try_unwrap(codes).unwrap_or_else(|r| (*r).clone()),
+            dict,
+            valid: take_valid(gv),
+        }),
+        (GroupCol::Ready(VV { data: Data::I64(v), valid }), Ty::Int | Ty::Date | Ty::Timestamp) => {
+            Some(OutCol::I64 { v: Rc::try_unwrap(v).unwrap_or_else(|r| (*r).clone()), valid: take_valid(valid) })
+        }
+        (GroupCol::Ready(VV { data: Data::F64(v), valid }), Ty::Float) => {
+            Some(OutCol::F64 { v: Rc::try_unwrap(v).unwrap_or_else(|r| (*r).clone()), valid: take_valid(valid) })
+        }
+        (GroupCol::Ready(VV { data: Data::Bool(v), valid }), Ty::Bool) => {
+            Some(OutCol::Bool { v: Rc::try_unwrap(v).unwrap_or_else(|r| (*r).clone()), valid: take_valid(valid) })
+        }
+        (gc, _) => {
+            cols.insert(index, (gc, gv));
+            None
+        }
     }
 }

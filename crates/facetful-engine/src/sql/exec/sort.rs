@@ -70,19 +70,39 @@ pub(super) fn sort_refs(
             refs.push((gslot as u32, r));
         }
     }
-    let numeric_keys = ord_tys.iter().all(|t| matches!(t, Ty::Int | Ty::Float | Ty::Date | Ty::Timestamp));
     let nk = order_by.len();
+    // Each key is packable if numeric, or a dictionary column sharing one dict
+    // across all scanned groups (ranked once, sorted as integers).
+    let mut ranks: Vec<Option<Vec<u32>>> = Vec::with_capacity(nk);
+    let mut packable = true;
+    for ki in 0..nk {
+        if matches!(ord_tys[ki], Ty::Int | Ty::Float | Ty::Date | Ty::Timestamp) {
+            ranks.push(None);
+        } else if let Some(first) = groups.first() {
+            if let Data::Codes { dict: d0, .. } = &first.0[ki].data {
+                if groups.iter().all(|(vvs, _)| matches!(&vvs[ki].data, Data::Codes { dict, .. } if Rc::ptr_eq(dict, d0))) {
+                    ranks.push(Some(dict_ranks(d0)));
+                    continue;
+                }
+            }
+            packable = false;
+            break;
+        } else {
+            ranks.push(None);
+        }
+    }
 
-    if numeric_keys && nk == 1 {
+    if packable && nk == 1 {
         let (_, dir) = &order_by[0];
         let desc = *dir == SortDir::Desc;
         let ty = ord_tys[0];
+        let rk = ranks[0].as_deref();
         // payload = index into refs, keeping the element at 16 bytes
         let mut keyed: Vec<(u8, u64, u32)> = refs
             .iter()
             .enumerate()
             .map(|(i, &(g, r))| {
-                let (v, k) = encode_order(&groups[g as usize].0[0], r as usize, ty, desc);
+                let (v, k) = encode_order(&groups[g as usize].0[0], r as usize, ty, desc, rk);
                 (v, k, i as u32)
             })
             .collect();
@@ -92,13 +112,19 @@ pub(super) fn sort_refs(
             sort_keyed2(&mut keyed);
         }
         keyed.into_iter().map(|t| refs[t.2 as usize]).collect()
-    } else if numeric_keys {
+    } else if packable {
         // by_row: the ref's index as one more key
         let width = nk + by_row as usize;
         let mut flat: Vec<(u8, u64)> = Vec::with_capacity(refs.len() * width);
         for (i, &(g, r)) in refs.iter().enumerate() {
             for (ki, (_, dir)) in order_by.iter().enumerate() {
-                flat.push(encode_order(&groups[g as usize].0[ki], r as usize, ord_tys[ki], *dir == SortDir::Desc));
+                flat.push(encode_order(
+                    &groups[g as usize].0[ki],
+                    r as usize,
+                    ord_tys[ki],
+                    *dir == SortDir::Desc,
+                    ranks[ki].as_deref(),
+                ));
             }
             if by_row {
                 flat.push((0, i as u64));
