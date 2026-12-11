@@ -211,7 +211,6 @@ fn bounded_cache_evicts_and_stays_correct() {
             self.bytes.as_slice().read_at(offset, buf)
         }
     }
-    use facetful_engine::format::read::ReadAt as _;
 
     let (file, _, _) = build_file();
     let reads = Rc::new(Cell::new(0));

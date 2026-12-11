@@ -274,7 +274,7 @@ impl TopK {
             let same = self
                 .dict_rank
                 .as_ref()
-                .is_some_and(|(w, _, _)| core::ptr::eq(w.as_ptr(), Rc::as_ptr(dict)));
+                .is_some_and(|(w, _, _)| w.strong_count() > 0 && core::ptr::eq(w.as_ptr(), Rc::as_ptr(dict)));
             if !same {
                 let (rank, perm) = dict_rank_perm(dict);
                 self.dict_rank = Some((Rc::downgrade(dict), rank, perm));

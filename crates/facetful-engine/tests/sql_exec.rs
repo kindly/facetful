@@ -1225,6 +1225,32 @@ fn dict_scalar_dedup_handles_collisions_and_nulls() {
     // nullif turns matching dict entries into NULL
     assert_eq!(count(&mut t, "select count(*) from t where nullif(d, 'Coal') is null"), 1);
     assert_eq!(count(&mut t, "select count(*) from t where nullif(d, 'Coal') = 'coal'"), 1);
+
+    // nullable dict column: nullif('Coal', d) must keep 'Coal' where d IS NULL
+    let schema = Schema {
+        columns: vec![ColumnDef {
+            name: "d".into(),
+            ty: ColumnType::Utf8,
+            flags: flags::DICTIONARY | flags::CODES_U8,
+        }],
+    };
+    let mut w = Writer::new(
+        schema,
+        vec![],
+        10,
+        &[Some(DictData { offsets: vec![0, 4, 8], bytes: b"CoalWind".to_vec() })],
+    );
+    // rows: [Some("Coal"), None, Some("Wind"), None]
+    w.write_group(
+        4,
+        &[ColumnChunk { data: SegmentData::Codes8(&[0, 0, 1, 0]), validity: Some(&[0b0101]), null_count: 2 }],
+    );
+    let mut tn = Table::open(w.finish()).unwrap();
+    assert_eq!(count(&mut tn, "select count(*) from t where nullif('Coal', d) = 'Coal'"), 3);
+    assert_eq!(count(&mut tn, "select count(*) from t where nullif('Coal', d) is null"), 1);
+    assert_eq!(count(&mut tn, "select count(*) from t where nullif('Other', d) = 'Other'"), 4);
+    assert_eq!(count(&mut tn, "select count(*) from t where nullif(d, 'Coal') is null"), 3);
+    assert_eq!(count(&mut tn, "select count(*) from t where nullif(d, 'Coal') = 'Wind'"), 1);
 }
 
 #[test]

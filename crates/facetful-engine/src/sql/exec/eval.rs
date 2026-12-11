@@ -1106,7 +1106,10 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             // scanning a large dict for tiny tail groups or gathered pages).
             let dict_arg = items.iter().position(|v| matches!(v.data, Data::Codes { .. }));
             if let Some(d) = dict_arg.filter(|&d| {
-                matches!(&items[d].data, Data::Codes { dict, .. } if dict.len() <= rows)
+                // `eval_dict_scalar` maps NULL rows in `items[d]` to NULL;
+                // `nullif(x, y)` is not strict in its second argument.
+                !(name == "nullif" && d != 0)
+                    && matches!(&items[d].data, Data::Codes { dict, .. } if dict.len() <= rows)
                     && items.iter().enumerate().all(|(i, v)| i == d || matches!(v.data, Data::Const(_)))
             }) {
                 return eval_dict_scalar(name, &items, d, ty, rows);

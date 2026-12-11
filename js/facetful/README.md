@@ -211,7 +211,7 @@ Notes:
 ## The `facetful` command
 
 ```
-facetful convert in.csv|in.parquet out.facetful [--row-group-size N]
+facetful convert in.csv|in.parquet out.facetful [--row-group-size N] [--empty-text null|empty]
 facetful inspect file.facetful [--json]
 facetful query file.facetful ["select …"] [--table name=other.facetful …] [--udf module.mjs …]
 facetful materialize in.facetful "select …" out.facetful [--table …] [--udf …]
