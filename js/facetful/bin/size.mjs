@@ -94,24 +94,25 @@ export function pack(engine, argv, packing) {
   console.error(`${output}: ${out.byteLength} bytes (${packing ? "packed" : "unpacked"} from ${onDisk})`);
 }
 
-/**
- * `facetful split in first second --columns a,b`: the image as two files a
- * page loads one after the other (`loadUrl`, then `attach`) and queries as
- * one table. The columns named go to the second; the first is what the page
- * needs before it can answer. Either part can then be packed.
- */
+/** Name the columns in the first download or in the deferred attachment. */
 export function split(engine, argv) {
+  const usage = () => {
+    console.error("usage: facetful split in.facetful first.facetful second.facetful (--columns a,b | --first-columns a,b)");
+    process.exit(2);
+  };
   const pos = [];
-  let columns;
+  let columns, first;
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--columns") columns = argv[++i];
+    if (argv[i] === "--columns" || argv[i] === "--first-columns") {
+      if (columns !== undefined) usage();
+      first = argv[i] === "--first-columns";
+      columns = argv[++i];
+    } else if (argv[i].startsWith("--")) usage();
     else pos.push(argv[i]);
   }
-  if (pos.length !== 3 || !columns || pos.some((a) => a.startsWith("--"))) {
-    console.error("usage: facetful split in.facetful first.facetful second.facetful --columns a,b");
-    process.exit(2);
-  }
-  const parts = engine.splitImage(engine.imageFrom(readFileSync(pos[0])), columns.split(",").map((c) => c.trim()));
+  if (pos.length !== 3 || !columns) usage();
+  const names = columns.split(",").map((c) => c.trim());
+  const parts = engine.splitImage(engine.imageFrom(readFileSync(pos[0])), names, { first });
   parts.forEach((bytes, i) => {
     writeFileSync(pos[i + 1], bytes);
     console.error(`${pos[i + 1]}: ${bytes.byteLength} bytes`);

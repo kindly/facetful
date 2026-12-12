@@ -664,7 +664,16 @@ pub fn execute<S: ReadAt>(
     q: &BoundQuery,
 ) -> Result<QueryResult, FormatError> {
     let folded = fold_query(q, table.catalog());
-    let mut sh = Shared::new(table, folded.as_ref())?;
+    if let Some(shape) = batch::single_count(table, &folded) {
+        return Ok(batch::execute_family(table, &[&folded], &[shape])?.pop().unwrap());
+    }
+    execute_general(table, &folded)
+}
+
+// Keep the other strategies out of the code compiled for a first facet.
+#[inline(never)]
+fn execute_general<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery) -> Result<QueryResult, FormatError> {
+    let mut sh = Shared::new(table, q)?;
     let mut strategy = Strategy::plan(table, &sh)?;
 
     for g in 0..table.group_count() {

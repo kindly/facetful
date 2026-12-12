@@ -53,6 +53,13 @@ for (const build of ["lite", "sql", "full"]) {
   // what every build runs: single-table queries and result handles
   const top = await db.query("select country, count(*) as n from t group by country order by n desc, country limit 3", { table: "t" });
   if (top.rowCount !== 3) fail(`${build}: group by gave ${top.rowCount} rows`);
+  // Compare the SIMD dictionary filter with a projection that forces the
+  // general aggregate and byte mask. Drop cached predicates between paths.
+  const facet = "select country, count(*) as n from t where status = 'status_0' group by country";
+  const actual = [...(await db.query(facet)).rows()];
+  await db.setMaskBudget(0, { table: "t" });
+  const reference = [...(await db.query(facet.replace("count(*)", "count(*) + 0"))).rows()];
+  if (!actual.length || JSON.stringify(actual) !== JSON.stringify(reference)) fail(`${build}: filtered facet`);
   const h = await db.prepare("select id, capacity from t where capacity > 290", { table: "t" });
   const page = await h.page(0, 5);
   if (page.rowCount !== 5) fail(`${build}: a handle's page gave ${page.rowCount} rows`);

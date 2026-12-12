@@ -584,11 +584,11 @@ export class Engine {
 
   /**
    * The image (handle) as the two parts of a split image: `columns` go to
-   * the second part, the rest stay in the first. A page loads the first
+   * the second part by default, or the first with { first: true }. A page loads the first
    * and `attach`es the second, and queries them as one table. Returns
    * [first, second] as bytes.
    */
-  splitImage(img, columns) {
+  splitImage(img, columns, { first = false } = {}) {
     this._needsPublish("splitting an image");
     const names = this.enc.encode(columns.join("\0"));
     const p = u32(this.w.alloc(names.byteLength));
@@ -596,7 +596,8 @@ export class Engine {
     // the pair's id: random, so that parts of different splits never attach
     const id = crypto.getRandomValues(new BigUint64Array(1))[0];
     try {
-      return this._parts(this._image(this.w.image_split(img, p, names.byteLength, id)));
+      const split = first ? this.w.image_split_first : this.w.image_split;
+      return this._parts(this._image(split(img, p, names.byteLength, id)));
     } finally {
       this.w.dealloc(p, names.byteLength);
     }

@@ -45,6 +45,7 @@ enum Item {
 /// A statement the fused kernel can run.
 pub(super) struct Shape {
     key: Option<Key>,
+    discovery_order: bool,
     /// lanes including the NULL lane (the last)
     lanes: usize,
     items: Vec<Item>,
@@ -120,7 +121,7 @@ pub(super) fn shape_of<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery) -> Optio
                         return None;
                     }
                     if schema.columns[*index].is_dict() {
-                        card = table.dictionary(*index).ok()?.len();
+                        card = table.dictionary_rc(*index).ok()?.len();
                     }
                     Item::CountRuns(*index)
                 }
@@ -128,7 +129,7 @@ pub(super) fn shape_of<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery) -> Optio
                     if !schema.columns[*index].is_dict() {
                         return None;
                     }
-                    card = table.dictionary(*index).ok()?.len();
+                    card = table.dictionary_rc(*index).ok()?.len();
                     distinct_bits += lanes * card;
                     if distinct_bits > MAX_DISTINCT_BITS {
                         return None;
@@ -156,13 +157,14 @@ pub(super) fn shape_of<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery) -> Optio
         let si = q.select.iter().position(|s| &s.expr == e)?;
         order.push((si, *dir == SortDir::Desc));
     }
-    Some(Shape { key, lanes, items, cards, order })
+    Some(Shape { key, lanes, items, cards, order, discovery_order: false })
 }
 
 /// Dense per-lane accumulators for one statement (the last lane = NULL key;
 /// a totals query has one lane).
 struct Acc {
     rows: Vec<u64>,
+    discovered: Vec<usize>,
     /// per select item, by lane: counts / int and float sums or extremes /
     /// contributing rows (NULL when 0) / distinct bitsets (lanes × card bits)
     counts: Vec<Vec<u64>>,
@@ -181,6 +183,7 @@ impl Acc {
         let on = |f: &dyn Fn(&Item) -> bool| -> Vec<Vec<u64>> { shape.items.iter().map(|i| if f(i) { vec![0; lanes] } else { Vec::new() }).collect() };
         Acc {
             rows: vec![0; lanes],
+            discovered: Vec::new(),
             counts: on(&|i| matches!(i, Item::CountCol(_) | Item::CountRuns(_))),
             last: on(&|i| matches!(i, Item::CountRuns(_))),
             ints: shape
@@ -223,42 +226,75 @@ enum Lane<'a> {
     Codes(&'a [u16], &'a [u8]),
 }
 
-
-/// The rows a statement keeps in group `g`, as packed words (all set when
-/// there is no WHERE): the cached conjunct masks ANDed word by word; a cache
-/// miss goes through `where_mask`, which computes and caches it.
-fn keep_words<S: ReadAt>(
-    table: &mut Table<S>,
-    g: usize,
+/// A full group uses a plain loop. Partial groups visit set bits in row order.
+struct Selection<'a> {
     rows: usize,
-    sh: &Shared,
-    cols: &mut Cols,
-) -> Result<Vec<u64>, FormatError> {
-    let nw = rows.div_ceil(64);
-    let mut words = vec![u64::MAX; nw];
-    let mut hit = true;
-    for c in &sh.conjuncts {
-        match table.masks().get(&c.key, g) {
-            Some(bits) => and_words(&mut words, &bits),
-            None => {
-                hit = false;
-                break;
+    dense: bool,
+    words: &'a [u64],
+}
+
+impl Selection<'_> {
+    #[inline(always)]
+    fn visit(&self, mut f: impl FnMut(usize)) {
+        if self.dense {
+            for row in 0..self.rows {
+                f(row);
+            }
+        } else {
+            for (wi, mut word) in self.words.iter().copied().enumerate() {
+                while word != 0 {
+                    f(wi * 64 + word.trailing_zeros() as usize);
+                    word &= word - 1;
+                }
             }
         }
     }
-    if !hit {
-        let bytes = where_mask(table, g, rows, &sh.conjuncts, &sh.dicts, cols, &sh.search)?.expect("conjuncts present");
-        words = vec![0u64; nw];
-        for (i, &b) in bytes.iter().enumerate() {
-            if b != 0 {
-                words[i / 64] |= 1u64 << (i % 64);
-            }
+}
+
+/// Keep the hot loop small enough for the browser to optimize independently
+/// of the rest of the batch. No validity test for a non-nullable group.
+#[inline(never)]
+fn count_codes(sel: &Selection, codes: &[u16], counts: &mut [u64], discovered: Option<&mut Vec<usize>>) {
+    if let Some(order) = discovered {
+        // The last lane is NULL, which might have appeared in an earlier group.
+        let card = counts.len() - 1;
+        if order.len() < card + usize::from(counts[card] != 0) {
+            sel.visit(|row| {
+                let lane = codes[row] as usize;
+                if counts[lane] == 0 {
+                    order.push(lane);
+                }
+                counts[lane] += 1;
+            });
+            return;
         }
     }
-    if rows % 64 != 0 {
-        words[nw - 1] &= (1u64 << (rows % 64)) - 1;
+    sel.visit(|row| counts[codes[row] as usize] += 1);
+}
+
+/// A single dictionary facet can use the same kernel. Preserve ordinary
+/// discovery order for unordered windows and as the ORDER BY tiebreaker.
+pub(super) fn single_count<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery) -> Option<Shape> {
+    let [Bound::Column { index, .. }] = &q.group_by[..] else { return None };
+    if !table.catalog().schema.columns[*index].is_dict() {
+        return None;
     }
-    Ok(words)
+    // Avoid planning other aggregates twice. shape_of checks the key,
+    // the aggregate signature and whether the ORDER BY is supported.
+    let mut has_count = false;
+    for item in &q.select {
+        match &item.expr {
+            Bound::Column { .. } => {}
+            Bound::Call { func, args, .. } if func.name == "count" && matches!(&args[..], [Bound::Number(_, false)]) => has_count = true,
+            _ => return None,
+        }
+    }
+    if !has_count {
+        return None;
+    }
+    let mut shape = shape_of(table, q)?;
+    shape.discovery_order = true;
+    Some(shape)
 }
 
 /// Run a family of fusable statements (`shapes[i]` classifies `qs[i]`).
@@ -281,24 +317,18 @@ pub(super) fn execute_family<S: ReadAt>(
                 continue;
             }
             scanned[i] += 1;
-            let keep = keep_words(table, g, rows, sh, &mut cols)?;
-            if keep.iter().all(|&x| x == 0) {
-                continue;
-            }
-            let shape = &shapes[i];
-            let mut need: Vec<usize> = Vec::new();
-            if let Some(Key::Dict(c) | Key::Int { col: c, .. }) = shape.key {
-                need.push(c);
-            }
-            for it in &shape.items {
-                match it {
-                    Item::Key | Item::CountStar => {}
-                    Item::CountCol(c) | Item::CountDistinct(c) | Item::CountRuns(c) | Item::SumInt(c) | Item::MinInt(c) | Item::MaxInt(c) | Item::SumFloat(c) | Item::MinFloat(c) | Item::MaxFloat(c) => need.push(*c),
+            // Skip bitmap allocation and classification when there is no WHERE.
+            let keep = if sh.conjuncts.is_empty() {
+                Vec::new()
+            } else {
+                let words = keep_words(table, g, rows, sh, &mut cols)?;
+                if words.iter().all(|&w| w == 0) {
+                    continue;
                 }
-            }
-            crate::sort_small(&mut need);
-            need.dedup();
-            sh.load(table, g, &mut cols, &need, rows)?;
+                words
+            };
+            let shape = &shapes[i];
+            sh.load(table, g, &mut cols, &sh.proj_needed, rows)?;
 
             let lane_for = |c: usize| -> Lane<'_> {
                 match &cols[&c] {
@@ -326,30 +356,26 @@ pub(super) fn execute_family<S: ReadAt>(
             let acc = &mut accs[i];
             // unfiltered: a plain loop; filtered: walk the set bits, so a
             // selective filter costs its rows, not the group's
-            let dense = keep.iter().enumerate().all(|(wi, &w)| w == if wi + 1 == keep.len() && rows % 64 != 0 { (1u64 << (rows % 64)) - 1 } else { u64::MAX });
-            macro_rules! visit {
-                ($body:expr) => {
-                    if dense {
-                        for row in 0..rows {
-                            $body(row);
-                        }
-                    } else {
-                        for (wi, &w0) in keep.iter().enumerate() {
-                            let mut w = w0;
-                            while w != 0 {
-                                let row = wi * 64 + w.trailing_zeros() as usize;
-                                w &= w - 1;
-                                $body(row);
-                            }
-                        }
+            let dense = keep.iter().enumerate().all(|(wi, &w)| {
+                let tail = wi + 1 == keep.len() && rows % 64 != 0;
+                w == if tail { (1u64 << (rows % 64)) - 1 } else { u64::MAX }
+            });
+            let sel = Selection { rows, dense, words: &keep };
+            match shape.key {
+                None if dense => acc.rows[0] += rows as u64,
+                None => acc.rows[0] += keep.iter().map(|w| w.count_ones() as u64).sum::<u64>(),
+                Some(Key::Dict(c)) if cols[&c].1.is_none() => {
+                    let GroupCol::Dict { codes, .. } = &cols[&c].0 else { unreachable!() };
+                    count_codes(&sel, codes, &mut acc.rows, shape.discovery_order.then_some(&mut acc.discovered));
+                }
+                Some(_) if shape.discovery_order => sel.visit(|row| {
+                    let lane = lane_of(row);
+                    if acc.rows[lane] == 0 {
+                        acc.discovered.push(lane);
                     }
-                };
-            }
-            if key_lane.is_none() {
-                acc.rows[0] += keep.iter().map(|w| w.count_ones() as u64).sum::<u64>();
-            } else {
-                let counts = &mut acc.rows;
-                visit!(|row: usize| counts[lane_of(row)] += 1);
+                    acc.rows[lane] += 1;
+                }),
+                Some(_) => sel.visit(|row| acc.rows[lane_of(row)] += 1),
             }
             for (si, it) in shape.items.iter().enumerate() {
                 let valid_of = |c: usize| match lane_for(c) {
@@ -360,13 +386,13 @@ pub(super) fn execute_family<S: ReadAt>(
                     Item::CountCol(c) => {
                         let v = valid_of(*c);
                         let out = &mut acc.counts[si];
-                        visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { out[lane_of(row)] += 1 });
+                        sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { out[lane_of(row)] += 1 });
                     }
                     Item::CountDistinct(c) => {
                         let Lane::Codes(codes, v) = lane_for(*c) else { unreachable!() };
                         let card = shape.cards[si];
                         let bits = &mut acc.distinct[si];
-                        visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 {
+                        sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 {
                             let b = lane_of(row) * card + codes[row] as usize;
                             bits[b / 64] |= 1u64 << (b % 64);
                         });
@@ -374,7 +400,7 @@ pub(super) fn execute_family<S: ReadAt>(
                     Item::CountRuns(c) => {
                         let (out, last) = (&mut acc.counts[si], &mut acc.last[si]);
                         match lane_for(*c) {
-                            Lane::I64(vals, v) => visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 {
+                            Lane::I64(vals, v) => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 {
                                 // branchless: a new run starts about once per
                                 // few rows, too often to predict
                                 let (l, x) = (lane_of(row), vals[row] as u64);
@@ -383,7 +409,7 @@ pub(super) fn execute_family<S: ReadAt>(
                             }),
                             Lane::Codes(codes, v) => {
                                 let card = shape.cards[si];
-                                visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 && (codes[row] as usize) < card {
+                                sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 && (codes[row] as usize) < card {
                                     let (l, x) = (lane_of(row), codes[row] as u64);
                                     out[l] += (out[l] == 0 || last[l] != x) as u64;
                                     last[l] = x;
@@ -396,18 +422,18 @@ pub(super) fn execute_family<S: ReadAt>(
                         let Lane::I64(vals, v) = lane_for(*c) else { unreachable!() };
                         let (out, nn) = (&mut acc.ints[si], &mut acc.contrib[si]);
                         match it {
-                            Item::SumInt(_) => visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] += vals[row]; nn[l] += 1 }),
-                            Item::MinInt(_) => visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].min(vals[row]); nn[l] += 1 }),
-                            _ => visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].max(vals[row]); nn[l] += 1 }),
+                            Item::SumInt(_) => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] += vals[row]; nn[l] += 1 }),
+                            Item::MinInt(_) => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].min(vals[row]); nn[l] += 1 }),
+                            _ => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].max(vals[row]); nn[l] += 1 }),
                         }
                     }
                     Item::SumFloat(c) | Item::MinFloat(c) | Item::MaxFloat(c) => {
                         let Lane::F64(vals, v) = lane_for(*c) else { unreachable!() };
                         let (out, nn) = (&mut acc.floats[si], &mut acc.contrib[si]);
                         match it {
-                            Item::SumFloat(_) => visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] += vals[row]; nn[l] += 1 }),
-                            Item::MinFloat(_) => visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].min(vals[row]); nn[l] += 1 }),
-                            _ => visit!(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].max(vals[row]); nn[l] += 1 }),
+                            Item::SumFloat(_) => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] += vals[row]; nn[l] += 1 }),
+                            Item::MinFloat(_) => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].min(vals[row]); nn[l] += 1 }),
+                            _ => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].max(vals[row]); nn[l] += 1 }),
                         }
                     }
                 }
@@ -419,10 +445,11 @@ pub(super) fn execute_family<S: ReadAt>(
     let mut out = Vec::with_capacity(qs.len());
     for (i, (q, shape)) in qs.iter().zip(shapes).enumerate() {
         let sh = &shs[i];
-        let acc = &accs[i];
+        let acc = &mut accs[i];
         let lanes = shape.lanes;
         let null_lane = lanes - 1;
         let mut present: Vec<usize> = match shape.key {
+            Some(_) if shape.discovery_order => std::mem::take(&mut acc.discovered),
             Some(_) => (0..lanes).filter(|&l| acc.rows[l] > 0).collect(),
             None => vec![0], // a totals query always has one row
         };

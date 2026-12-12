@@ -51,7 +51,7 @@ default in both.
 ```js
 import { Facetful } from "facetful";
 
-const db = await Facetful.open();
+const db = Facetful.start({ build: "lite" });
 await db.loadUrl("plants", "data.facetful"); // opens as it downloads, no conversion
 
 const r = await db.query(`
@@ -71,8 +71,7 @@ const big = await db.query("select country, mw from t", { dictText: true });
 big.columnRaw("country"); // { codes: Uint16Array, dict: { offsets, bytes }, validity }
 big.dictionary("country"); // the decoded distinct values, indexed by code (decodes them all)
 big.dictValue("country", big.columnRaw("country").codes[0]); // one value, decoded on first use — for big dictionaries
-// a facet refresh in one call: the statements share masks and lanes and run fused (4-5x faster than
-// one by one); send a latency-critical statement such as a grid page alone, just before the batch
+// Send several facets together to share filters, column loads and a worker round trip.
 const [byCountry, byStatus, totals] = await db.query([
   "select country, count(*) as n from t where status = 'operating' group by country order by n desc limit 20",
   "select status, count(*) as n from t where country = 'Germany' group by status",
@@ -82,6 +81,12 @@ await db.describe(); // the table's catalog: rows, groups, per-column kind / byt
 await db.memoryStats(); // { wasmBytes, tables }: the worker's memory high-water, from the page
 console.log(r.elapsedMs, r.stats); // ms in worker, row groups pruned
 ```
+
+A single `db.query(sql)` uses the same direct counting loop as a batch
+for a dictionary column grouped with `count(*)`. Ordering by selected
+columns, filtering, limits and offsets are supported. A single statement
+keeps first-seen group order for ties. Use an explicit secondary sort key
+when a window must select the same groups across APIs.
 
 The SQL table is always named `t`. Multiple tables coexist:
 `db.query(sql, { table: "plants" })`.
@@ -155,6 +160,26 @@ is still under way (`{ table: "core" }`, or `attach`'s `table`) waits for
 it; a table that SQL reaches only through `FROM` or `JOIN` does not, so
 await those loads first.
 
+### Starting without a separate worker download
+
+For a page with a self-contained worker bundle, you can embed that bundle
+as a string in the application. This lets the worker start the WASM and
+data requests as soon as the application runs. Use this only if your
+content security policy allows Blob workers. Keep the standard worker
+when you need its relative module imports.
+
+```js
+// workerSource is the bundled JavaScript for facetful/worker, including
+// its local imports. Use absolute URLs for resources fetched by the worker.
+const workerUrl = URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" }));
+const db = Facetful.start({ workerUrl, wasmUrl: new URL("/facetful_lite.wasm", location.href) });
+try {
+  await Promise.all([db.ready, db.loadUrl("units", "/first.facetful")]);
+} finally {
+  URL.revokeObjectURL(workerUrl);
+}
+```
+
 ## The ways in
 
 | method | use when |
@@ -217,7 +242,7 @@ facetful query file.facetful ["select …"] [--table name=other.facetful …] [-
 facetful materialize in.facetful "select …" out.facetful [--table …] [--udf …]
 facetful pack in.facetful out.facetful
 facetful unpack in.facetful out.facetful
-facetful split in.facetful first.facetful second.facetful --columns a,b
+facetful split in.facetful first.facetful second.facetful (--columns a,b | --first-columns a,b)
 facetful sizes file.facetful [--gzip] [--quality 0-11]
 facetful order file.facetful [--gzip] [--quality 0-11] [--depth N] [--confirm]
 facetful publish file.facetful [out-dir] [--no-pack]
@@ -274,7 +299,16 @@ await db.loadUrl("plants", "data.packed.facetful", { persist: "plants.facetful" 
   `query` and `materialize` read a packed file directly.
 
 **`facetful split`** writes an image as two files with the same rows. The
-columns you name go to the second file; the first keeps the rest.
+`--first-columns` option puts the named columns in the first file. With
+`--columns` the named columns go to the second file. Both files keep
+source column order. Choose one option.
+
+```
+facetful split units.facetful first.facetful second.facetful \
+  --first-columns "Status,Type,Region,Country/area,Technology"
+```
+
+To name the deferred columns instead, use this form.
 
 ```
 facetful split units.facetful first.facetful second.facetful \

@@ -9,7 +9,7 @@
 //   facetful query file.facetful ["select …"] [--table name=other.facetful …] [--udf module.mjs …]
 //   facetful materialize in.facetful "select …" out.facetful [--table name=path …] [--udf …]
 //   facetful pack|unpack in.facetful out.facetful
-//   facetful split in.facetful first.facetful second.facetful --columns a,b
+//   facetful split in.facetful first.facetful second.facetful (--columns a,b | --first-columns a,b)
 //   facetful sizes file.facetful [--gzip] [--quality N]
 //   facetful order file.facetful [--gzip] [--quality N] [--depth N] [--confirm]
 //   facetful publish file.facetful [out-dir] [--no-pack]
@@ -38,7 +38,7 @@ const usage = () => {
        facetful materialize in.facetful "select …" out.facetful [--table name=path …] [--udf module.mjs …]
        facetful pack in.facetful out.facetful      the packed form: smaller to download
        facetful unpack in.facetful out.facetful
-       facetful split in.facetful first.facetful second.facetful --columns a,b
+       facetful split in.facetful first.facetful second.facetful (--columns a,b | --first-columns a,b)
        facetful sizes file.facetful [--gzip] [--quality 0-11] [--jobs N]
        facetful order file.facetful [--gzip] [--quality 0-11] [--depth N] [--jobs N] [--confirm]
        facetful publish file.facetful [out-dir] [--no-pack]

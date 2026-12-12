@@ -62,13 +62,12 @@ limit 15</textarea>
 
   const t0 = performance.now();
   try {
-    db = await Facetful.open({
+    db = Facetful.start({
       wasmUrl: "/target/wasm32-unknown-unknown/release/facetful_wasm.wasm",
       workerUrl: new URL("/js/facetful/worker.js", location.href),
       hyparquetUrl: new URL("/web/spike-bench/node_modules/hyparquet/src/index.js", location.href).href,
     });
-    const buf = await (await fetch("/spikes/facet-spike/data-200000.facetful")).arrayBuffer();
-    const { rows } = await db.load("t", buf);
+    const { rows } = await db.loadUrl("t", "/spikes/facet-spike/data-200000.facetful");
     el("status").textContent =
       `ready — ${rows.toLocaleString()} rows loaded in ${(performance.now() - t0).toFixed(0)} ms (engine + image, cold)`;
     run();

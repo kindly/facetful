@@ -356,15 +356,113 @@ pub(super) fn where_mask<S: ReadAt>(
     for bits in &cached {
         and_bitmap(&mut keep, bits);
     }
-    if pending.is_empty() {
-        return Ok(Some(keep));
+    if !pending.is_empty() {
+        evaluate_pending(table, g, rows, pending, dicts, cols, search, MaskTarget::Bytes(&mut keep))?;
     }
-    let n_groups = table.group_count();
-    let store = |table: &mut Table<S>, c: &Conjunct, m: &[u8], keep: &mut [u8]| {
-        table.masks().put(&c.key, g, n_groups, Rc::new(pack_bits(m)), c.like.clone());
-        for (k, &b) in keep.iter_mut().zip(m) {
-            *k &= b;
+    Ok(Some(keep))
+}
+
+fn dict_equality<'a>(expr: &'a Bound, dicts: &Dicts) -> Option<(usize, &'a str)> {
+    let Bound::Binary { op: BinOp::Eq, lhs, rhs, .. } = expr else { return None };
+    let (Bound::Column { index, .. }, Bound::Str(lit)) = (&**lhs, &**rhs) else { return None };
+    dicts.contains_key(index).then_some((*index, lit))
+}
+
+/// Pack dictionary equality directly into the cache representation. A
+/// missing literal matches nothing, and NULLs never pass the comparison.
+fn dict_eq_bits(codes: &[u16], code: Option<usize>, valid: Option<&[u8]>) -> Vec<u8> {
+    let mut bits = vec![0u8; codes.len().div_ceil(8)];
+    let Some(code) = code else { return bits };
+    let code = code as u16;
+    let mut chunks = codes.chunks_exact(8);
+    for (byte, c) in bits.iter_mut().zip(&mut chunks) {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let v = u16x8(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+            *byte = u16x8_bitmask(u16x8_eq(v, u16x8_splat(code)));
         }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        for (j, &x) in c.iter().enumerate() {
+            *byte |= ((x == code) as u8) << j;
+        }
+    }
+    for (j, &x) in chunks.remainder().iter().enumerate() {
+        bits[codes.len() / 8] |= ((x == code) as u8) << j;
+    }
+    if let Some(valid) = valid {
+        for (b, v) in bits.iter_mut().zip(valid) {
+            *b &= v;
+        }
+    }
+    bits
+}
+
+/// The grouped-count kernel walks set bits. Combine the very same packed
+/// masks we cache, even on a miss or with a zero-byte cache budget.
+pub(super) fn keep_words<S: ReadAt>(
+    table: &mut Table<S>,
+    g: usize,
+    rows: usize,
+    sh: &Shared,
+    cols: &mut Cols,
+) -> Result<Vec<u64>, FormatError> {
+    let mut words = vec![u64::MAX; rows.div_ceil(64)];
+    let mut pending = Vec::new();
+    for c in &sh.conjuncts {
+        match table.masks().get(&c.key, g) {
+            Some(bits) => and_words(&mut words, &bits),
+            None => {
+                let Some((col, lit)) = dict_equality(&c.expr, &sh.dicts) else {
+                    pending.push(c);
+                    continue;
+                };
+                sh.load(table, g, cols, &[col], rows)?;
+                let (GroupCol::Dict { codes, dict }, valid) = &cols[&col] else { unreachable!() };
+                let code = dict.iter().position(|s| s.as_str() == lit);
+                let bits = dict_eq_bits(codes, code, valid.as_deref().map(Vec::as_slice));
+                and_words(&mut words, &bits);
+                let groups = table.group_count();
+                table.masks().put(&c.key, g, groups, Rc::new(bits), None);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        evaluate_pending(table, g, rows, pending, &sh.dicts, cols, &sh.search, MaskTarget::Words(&mut words))?;
+    }
+    if rows % 64 != 0 {
+        *words.last_mut().unwrap() &= (1u64 << (rows % 64)) - 1;
+    }
+    Ok(words)
+}
+
+enum MaskTarget<'a> {
+    Bytes(&'a mut [u8]),
+    Words(&'a mut [u64]),
+}
+
+fn evaluate_pending<S: ReadAt>(
+    table: &mut Table<S>,
+    g: usize,
+    rows: usize,
+    pending: Vec<&Conjunct>,
+    dicts: &Dicts,
+    cols: &mut Cols,
+    search: &SearchCtx,
+    mut keep: MaskTarget,
+) -> Result<(), FormatError> {
+    let n_groups = table.group_count();
+    let mut store = |table: &mut Table<S>, c: &Conjunct, m: &[u8]| {
+        let bits = pack_bits(m);
+        match &mut keep {
+            MaskTarget::Words(words) => and_words(words, &bits),
+            MaskTarget::Bytes(bytes) => {
+                for (k, &b) in bytes.iter_mut().zip(m) {
+                    *k &= b;
+                }
+            }
+        }
+        table.masks().put(&c.key, g, n_groups, Rc::new(bits), c.like.clone());
     };
     // contains-LIKE extending a cached needle: verify only the rows the
     // superset admits, straight off the image — no blob scan, no column copy
@@ -373,7 +471,7 @@ pub(super) fn where_mask<S: ReadAt>(
         #[cfg(feature = "search")]
         if let Some(spec) = &c.search {
             let m = super::search::group_mask(table, g, rows, spec, dicts)?;
-            store(table, c, &m, &mut keep);
+            store(table, c, &m);
             continue;
         }
         let narrowed = c.like.as_ref().and_then(|lk| {
@@ -400,7 +498,7 @@ pub(super) fn where_mask<S: ReadAt>(
                 .flatten()
         });
         if let Some(m) = narrowed {
-            store(table, c, &m, &mut keep);
+            store(table, c, &m);
             continue;
         }
         // integer comparison straight off the raw narrow segment — widening
@@ -474,7 +572,7 @@ pub(super) fn where_mask<S: ReadAt>(
                 .flatten()
         });
         match int_fast {
-            Some(m) => store(table, c, &m, &mut keep),
+            Some(m) => store(table, c, &m),
             None => full.push(c),
         }
     }
@@ -500,8 +598,8 @@ pub(super) fn where_mask<S: ReadAt>(
                 }
                 _ => (0..rows).map(|i| (v.bool3_at(i) == Some(true)) as u8).collect(),
             };
-            store(table, c, &m, &mut keep);
+            store(table, c, &m);
         }
     }
-    Ok(Some(keep))
+    Ok(())
 }

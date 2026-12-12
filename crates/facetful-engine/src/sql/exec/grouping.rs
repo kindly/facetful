@@ -295,7 +295,7 @@ pub(super) fn dense_dim<S: ReadAt>(table: &mut Table<S>, index: usize) -> Option
         (def.ty, def.is_dict())
     };
     if is_dict {
-        return Some((DirectDim::Dict, table.dictionary(index).ok()?.len() + 1));
+        return Some((DirectDim::Dict, table.dictionary_rc(index).ok()?.len() + 1));
     }
     let int_lane = matches!(
         cty,

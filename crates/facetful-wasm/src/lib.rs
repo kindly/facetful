@@ -1850,6 +1850,17 @@ pub extern "C" fn image_pack_shares(h: usize) -> usize {
 #[no_mangle]
 #[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn image_split(h: usize, names: *const u8, names_len: usize, id: u64) -> usize {
+    split_named(h, names, names_len, id, false)
+}
+
+/// Like image_split, with the requested columns in the first download.
+#[no_mangle]
+pub extern "C" fn image_split_first(h: usize, names: *const u8, names_len: usize, id: u64) -> usize {
+    split_named(h, names, names_len, id, true)
+}
+
+#[cfg_attr(feature = "small", optimize(size))]
+fn split_named(h: usize, names: *const u8, names_len: usize, id: u64, first: bool) -> usize {
     let src: &[u8] = image(h);
     let names = String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(names, names_len) }).into_owned();
     let cat = match facetful_engine::format::read::open(&src) {
@@ -1865,6 +1876,9 @@ pub extern "C" fn image_split(h: usize, names: *const u8, names_len: usize, id: 
                 return 0;
             }
         }
+    }
+    if first {
+        cols = (0..cat.schema.columns.len()).filter(|i| !cols.contains(i)).collect();
     }
     done(facetful_engine::format::split::split(&src, &cols, id | 1).map(|(a, b)| {
         let mut out = 2u32.to_le_bytes().to_vec();

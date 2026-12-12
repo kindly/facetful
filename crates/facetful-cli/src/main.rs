@@ -52,7 +52,7 @@ fn main() {
             eprintln!("       facetful query file.facetful [\"select …\"]   (no SQL = REPL)");
             eprintln!("       facetful materialize in.facetful \"select …\" out.facetful [--row-group-size N]");
             eprintln!("       facetful join left.facetful right.facetful out.facetful --on l=r[,l2=r2] [--columns a,b] [--inner]");
-            eprintln!("       facetful split in.facetful first.facetful second.facetful --columns a,b");
+            eprintln!("       facetful split in.facetful first.facetful second.facetful (--columns a,b | --first-columns a,b)");
             eprintln!("       facetful pack in.facetful out.facetful     (smaller to download; opens the same)");
             eprintln!("       facetful unpack in.facetful out.facetful");
             eprintln!("       facetful sizes file.facetful [--gzip]      (what each column costs to download)");
@@ -113,25 +113,28 @@ fn pack(args: &[String], packing: bool) {
 
 // ---------------- split ----------------
 
-/// Write an image as two with the same row groups: the named columns in the
-/// second, the rest in the first. A page opens the first and attaches the
+/// Write an image as two with the same row groups, naming either part's
+/// columns. A page opens the first and attaches the
 /// second when it arrives (`db.attach`); they share a random split id.
 fn split(args: &[String]) {
     use std::hash::{BuildHasher, Hasher};
     let usage = || -> ! {
-        eprintln!("usage: facetful split in.facetful first.facetful second.facetful --columns a,b");
+        eprintln!("usage: facetful split in.facetful first.facetful second.facetful (--columns a,b | --first-columns a,b)");
         exit(2);
     };
     let mut pos = Vec::new();
-    let mut columns: Option<String> = None;
+    let mut columns = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--columns" => columns = Some(it.next().cloned().unwrap_or_else(|| usage())),
+            "--columns" | "--first-columns" if columns.is_none() => {
+                columns = Some((a == "--first-columns", it.next().unwrap_or_else(|| usage())));
+            }
+            _ if a.starts_with("--") => usage(),
             _ => pos.push(a.as_str()),
         }
     }
-    let (&[input, first, second], Some(columns)) = (pos.as_slice(), columns) else { usage() };
+    let (&[input, first, second], Some((first_columns, columns))) = (pos.as_slice(), columns) else { usage() };
     let fail = |e: String| -> ! {
         eprintln!("{e}");
         exit(1);
@@ -146,6 +149,11 @@ fn split(args: &[String]) {
             cat.schema.columns.iter().position(|c| c.name == n).unwrap_or_else(|| fail(format!("{input} has no column {n:?}")))
         })
         .collect();
+    let cols = if first_columns {
+        (0..cat.schema.columns.len()).filter(|i| !cols.contains(i)).collect()
+    } else {
+        cols
+    };
     // random: std's per-process hasher keys (never 0)
     let id = std::collections::hash_map::RandomState::new().build_hasher().finish() | 1;
     let (a, b) = fmt::split::split(&src, &cols, id).unwrap_or_else(|e| fail(format!("split: {e:?}")));

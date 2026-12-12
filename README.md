@@ -31,8 +31,9 @@ are designed around repeated queries over immutable datasets.
   download and `facetful order` looks for a row order that compresses
   better.
 - **Split images**: `facetful split` writes an image as two files with the
-  same rows. The page loads the first (the columns its filters and totals
-  need) and can answer, then `attach()`es the second; SQL sees one table.
+  same rows. Use `--first-columns country,status,capacity` to name the
+  fields needed immediately. The page can query those fields while it
+  downloads the second file for `attach()`. SQL sees one table.
 - **Parquet input**: when the source can only be Parquet at runtime,
   `openParquet()` transcodes in the browser (hyparquet + the same Rust
   compiler the CLI uses), caches the image in OPFS keyed by content hash, and
@@ -67,7 +68,7 @@ Then load it in the browser:
 ```js
 import { Facetful } from "facetful";
 
-const db = await Facetful.open();
+const db = Facetful.start({ build: "lite" });
 await db.loadUrl("plants", "plants.facetful"); // opens as it downloads, no conversion
 
 const r = await db.query(`

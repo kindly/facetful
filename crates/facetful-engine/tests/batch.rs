@@ -153,3 +153,65 @@ fn spike_facet_interaction_agrees() {
     let ordered = vec![true; refs.len()];
     check(&mut t, &refs, &ordered);
 }
+
+#[test]
+fn single_facet_keeps_discovery_order_across_groups_and_windows() {
+    let mut t = table();
+    // The first matching row is us, although eu has dictionary code zero.
+    // The final group adds a NULL and ties us with asia.
+    let sql = "select region, count(*) as n from t where year >= 2001 and capacity > 0 group by region";
+    let query = |t: &mut Table<Vec<u8>>, suffix: &str| {
+        let r = run_query(t, &format!("{sql}{suffix}")).unwrap();
+        assert_eq!(r.scanned_groups, 2);
+        assert!(matches!(r.cols.as_ref().unwrap()[0], OutCol::Dict { .. }));
+        rows_of(r).1
+    };
+    for budget in [0, 1, 1024] {
+        t.masks().set_budget(budget);
+        for _ in 0..2 {
+            assert_eq!(query(&mut t, ""), [["us", "2"], ["eu", "2"], ["asia", "2"], ["NULL", "1"]]);
+            assert_eq!(query(&mut t, " limit 2 offset 1"), [["eu", "2"], ["asia", "2"]]);
+            assert_eq!(query(&mut t, " order by n desc limit 2"), [["us", "2"], ["eu", "2"]]);
+        }
+    }
+    // Ordinary COUNT(column) still ignores NULLs in the argument.
+    let other = "select region, count(capacity) as n from t group by region order by region";
+    check(&mut t, &[other], &[true]);
+}
+
+#[test]
+fn packed_facet_masks_match_general_aggregation_at_word_boundaries() {
+    let schema = Schema {
+        columns: vec![ColumnDef { name: "k".into(), ty: ColumnType::Utf8, flags: flags::DICTIONARY | flags::CODES_U8 }],
+    };
+    let dict = DictData { offsets: vec![0, 1, 2, 3], bytes: b"abc".to_vec() };
+    let mut w = Writer::new(schema, vec![], 129, &[Some(dict)]);
+    for rows in [129, 128, 65, 64, 63, 1] {
+        let codes: Vec<u8> = (0..rows).map(|i| [2, 0, 1][i % 3]).collect();
+        w.write_group(rows as u32, &[ColumnChunk { data: SegmentData::Codes8(&codes), validity: None, null_count: 0 }]);
+    }
+    let mut t = Table::open(w.finish()).unwrap();
+    for filter in ["", " where k <> 'b'", " where k = 'c' and k <> 'b'", " where k = 'z'", " where k <> 'z'"] {
+        let sql = format!("select k, count(*) as n from t{filter} group by k");
+        // This projection forces the general executor and its byte mask.
+        let reference = sql.replace("count(*)", "count(*) + 0");
+        let first = rows_of(run_query(&mut t, &sql).unwrap());
+        assert_eq!(first, rows_of(run_query(&mut t, &reference).unwrap()), "{sql}");
+        assert_eq!(first, rows_of(run_query(&mut t, &sql).unwrap()), "{sql} (cached)");
+        check(&mut t, &[&sql], &[false]);
+    }
+}
+
+#[test]
+fn dictionary_equality_excludes_nulls_even_without_a_cache() {
+    let mut t = table();
+    // NULL has the same stored byte as eu. Only the four valid eu rows count.
+    let sql = "select region, count(*) as n from t where region = 'eu' group by region";
+    for budget in [0, 1024] {
+        t.masks().set_budget(budget);
+        for _ in 0..2 {
+            assert_eq!(rows_of(run_query(&mut t, sql).unwrap()).1, [["eu", "4"]]);
+            assert_eq!(rows_of(run_query(&mut t, "select count(*) from t where region = 'eu'").unwrap()).1, [["4"]]);
+        }
+    }
+}
