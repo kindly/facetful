@@ -1224,6 +1224,34 @@ pub extern "C" fn query_run_opts(t: usize, sql_ptr: *const u8, sql_len: usize, f
     Box::into_raw(Box::new(outcome)) as usize
 }
 
+/// Experimental fast entry. Zero asks the worker to install General and
+/// submit the original batch there. Bit 2 requests single-query ordering.
+/// No UDF is invoked on this path.
+#[cfg(feature = "facet-base")]
+#[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
+pub extern "C" fn query_facets(t: usize, sql_ptr: *const u8, sql_len: usize, flags: u32) -> usize {
+    facetful_engine::set_clock(clock);
+    let bytes = unsafe { core::slice::from_raw_parts(sql_ptr, sql_len) };
+    let Ok(all) = core::str::from_utf8(bytes) else { return 0 };
+    let single = flags & 4 != 0;
+    let srcs: Vec<_> = if single { vec![all] } else { all.split('\0').collect() };
+    let table = unsafe { &mut *(t as *mut T) };
+    let Some(results) = facetful_engine::sql::try_facets(table, &srcs, &mut WasmCatalog { base: t }, single) else {
+        return 0;
+    };
+    let outcomes: Vec<usize> = results.into_iter().map(|r| {
+        let (sg, tg) = (r.scanned_groups as u32, r.total_groups as u32);
+        let mut o = columnize(r, flags & 1 != 0, flags & 2 != 0);
+        if let Outcome::Ok { scanned, total, .. } = &mut o {
+            *scanned = sg;
+            *total = tg;
+        }
+        Box::into_raw(Box::new(o)) as usize
+    }).collect();
+    Box::into_raw(Box::new(outcomes)) as usize
+}
+
 /// Several statements in one call (design.sv d59): `sql_ptr..sql_len` holds
 /// them separated by NUL. Statements the fused kernel can run share masks
 /// and lanes; the rest run one by one. Returns a batch handle: `batch_len`

@@ -64,13 +64,44 @@ const MAX_DISTINCT_BITS: usize = 1 << 24;
 /// Classify a bound query; None when the fused kernel cannot run it
 /// (the caller executes it the ordinary way).
 pub(super) fn shape_of<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery) -> Option<Shape> {
+    classify(table, q, false)
+}
+
+#[cfg(feature = "facet-base")]
+pub(in crate::sql) fn try_family<S: ReadAt>(table: &mut Table<S>, qs: &[BoundQuery], single: bool) -> Option<Vec<QueryResult>> {
+    let mut shapes = Vec::with_capacity(qs.len());
+    for q in qs {
+        if let Some(filter) = &q.filter {
+            if !facet_filter(filter, &table.catalog().schema) {
+                return None;
+            }
+        }
+        // Single statements use discovery order for ties and LIMIT.
+        // Use exactly the existing single-count dispatch for grouped SQL.
+        let shape = if single && !q.group_by.is_empty() {
+            single_count(table, q)?
+        } else {
+            classify(table, q, true)?
+        };
+        if shape.key.is_none() && (single || q.filter.is_none())
+            && !shape.items.iter().all(|i| matches!(i, Item::CountStar | Item::SumInt(_) | Item::SumFloat(_)))
+        {
+            return None;
+        }
+        shapes.push(shape);
+    }
+    let refs: Vec<_> = qs.iter().collect();
+    execute_family(table, &refs, &shapes).ok()
+}
+
+fn classify<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery, allow_totals: bool) -> Option<Shape> {
     if !q.is_aggregate || q.group_by.len() > 1 {
         return None;
     }
     // an unfiltered totals query shares nothing with the family and the
     // ordinary path accumulates all its items in one pass; here each item
     // would be a pass over every row (measured slower at 1.5M rows)
-    if q.group_by.is_empty() && q.filter.is_none() {
+    if !allow_totals && q.group_by.is_empty() && q.filter.is_none() {
         return None;
     }
     let (key, lanes) = match q.group_by.first() {

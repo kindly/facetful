@@ -756,14 +756,17 @@ export class Engine {
    *  masks and lanes shared, one lean pass each — and the rest run in order.
    *  Returns one result per statement; a failing statement throws a
    *  QueryError naming its index. */
-  queryBatch(tableHandle, sqls, { dictText = false } = {}) {
+  queryBatch(tableHandle, sqls, { dictText = false } = {}, probe) {
     if (dictText !== false && dictText !== true && dictText !== "all") throw new Error(`dictText: expected true, false or "all", got ${JSON.stringify(dictText)}`);
     const bytes = this.enc.encode(sqls.join("\0"));
     const p = u32(this.w.alloc(bytes.byteLength));
     new Uint8Array(this.mem(), p, bytes.byteLength).set(bytes);
     const flags = dictText === "all" ? 3 : dictText ? 1 : 0;
-    const h = this.w.query_batch(tableHandle, p, bytes.byteLength, flags);
+    const h = probe
+      ? this.w.query_facets(tableHandle, p, bytes.byteLength, flags | (probe === "query" ? 4 : 0))
+      : this.w.query_batch(tableHandle, p, bytes.byteLength, flags);
     this.w.dealloc(p, bytes.byteLength);
+    if (!h) return null; // optional facet-only entry declined the whole batch
     const n = this.w.batch_len(h);
     const handles = [];
     for (let i = 0; i < n; i++) handles.push(this.w.batch_outcome(h, i));

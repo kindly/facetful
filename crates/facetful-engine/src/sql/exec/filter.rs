@@ -362,10 +362,72 @@ pub(super) fn where_mask<S: ReadAt>(
     Ok(Some(keep))
 }
 
-fn dict_equality<'a>(expr: &'a Bound, dicts: &Dicts) -> Option<(usize, &'a str)> {
+fn dict_equality(expr: &Bound) -> Option<(usize, &str)> {
     let Bound::Binary { op: BinOp::Eq, lhs, rhs, .. } = expr else { return None };
     let (Bound::Column { index, .. }, Bound::Str(lit)) = (&**lhs, &**rhs) else { return None };
-    dicts.contains_key(index).then_some((*index, lit))
+    Some((*index, lit))
+}
+
+// These predicates have a complete implementation over decoded lanes,
+// independent of a particular row group's encoding or cache state.
+#[cfg(feature = "facet-base")]
+enum FacetTest<'a> {
+    In(usize, &'a [Bound]),
+    Range(usize, i64, i64, bool),
+}
+
+#[cfg(feature = "facet-base")]
+fn facet_test<'a>(expr: &'a Bound, schema: &crate::format::Schema) -> Option<FacetTest<'a>> {
+    if let Bound::Call { func, args, .. } = expr {
+        if let ("in", [Bound::Column { index, .. }, choices @ ..]) = (func.name, args.as_slice()) {
+            if schema.columns[*index].is_dict() && choices.iter().all(|b| matches!(b, Bound::Str(_))) {
+                return Some(FacetTest::In(*index, choices));
+            }
+        }
+    }
+    let (col, lo, hi, invert) = int_cmp_lit(expr)?;
+    Some(FacetTest::Range(col, lo, hi, invert))
+}
+
+#[cfg(feature = "facet-base")]
+pub(super) fn facet_filter(expr: &Bound, schema: &crate::format::Schema) -> bool {
+    match expr {
+        Bound::Binary { op: BinOp::And, lhs, rhs, .. } => facet_filter(lhs, schema) && facet_filter(rhs, schema),
+        _ => dict_equality(expr).is_some_and(|(col, _)| schema.columns[col].is_dict())
+            || facet_test(expr, schema).is_some(),
+    }
+}
+
+#[cfg(feature = "facet-base")]
+fn facet_bits<S: ReadAt>(
+    test: FacetTest<'_>, table: &mut Table<S>, g: usize, rows: usize, sh: &Shared, cols: &mut Cols,
+) -> Result<Vec<u8>, FormatError> {
+    let col = match test { FacetTest::In(c, _) | FacetTest::Range(c, ..) => c };
+    sh.load(table, g, cols, &[col], rows)?;
+    let (lane, valid) = &cols[&col];
+    let mut bits = vec![0u8; rows.div_ceil(8)];
+    match (test, lane) {
+        (FacetTest::In(_, choices), GroupCol::Dict { codes, dict }) => {
+            let hits: Vec<_> = dict.iter().map(|s| {
+                choices.iter().any(|b| matches!(b, Bound::Str(lit) if s.as_str() == lit)) as u8
+            }).collect();
+            for (i, &code) in codes.iter().enumerate() {
+                bits[i / 8] |= hits.get(code as usize).copied().unwrap_or(0) << (i % 8);
+            }
+        }
+        (FacetTest::Range(_, lo, hi, inv), GroupCol::I64(vals)) => {
+            for (i, &v) in vals.iter().enumerate() {
+                bits[i / 8] |= (((lo <= v && v <= hi) != inv) as u8) << (i % 8);
+            }
+        }
+        _ => unreachable!("validated facet column"),
+    }
+    if let Some(valid) = valid {
+        for (b, v) in bits.iter_mut().zip(valid.iter()) {
+            *b &= v;
+        }
+    }
+    Ok(bits)
 }
 
 /// Pack dictionary equality directly into the cache representation. A
@@ -413,14 +475,23 @@ pub(super) fn keep_words<S: ReadAt>(
         match table.masks().get(&c.key, g) {
             Some(bits) => and_words(&mut words, &bits),
             None => {
-                let Some((col, lit)) = dict_equality(&c.expr, &sh.dicts) else {
-                    pending.push(c);
-                    continue;
+                let bits = if let Some((col, lit)) = dict_equality(&c.expr).filter(|(col, _)| sh.dicts.contains_key(col)) {
+                    sh.load(table, g, cols, &[col], rows)?;
+                    let (GroupCol::Dict { codes, dict }, valid) = &cols[&col] else { unreachable!() };
+                    let code = dict.iter().position(|s| s.as_str() == lit);
+                    dict_eq_bits(codes, code, valid.as_deref().map(Vec::as_slice))
+                } else {
+                    #[cfg(feature = "facet-base")]
+                    let extra = facet_test(&c.expr, &table.catalog().schema)
+                        .map(|test| facet_bits(test, table, g, rows, sh, cols)).transpose()?;
+                    #[cfg(not(feature = "facet-base"))]
+                    let extra: Option<Vec<u8>> = None;
+                    let Some(bits) = extra else {
+                        pending.push(c);
+                        continue;
+                    };
+                    bits
                 };
-                sh.load(table, g, cols, &[col], rows)?;
-                let (GroupCol::Dict { codes, dict }, valid) = &cols[&col] else { unreachable!() };
-                let code = dict.iter().position(|s| s.as_str() == lit);
-                let bits = dict_eq_bits(codes, code, valid.as_deref().map(Vec::as_slice));
                 and_words(&mut words, &bits);
                 let groups = table.group_count();
                 table.masks().put(&c.key, g, groups, Rc::new(bits), None);
@@ -441,6 +512,7 @@ enum MaskTarget<'a> {
     Words(&'a mut [u64]),
 }
 
+#[cfg_attr(feature = "facet-base", inline(never))]
 fn evaluate_pending<S: ReadAt>(
     table: &mut Table<S>,
     g: usize,

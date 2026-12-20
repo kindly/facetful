@@ -79,49 +79,38 @@ function report(names) {
   }
 }
 
-// Bounds for a future experiment. There is no loader for these cuts.
-// Keep every Lite export except prepared results, and every indirect target.
-// The second cut would need new filter code to replace eval_vec fallbacks.
 if (name === "lite") {
-  const stops = new Set([one(/3sql4exec15execute_generalNt/)]);
-  const roots = [...exported].filter(([n]) => !n.startsWith("prepared_")).map(([, fn]) => fn);
   optimize(input, "lite.wasm");
-  for (const out of ["base-general", "base-eval"]) {
-    if (out === "base-eval") stops.add(one(/3sql4exec4eval8eval_vec$/));
-    const keep = reachable([...roots, ...indirect], stops);
-    const moved = [...calls.keys()].filter((fn) => !keep.has(fn));
-    write(out + ".list", moved.join("\n") + "\n");
-    run(
-      "wasm-split",
-      [input, ...flags, "--split-funcs=@" + out + ".list", "-o1", out + ".raw", "-o2", out + "-rest.raw"],
-      { stdio: "inherit" },
-    );
-    optimize(out + ".raw", out + ".wasm");
-  }
-  report(["lite", "base-general", "base-eval"]);
+  report(["lite"]);
   process.exit(0);
 }
 
-// The dispatch sites are guarded by search syntax or live index state.
-// The exported roots cover explicit index operations and suggestions.
-// Audit both ends. A new caller (including one created by LTO) requires
-// checking its guard before accepting a new boundary.
-const callers = new Map([
-  [one(/3sql4exec6search5parse$/), /6search7spec_of$/],
-  [one(/3sql4exec6search10group_maskNt/), /6filter16evaluate_pendingNt/],
-  [one(/3sql4exec6search11eval_search$/), /4eval13eval_call_vec$/],
-  [one(/3sql4exec6search9eval_rank$/), /4eval13eval_call_vec$/],
-  [one(/3SrcE11start_indexB/), /9TableLoad.*3SrcE4takeB/],
-  [one(/3SrcE18begin_search_indexB/), /^load_finish$/],
-  [one(/3SrcE17search_index_stepB/), /^table_attach$/],
-  [one(/12search_indexNt\w+_11SearchIndex5merge$/), /^table_attach$/],
-]);
+const base = name === "base";
+const primaryName = base ? "base" : "core";
+const secondaryName = base ? "general" : "search";
+// Audit each direct caller of a deferred function, including calls created by LTO.
+// Search uses syntax or index state. The facet split has one internal gate.
+// query_facets validates every filter before entering execute_family.
+// Other SQL and prepared results go straight to General.
+const callers = base
+  ? new Map([[one(/6filter16evaluate_pendingNt.*3SrcEB/), /5batch14execute_familyNt/]])
+  : new Map([
+      [one(/3sql4exec6search5parse$/), /6search7spec_of$/],
+      [one(/3sql4exec6search10group_maskNt/), /6filter16evaluate_pendingNt/],
+      [one(/3sql4exec6search11eval_search$/), /4eval13eval_call_vec$/],
+      [one(/3sql4exec6search9eval_rank$/), /4eval13eval_call_vec$/],
+      [one(/3SrcE11start_indexB/), /9TableLoad.*3SrcE4takeB/],
+      [one(/3SrcE18begin_search_indexB/), /^load_finish$/],
+      [one(/3SrcE17search_index_stepB/), /^table_attach$/],
+      [one(/12search_indexNt\w+_11SearchIndex5merge$/), /^table_attach$/],
+    ]);
 const gates = new Set(callers.keys());
-for (const [name, fn] of exported) if (/^(table_.*search|load_index_|search_suggest_)/.test(name)) gates.add(fn);
+const deferred = base ? /^(prepared_|query_run|query_batch$)/ : /^(table_.*search|load_index_|search_suggest_)/;
+for (const [symbol, fn] of exported) if (deferred.test(symbol)) gates.add(fn);
 
 const core = reachable([...exported.values(), ...indirect], gates);
-const search = reachable(gates, new Set());
-const moved = [...search].filter((fn) => !core.has(fn)).sort();
+const secondaryFns = reachable(gates, new Set());
+const moved = [...secondaryFns].filter((fn) => !core.has(fn)).sort();
 assert.ok(moved.length > gates.size);
 for (const name of indirect) assert.ok(!gates.has(name), name);
 const edges = [];
@@ -133,37 +122,37 @@ for (const fn of core) {
   }
 }
 assert.equal(edges.length, callers.size);
-write("boundary.txt", edges.sort().join("\n") + "\n");
-write("search.list", moved.join("\n") + "\n");
-console.log("Search functions:", moved.length, "direct calls across the boundary:", edges.length);
+write(secondaryName + "-boundary.txt", edges.sort().join("\n") + "\n");
+write(secondaryName + ".list", moved.join("\n") + "\n");
+console.log(secondaryName + " functions:", moved.length, "direct calls across the boundary:", edges.length);
 
 const id =
-  "facetful-" + createHash("sha256").update(read(input)).update(read("search.list")).digest("hex").slice(0, 24);
+  "facetful-" +
+  createHash("sha256")
+    .update(read(input))
+    .update(read(secondaryName + ".list"))
+    .digest("hex")
+    .slice(0, 24);
 run(
   "wasm-split",
   [
     input,
     ...flags,
-    "--split-funcs=@search.list",
+    "--split-funcs=@" + secondaryName + ".list",
     "--import-namespace=" + id,
     "--placeholder-namespace=" + id,
     "-o1",
-    "core.raw",
+    primaryName + ".raw",
     "-o2",
-    "search.raw",
+    secondaryName + ".raw",
   ],
   { stdio: "inherit" },
 );
-for (const [infile, out] of [
-  [input, "full"],
-  ["core.raw", "core"],
-  ["search.raw", "search"],
-]) {
-  optimize(infile, out + ".wasm");
-}
+if (!base) optimize(input, "full.wasm");
+for (const n of [primaryName, secondaryName]) optimize(n + ".raw", n + ".wasm");
 const moduleOf = (n) => new WebAssembly.Module(read(n + ".wasm"));
-const primary = moduleOf("core");
-const secondary = moduleOf("search");
+const primary = moduleOf(primaryName);
+const secondary = moduleOf(secondaryName);
 const env = { opfs_read: () => -1, udf_call: () => -1, now_ms: Date.now };
 const missing = {};
 for (const entry of WebAssembly.Module.imports(primary)) {
@@ -183,4 +172,4 @@ const before = tables.map((t) => Array.from({ length: t.length }, (_, i) => t.ge
 new WebAssembly.Instance(secondary, { [id]: exports });
 const changed = before.flatMap((slots, i) => slots.filter((fn, j) => fn !== tables[i].get(j)));
 assert.equal(changed.length, Object.keys(missing).length, "unexpected table patch");
-report(["full", "core", "search"]);
+report([base ? "lite" : "full", primaryName, secondaryName]);

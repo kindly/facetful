@@ -117,6 +117,30 @@ pub fn run_query_with<S: ReadAt>(
     execute_sql_with(table, src, cat).map(|(_, r)| r)
 }
 
+/// Probe the whole batch before touching any rows. A miss can be retried
+/// through run_batch_with after loading General, including its diagnostics.
+#[cfg(feature = "facet-base")]
+#[cfg_attr(feature = "small", optimize(size))]
+pub fn try_facets<S: ReadAt>(
+    table: &mut Table<S>,
+    srcs: &[&str],
+    cat: &mut dyn Catalog<S>,
+    single: bool,
+) -> Option<Vec<exec::QueryResult>> {
+    let schema = table.catalog().schema.clone();
+    let mut bound = Vec::with_capacity(srcs.len());
+    for src in srcs {
+        let q = parse_query(src).ok()?;
+        if !q.with.is_empty() || q.from_subquery.is_some() || !q.joins.is_empty()
+            || resolve_name(&q.from, &[], cat) != Some(Target::Base)
+        {
+            return None;
+        }
+        bound.push(binder::Binder::new(&schema).bind_query(&q).ok()?);
+    }
+    exec::try_family(table, &bound, single)
+}
+
 /// Several statements at once (design.sv d59): the ones the fused kernel can
 /// run — single-table, at most one dictionary GROUP BY key, count/sum items,
 /// any WHERE — share masks and lanes and run as one pass each; the others

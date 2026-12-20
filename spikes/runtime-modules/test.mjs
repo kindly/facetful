@@ -9,6 +9,10 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { check } from "./check.mjs";
 
+const bench = process.argv.includes("--bench");
+const gem = process.argv.includes("--gem");
+const serve = bench && (await import("./network.mjs")).network(gem);
+
 globalThis.Worker = class extends Worker {
   constructor(url) {
     super(new URL("./node-worker.mjs", import.meta.url), { workerData: String(url) });
@@ -19,8 +23,8 @@ const root = new URL("../../", import.meta.url);
 const counts = new Map();
 const result = Promise.withResolvers();
 const page = `<script type=module>
-import { check } from "/spikes/runtime-modules/check.mjs";
-check(location.origin).then(data=>({data}), e=>({error:e.stack || String(e)}))
+import { check, benchmark } from "/spikes/runtime-modules/check.mjs";
+(${bench} ? benchmark(location.origin,${gem}) : check(location.origin)).then(data=>({data}), e=>({error:e.stack || String(e)}))
 .then(r=>fetch("/done",{method:"POST",body:JSON.stringify(r)}));
 </script>`;
 const server = createServer(async (req, res) => {
@@ -36,8 +40,17 @@ const server = createServer(async (req, res) => {
     result.resolve(JSON.parse(text));
     return;
   }
+  if (path.endsWith("/search.wasm") || path.endsWith("/general.wasm")) {
+    counts.set(mode, (counts.get(mode) ?? 0) + 1);
+  }
+  res.setHeader(
+    "Content-Type",
+    path.endsWith(".wasm") ? "application/wasm" : path.endsWith("js") ? "text/javascript" : "application/octet-stream",
+  );
+  res.setHeader("Cache-Control", "no-store");
+  if (bench && serve(path, res)) return;
   if (
-    !/^\/(js\/facetful\/[\w-]+\.js|spikes\/runtime-modules\/(worker|check)\.mjs|spikes\/facet-spike\/data-200000(\.part[12])?\.facetful|target\/runtime-modules\/(core|full|search)\.wasm)$/.test(
+    !/^\/(js\/facetful\/[\w-]+\.js|spikes\/runtime-modules\/(worker|check)\.mjs|spikes\/facet-spike\/data-200000(\.part[12])?\.facetful|target\/runtime-modules\/(core|full|search|base|lite|general)\.wasm)$/.test(
       path,
     )
   ) {
@@ -45,20 +58,14 @@ const server = createServer(async (req, res) => {
     return;
   }
   const bytes = readFileSync(new URL(path.slice(1), root));
-  if (path.endsWith("/search.wasm")) {
-    const n = (counts.get(mode) ?? 0) + 1;
-    counts.set(mode, n);
-    if (mode === "retry") {
-      if (n === 1) return res.writeHead(503).end();
-      if (n === 2) bytes[bytes.indexOf("facetful-") + 10] ^= 1;
-      if (n === 3) await new Promise((r) => setTimeout(r, 100));
-    }
+  if (mode === "general-retry" && path.endsWith("/general.wasm") && counts.get(mode) === 1)
+    return res.writeHead(503).end();
+  if (mode === "retry" && path.endsWith("/search.wasm")) {
+    const n = counts.get(mode);
+    if (n === 1) return res.writeHead(503).end();
+    if (n === 2) bytes[bytes.indexOf("facetful-") + 10] ^= 1;
+    if (n === 3) await new Promise((r) => setTimeout(r, 100));
   }
-  res.setHeader(
-    "Content-Type",
-    path.endsWith(".wasm") ? "application/wasm" : path.endsWith("js") ? "text/javascript" : "application/octet-stream",
-  );
-  res.setHeader("Cache-Control", "no-store");
   res.end(bytes);
 });
 server.listen(0, "127.0.0.1");
@@ -66,13 +73,16 @@ await once(server, "listening");
 const origin = "http://127.0.0.1:" + server.address().port;
 const profile = mkdtempSync(join(tmpdir(), "facetful-split-"));
 let browser;
-const timeout = setTimeout(() => {
-  console.error("Worker test timed out");
-  browser?.kill();
-  process.exit(1);
-}, 60000);
+const timeout = setTimeout(
+  () => {
+    console.error("Worker test timed out");
+    browser?.kill();
+    process.exit(1);
+  },
+  bench ? 180000 : 60000,
+);
 try {
-  console.log("Node", await check(origin));
+  if (!bench) console.log("Node", await check(origin));
   counts.clear();
   browser = spawn(
     process.env.FACETFUL_BROWSER || "chromium",

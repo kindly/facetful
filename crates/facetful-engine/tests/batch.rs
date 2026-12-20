@@ -215,3 +215,38 @@ fn dictionary_equality_excludes_nulls_even_without_a_cache() {
         }
     }
 }
+
+#[cfg(feature = "facet-base")]
+#[test]
+fn facet_probe_preserves_nulls_order_and_rejects_mixed_batches() {
+    use facetful_engine::sql::{try_facets, NoCatalog};
+
+    let mut t = table();
+    let sqls = [
+        "select count(*) as n, sum(capacity) as mw from t",
+        "select region, count(*) as n from t where year between 2000 and 2003 group by region order by n desc limit 2",
+        "select count(*) as n, sum(capacity) as mw from t where region in ('eu','us','eu') and year <> 2003",
+        "select count(*) as n, sum(capacity) as mw from t where region = 'missing'",
+    ];
+    // Compare against independent single statements on a fresh mask cache.
+    for sql in sqls {
+        let expected = rows_of(run_query(&mut table(), sql).unwrap());
+        let got = try_facets(&mut t, &[sql], &mut NoCatalog, true).unwrap();
+        assert_eq!(rows_of(got.into_iter().next().unwrap()), expected, "{sql}");
+    }
+    let results = try_facets(&mut t, &sqls, &mut NoCatalog, false).unwrap();
+    assert_eq!(results.into_iter().map(rows_of).collect::<Vec<_>>(),
+        run_batch(&mut table(), &sqls).into_iter().map(|r| rows_of(r.unwrap())).collect::<Vec<_>>());
+
+    for other in [
+        "select * from t",
+        "select count(*) from t where region like 'e%'",
+        "select count(*) from t where region in ('eu', null)",
+        "select count(*) from t where year > 2001 or region = 'eu'",
+        "select count(*) from t where capacity > 0.5",
+        "select missing from t",
+        "select (",
+    ] {
+        assert!(try_facets(&mut t, &[sqls[0], other], &mut NoCatalog, false).is_none(), "{other}");
+    }
+}

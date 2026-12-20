@@ -337,7 +337,7 @@ async function sha256hex(buffer) {
 
 // A custom worker entry can supply a different loader while using this same
 // message protocol, table registry and OPFS implementation.
-export async function handleMessage(e, { startEngine = instantiate, indexReady } = {}) {
+export async function handleMessage(e, { startEngine = instantiate, indexReady, loadGeneral } = {}) {
   const { id, cmd } = e.data;
   const reply = (msg, transfer = []) => postMessage({ id, ...msg }, transfer);
   try {
@@ -609,23 +609,24 @@ export async function handleMessage(e, { startEngine = instantiate, indexReady }
         handles.delete(e.data.handle);
       }
       reply({ ok: true });
-    } else if (cmd === "queryBatch") {
+    } else if (cmd === "queryBatch" || cmd === "query") {
       const handle = e.data.table ? tables.get(e.data.table) : lastTable;
       if (!handle) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
       const t0 = performance.now();
-      const results = engine.queryBatch(handle, e.data.sqls.map((s) => engine.bind(s, e.data.params)), { dictText: e.data.dictText ?? false });
-      // the batch's time on every result: the statements run interleaved,
-      // so there is no per-statement time (index.d.ts says not to sum them)
+      const batch = cmd === "queryBatch";
+      const sqls = (batch ? e.data.sqls : [e.data.sql]).map((s) => engine.bind(s, e.data.params));
+      const opts = { dictText: e.data.dictText ?? false };
+      let results;
+      if (loadGeneral) {
+        results = engine.queryBatch(handle, sqls, opts, cmd);
+        if (results === null) await loadGeneral();
+      }
+      results ??= batch ? engine.queryBatch(handle, sqls, opts) : [engine.query(handle, sqls[0], opts)];
+      // The batch runs interleaved. Report its time on every result.
       const elapsedMs = performance.now() - t0;
       for (const r of results) r.elapsedMs = elapsedMs;
-      reply({ ok: true, results }, results.flatMap(transferables));
-    } else if (cmd === "query") {
-      const handle = e.data.table ? tables.get(e.data.table) : lastTable;
-      if (!handle) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
-      const t0 = performance.now();
-      const result = engine.query(handle, engine.bind(e.data.sql, e.data.params), { dictText: e.data.dictText ?? false });
-      result.elapsedMs = performance.now() - t0;
-      reply({ ok: true, result }, transferables(result));
+      if (batch) reply({ ok: true, results }, results.flatMap(transferables));
+      else reply({ ok: true, result: results[0] }, transferables(results[0]));
     } else {
       throw new Error(`unknown command '${cmd}'`);
     }

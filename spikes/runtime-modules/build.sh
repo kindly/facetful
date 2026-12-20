@@ -23,3 +23,4 @@ build() {
 
 build full --features runtime-modules
 build lite --no-default-features
+build base --no-default-features --features facet-base

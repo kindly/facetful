@@ -16,6 +16,8 @@ write = []
 # search('q', col, …): word search over text columns (docs/full-text-search.sv).
 # Off for the lite build: cargo build -p facetful-wasm --no-default-features
 search = []
+# Opt-in Lite split for the facet startup experiment.
+facet-base = []
 # Preserve the dispatch points used by the split-build experiment through LTO.
 runtime-modules = ["search"]
 # Size-optimize the cold functions (parser, binder, joins, the search index,

@@ -14,6 +14,8 @@ facetful-engine = { path = "../facetful-engine", default-features = false }
 [features]
 default = ["search", "write"]
 search = ["facetful-engine/search"]
+# Opt-in Lite split for the facet startup experiment.
+facet-base = ["facetful-engine/facet-base"]
 runtime-modules = ["search", "facetful-engine/runtime-modules"]
 # joins, CTEs and subqueries, materialize and compileTable (Parquet):
 # everything that writes an image on a page. Off in the lite build.

@@ -9,7 +9,10 @@ let engine,
   pending,
   installed = false,
   fault;
-const searchUrl = new URL(import.meta.url).searchParams.get("search");
+const params = new URL(import.meta.url).searchParams;
+const general = params.has("general");
+const label = general ? "General" : "Search";
+const moduleUrl = params.get(label.toLowerCase());
 async function start(bytes, opfsRead) {
   const core = await WebAssembly.compile(bytes);
   const missing = Object.create(null);
@@ -19,7 +22,7 @@ async function start(bytes, opfsRead) {
     if (!match || (namespace && namespace !== match[1])) throw Error("invalid split core");
     namespace = match[1];
     missing[entry.name] = () => {
-      fault = Error("unloaded Search call at slot " + entry.name);
+      fault = Error("unloaded " + label + " call at slot " + entry.name);
       throw fault;
     };
   }
@@ -30,13 +33,13 @@ async function start(bytes, opfsRead) {
 }
 
 async function install() {
-  const response = await fetch(searchUrl);
-  if (!response.ok) throw Error("Search request failed: HTTP " + response.status);
+  const response = await fetch(moduleUrl);
+  if (!response.ok) throw Error(label + " request failed: HTTP " + response.status);
   const module = await WebAssembly.compile(await response.arrayBuffer());
   await init;
   if (!engine) throw Error("split core failed to initialize");
   const imports = WebAssembly.Module.imports(module);
-  if (!imports.length || imports.some((x) => x.module !== namespace)) throw Error("Search build mismatch");
+  if (!imports.length || imports.some((x) => x.module !== namespace)) throw Error(label + " build mismatch");
   // Active element segments replace the stubs synchronously. Never reuse a
   // worker after an error once table writes may have started.
   try {
@@ -70,9 +73,11 @@ self.onmessage = (event) => {
     init = handleMessage(event, { startEngine: start });
     return init;
   }
-  const direct = explicit.has(data.cmd) || data.searchColumns;
+  const direct = general ? data.cmd === "prepare" : explicit.has(data.cmd) || data.searchColumns;
   const statements = data.sqls ?? [data.sql, data.orderBy];
-  const candidate = direct || statements.some((s) => s && /search/i.test(s));
+  const candidate =
+    direct ||
+    (general ? data.cmd === "queryBatch" || data.cmd === "query" : statements.some((s) => s && /search/i.test(s)));
   const fail = (err) => postMessage({ id: data.id, error: err.message });
   if (fault) return fail(fault);
   if (!queue && (installed || !candidate)) {
@@ -82,6 +87,14 @@ self.onmessage = (event) => {
 
   const previous = queue;
   const dispatch = async () => {
+    // For Base, only Rust can recognize a facet batch. Hold subsequent
+    // messages until the probe and any General retry have both finished.
+    if (general) {
+      if (previous) await previous;
+      if (fault) throw fault;
+      if (!installed && direct) await install();
+      return handleMessage(event, { loadGeneral: installed ? undefined : install });
+    }
     // Explicit calls can start the module download before core init completes.
     // Queries need the Rust lexer first. Multiple callers share one install.
     if (!direct && !engine && candidate) {

@@ -31,6 +31,8 @@ mod plain;
 mod sort;
 mod topk;
 mod batch;
+#[cfg(feature = "facet-base")]
+pub(super) use batch::try_family;
 mod rowset;
 #[cfg(feature = "search")]
 mod search;
