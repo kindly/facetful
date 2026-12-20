@@ -278,8 +278,13 @@ impl<S: ReadAt> Table<S> {
         let mut other = other;
         #[cfg(feature = "search")]
         let index = {
-            self.search_index_step(usize::MAX)?;
-            other.search_index_step(usize::MAX)?;
+            // Ordinary split images can be attached before the search code is loaded.
+            if self.search_builder.is_some() {
+                self.search_index_step(usize::MAX)?;
+            }
+            if other.search_builder.is_some() {
+                other.search_index_step(usize::MAX)?;
+            }
             match (self.search_index.take(), other.search_index.take()) {
                 (a, None) => a,
                 (a, Some(b)) => {

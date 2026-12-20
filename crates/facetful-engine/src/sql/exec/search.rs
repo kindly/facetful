@@ -539,6 +539,7 @@ fn word_mask<S: ReadAt>(
 /// the rows line up and from each row's words elsewhere; phrases are checked
 /// in the text, as everywhere.
 #[cfg_attr(feature = "small", optimize(size))]
+#[cfg_attr(feature = "runtime-modules", inline(never))]
 pub(super) fn eval_search(args: &[Bound], ctx: &GroupCtx) -> VV {
     let rows = ctx.rows;
     let Bound::Str(q) = &args[0] else { unreachable!("the binder checks the query literal") };
@@ -1017,6 +1018,7 @@ fn rank_words(q: &str) -> Vec<Word> {
 /// them, with respellings, inflections and corrections (see `SearchCtx`);
 /// without one, as typed.
 #[cfg_attr(feature = "small", optimize(size))]
+#[cfg_attr(feature = "runtime-modules", inline(never))]
 pub(super) fn eval_rank(args: &[Bound], ctx: &GroupCtx) -> VV {
     let rows = ctx.rows;
     let Bound::Str(q) = &args[0] else { unreachable!("the binder checks the query literal") };

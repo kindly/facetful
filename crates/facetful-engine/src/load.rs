@@ -112,7 +112,9 @@ impl<S: ReadAt> TableLoad<S> {
             self.table = Some(Table::from_catalog(src, cat));
             self.next = first;
             #[cfg(feature = "search")]
-            self.start_index()?;
+            if self.index_names.is_some() {
+                self.start_index()?;
+            }
         }
         let t = self.table.as_mut().expect("opened above");
         if t.cat.image_len.is_some_and(|n| t.src.len() > n) {

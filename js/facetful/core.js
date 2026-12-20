@@ -17,7 +17,7 @@ const u32 = (n) => n >>> 0;
 // env.udf_call(id, argc, argsPtr, outPtr, len) evaluates a registered
 // user-defined function over whole lanes (see Engine.registerFunction).
 // env.now_ms() is the clock SQL's 'now' reads.
-export async function instantiate(wasmBytes, opfsRead) {
+export async function instantiate(wasmBytes, opfsRead, imports = {}) {
   let engine = null;
   const env = {
     opfs_read: (fileId, offset, len, destPtr) => {
@@ -28,7 +28,9 @@ export async function instantiate(wasmBytes, opfsRead) {
     udf_call: (id, argc, argsPtr, outPtr, len) => engine._udfCall(id, argc, u32(argsPtr), u32(outPtr), len),
     now_ms: () => Date.now(),
   };
-  const { instance } = await WebAssembly.instantiate(wasmBytes, { env });
+  const module = await WebAssembly.instantiate(wasmBytes, { ...imports, env });
+  // A precompiled WebAssembly.Module returns the instance directly.
+  const instance = module.instance ?? module;
   engine = new Engine(instance.exports);
   return engine;
 }

@@ -194,7 +194,7 @@ async function imageBody(body) {
 
 /** Fetch an image and open it as it arrives (`openStream`): indexed as it
  *  comes with `searchColumns`, written to OPFS with `persist`. */
-async function streamImage({ url, searchColumns, persist, expectedBytes }) {
+async function streamImage({ url, searchColumns, persist, expectedBytes }, indexReady) {
   const r = await fetch(url);
   if (!r.ok || !r.body) throw new Error(`fetch ${url}: HTTP ${r.status}`);
   const { stream, gzip } = await imageBody(r.body);
@@ -207,6 +207,7 @@ async function streamImage({ url, searchColumns, persist, expectedBytes }) {
     // the download has begun: until the engine is up its bytes wait in the
     // response stream
     await engineReady;
+    if (indexReady) await indexReady;
     loaded = await engine.openStream(bodyChunks(stream), {
       expectedBytes,
       searchColumns,
@@ -334,7 +335,9 @@ async function sha256hex(buffer) {
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-self.onmessage = async (e) => {
+// A custom worker entry can supply a different loader while using this same
+// message protocol, table registry and OPFS implementation.
+export async function handleMessage(e, { startEngine = instantiate, indexReady } = {}) {
   const { id, cmd } = e.data;
   const reply = (msg, transfer = []) => postMessage({ id, ...msg }, transfer);
   try {
@@ -349,7 +352,7 @@ self.onmessage = async (e) => {
         if (e.data.hyparquetUrl) hyparquetUrl = e.data.hyparquetUrl;
         const r = await fetch(e.data.wasmUrl);
         if (!r.ok) throw new Error(`fetch ${e.data.wasmUrl}: HTTP ${r.status}`);
-        const started = await instantiate(await r.arrayBuffer(), opfsRead);
+        const started = await startEngine(await r.arrayBuffer(), opfsRead);
         // the ready-made functions (udfs.js) are on by default: they cost
         // nothing until a query calls one, and agents expect date_trunc to exist
         if (e.data.udfs !== false) for (const u of builtinUdfs) started.registerFunction(u.name, u.signature, u.fn);
@@ -379,7 +382,7 @@ self.onmessage = async (e) => {
       // built a row group at a time meanwhile, and with `persist` the bytes
       // go to OPFS as they come
       const t0 = performance.now();
-      const load = streamImage(e.data);
+      const load = streamImage(e.data, indexReady);
       const mine = load.catch(() => {});
       loading.set(e.data.name, mine);
       let loaded;
@@ -405,7 +408,7 @@ self.onmessage = async (e) => {
       // download starts at once; the table it joins may still be loading
       // (its loadUrl sent just before) and is waited for.
       const t0 = performance.now();
-      const part = cmd === "attach" ? streamImage(e.data) : opfsOpenHandle(e.data.path, e.data.cacheBytes);
+      const part = cmd === "attach" ? streamImage(e.data, indexReady) : opfsOpenHandle(e.data.path, e.data.cacheBytes);
       part.catch(() => {});
       await (e.data.table ? loading.get(e.data.table) : Promise.all(loading.values()));
       const handle = e.data.table ? tables.get(e.data.table) : lastTable;
@@ -632,4 +635,5 @@ self.onmessage = async (e) => {
       isQueryError: err instanceof QueryError,
     });
   }
-};
+}
+self.onmessage = handleMessage;

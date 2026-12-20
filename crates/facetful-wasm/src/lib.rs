@@ -1134,6 +1134,22 @@ fn columnize(mut r: QueryResult, keep_dict: bool, encode: bool) -> Outcome {
 /// The last `sql_bind` result: the statement, or the rendered error.
 static mut BOUND: String = String::new();
 
+/// Conservative preflight for the worker experiment. Parameters can only
+/// become literals. Leave diagnostics to the real query, including in batches.
+#[cfg(feature = "runtime-modules")]
+#[no_mangle]
+pub extern "C" fn sql_needs_search(ptr: *const u8, len: usize) -> bool {
+    use facetful_engine::sql::lexer::{lex, Tok};
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let Ok(src) = core::str::from_utf8(bytes) else { return false };
+    let Ok(tokens) = lex(src) else { return false };
+    tokens.windows(2).any(|pair| {
+        matches!(&pair[0].tok, Tok::Ident(s) | Tok::QuotedIdent(s)
+            if s.eq_ignore_ascii_case("search") || s.eq_ignore_ascii_case("search_rank"))
+            && matches!(pair[1].tok, Tok::LParen)
+    })
+}
+
 /// Replace the parameters of the statement at `sql_ptr` with literals:
 /// `vals_ptr..vals_len` holds name, NUL, SQL literal, NUL, … Returns the
 /// result's byte length, with the top bit set when it is an error message;
