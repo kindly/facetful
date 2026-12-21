@@ -21,8 +21,9 @@ export async function check(origin) {
     return Facetful.start({ wasmUrl: wasm("core"), workerUrl });
   };
   const requests = async (mode) => (await fetch(origin + "/count?mode=" + mode)).json();
-  function auto(mode, prefetch = false) {
-    const workerUrl = new URL("./worker.mjs", import.meta.url);
+  function auto(mode, prefetch = false, timeoutMs) {
+    const workerUrl = new URL(mode === "missed" ? "./missed-search.mjs" : "./worker.mjs", import.meta.url);
+    if (timeoutMs) workerUrl.searchParams.set("moduleTimeoutMs", timeoutMs);
     workerUrl.searchParams.set("search", wasm("auto-search") + "?mode=" + mode);
     workerUrl.searchParams.set("general", wasm("auto-general") + "?mode=" + mode + "-sql");
     return Facetful.start({ wasmUrl: wasm("auto"), workerUrl, prefetch });
@@ -66,6 +67,8 @@ export async function check(origin) {
   delete out.reference;
   await checkCombined(auto, wasm, asset, requests);
   await checkPrefetch(origin, auto, asset, requests);
+  await checkRecovery(origin, auto, asset, requests);
+  out.recovery = "timeout, ordering, concurrent attach, index fallback and foreground retry";
   out.prefetch = "nonblocking, shared and retryable";
   out.combined = "both install orders matched Full";
   const db = split("retry");
@@ -134,6 +137,7 @@ async function checkPrefetch(origin, auto, asset, requests) {
     const warm = held.prefetch(); // shares the two blocked automatic requests
     equal(rows(await held.query(facet)), expected, "Base passes both held responses");
     const search = held.query(scan);
+    equal(rows(await held.query(facet)), expected, "Base after Search joins held prefetch");
     await fetch(origin + "/release");
     await Promise.all([warm, search]);
     await held.query(ranked);
@@ -172,6 +176,164 @@ async function checkPrefetch(origin, auto, asset, requests) {
     equal(await requests("hint-error-sql"), 0, "no collateral download");
   } finally {
     retry.close();
+  }
+}
+
+async function checkRecovery(origin, auto, asset, requests) {
+  const started = (mode) => fetch(origin + "/started?mode=" + mode, { signal: AbortSignal.timeout(5000) });
+  const release = (mode) => fetch(origin + "/release?mode=" + mode);
+  const count = "select count(*) as n from t";
+  const plain = "select id from t limit 1";
+  const message = (promise) =>
+    promise.then(
+      () => "",
+      (e) => e.message,
+    );
+  const expect = (actual, reason) => {
+    if (!actual?.includes(reason)) throw Error("expected " + reason + ", got " + actual);
+  };
+  const missed = auto("missed");
+  try {
+    await missed.loadUrl("t", asset(""));
+    const fault = await message(missed.query(scan));
+    expect(fault, "unloaded search call at slot");
+    equal(await message(missed.query(count)), fault, "worker stays stopped after a missing import");
+    equal(await requests("missed"), 0, "no late install after a trap");
+  } finally {
+    missed.close();
+  }
+
+  const blocked = auto("blocked");
+  try {
+    await blocked.loadUrl("t", asset(""));
+    const sig = { params: ["int"], returns: "int", perRow: true };
+    await blocked.registerFunction("marker", sig, () => 7);
+    const marker = "select marker(id) as v from t limit 1";
+    const part = await (await fetch(asset(".part1"))).arrayBuffer();
+    const pending = blocked.query(marker);
+    await started("blocked-sql");
+    equal(rows((await blocked.query([count]))[0]), [{ n: 200000 }], "batch during General");
+    equal((await blocked.describe()).columns.length, 8, "describe during General");
+    const write = blocked.registerFunction("marker", sig, () => 9);
+    const after = blocked.query(marker);
+    const load = blocked.load("new_table", part);
+    const later = blocked.query("select count(*) as n from new_table", { table: "new_table" });
+    await release("blocked-sql");
+    equal(rows(await pending), [{ v: 7 }], "metadata read did not release write");
+    await write;
+    equal(rows(await after), [{ v: 9 }], "later query saw write");
+    await load;
+    equal(rows(await later), [{ n: 200000 }], "a facet cannot pass a queued table change");
+  } finally {
+    await release("blocked-sql");
+    blocked.close();
+  }
+
+  // Let General arrive while the first query still needs Search. Only
+  // the facet may pass it. Even an already loaded General must wait.
+  const ordered = auto("udf-order");
+  try {
+    await ordered.loadUrl("t", asset(""));
+    await ordered.registerFunction("first_seen", { params: ["int"], returns: "int", perRow: true }, (n) => {
+      globalThis.firstSeen ??= n;
+      return globalThis.firstSeen;
+    });
+    const first = ordered.query("select first_seen(1) as v from t where search('country', country) limit 1");
+    await started("udf-order");
+    const second = ordered.query("select first_seen(2) as v from t limit 1");
+    await ordered.prefetch(["general"]);
+    equal(rows(await ordered.query(count)), [{ n: 200000 }], "Base passes queued UDFs");
+    await release("udf-order");
+    equal(rows(await first), [{ v: 1 }], "first UDF");
+    equal(rows(await second), [{ v: 1 }], "General kept UDF order");
+  } finally {
+    await release("udf-order");
+    ordered.close();
+  }
+
+  const timed = auto("deadline", false, 500);
+  try {
+    await timed.loadUrl("t", asset(""));
+    const timeout = message(timed.query(plain));
+    const write = timed.setMaskBudget(0);
+    expect(await timeout, "timed out");
+    await write;
+    equal((await timed.query(plain)).rowCount, 1, "retry after stalled response body");
+    equal(await requests("deadline-sql"), 2, "timed out download discarded");
+  } finally {
+    timed.close();
+  }
+
+  const joined = auto("joined");
+  try {
+    await joined.loadUrl("t", asset(""));
+    const hint = message(joined.prefetch(["general"]));
+    await started("joined-sql");
+    const one = joined.query(plain),
+      two = joined.query(plain);
+    await joined.describe(); // both requests reached the worker before the 503
+    await release("joined-sql");
+    expect(await hint, "503");
+    equal(
+      (await Promise.all([one, two])).map((r) => r.rowCount),
+      [1, 1],
+      "foreground recovery",
+    );
+    equal(await requests("joined-sql"), 2, "one shared foreground retry");
+  } finally {
+    await release("joined-sql");
+    joined.close();
+  }
+
+  const incompatible = auto("wrong-index");
+  try {
+    expect(await message(incompatible.loadUrl("t", asset(""), { searchColumns: cols })), "mismatch");
+    equal(await requests("wrong-index"), 1, "no automatic retry of incompatible code");
+    expect(await message(incompatible.loadUrl("t", asset(""), { searchColumns: ["id"] })), "text column");
+  } finally {
+    incompatible.close();
+  }
+
+  const split = auto("parallel");
+  try {
+    await split.loadUrl("existing", asset(""));
+    const first = split.loadUrl("t", asset(".part1") + "?mode=part1", { searchColumns: ["country"] });
+    const second = split.attach(asset(".part2") + "?mode=part2", { table: "t", searchColumns: ["owner"] });
+    await Promise.all([started("part1"), started("part2")]);
+    equal(
+      rows(await split.query("select count(*) as n from existing", { table: "existing" })),
+      [{ n: 200000 }],
+      "unrelated table during load",
+    );
+    await release("part1");
+    await Promise.all([first, second]);
+    equal((await split.searchSuggest("coun", { columns: cols, table: "t" })).indexed, true, "merged index");
+    equal(await requests("parallel"), 1, "one Search for both parts");
+  } finally {
+    await release("part1");
+    split.close();
+  }
+
+  for (const attach of [false, true]) {
+    const mode = attach ? "attach-error" : "index-error";
+    const db = auto(mode);
+    try {
+      if (attach) await db.loadUrl("t", asset(".part1"));
+      const result = attach
+        ? await db.attach(asset(".part2"), { table: "t", searchColumns: ["owner"] })
+        : await db.loadUrl("t", asset(""), { searchColumns: cols });
+      expect(result.searchIndexError, "503");
+      if (!attach) equal(result.searchReady, false, "failed index not ready");
+      expect(await message(db.searchReady()), "503");
+      equal(rows(await db.query(count)), [{ n: 200000 }], "table survives missing index");
+      equal((await db.describe()).columns.length, 8, "all columns available");
+      await db.buildSearchIndex(cols);
+      await db.searchReady();
+      equal((await db.searchSuggest("coun", { columns: cols })).indexed, true, "index recovered");
+      equal(await requests(mode), 2, "explicit index rebuild retried Search");
+    } finally {
+      db.close();
+    }
   }
 }
 
@@ -460,19 +622,40 @@ export async function benchmark(origin, gem, combined) {
         const firstMs = performance.now() - start;
         const clicks = [];
         const answers = [first];
-        for (let j = 0; j < 10; j++) {
+        const begin = performance.now();
+        const attach =
+          combined &&
+          db.attach(origin + "/part.ff", { table: "t" }).then(({ columns: count }) => {
+            equal(count, columns.length + 2, "attached column count");
+            return performance.now() - begin;
+          });
+        const intervals = [];
+        // Vary the phase across trials so fixed network delays cannot put
+        // compilation in the same gap between clicks every time.
+        const phase = (i * 5) % 12;
+        for (let j = 0; j < (combined ? 20 : 10); j++) {
+          if (combined) {
+            const delay = begin + phase + 12 * j - performance.now();
+            if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+          }
           const t = performance.now();
           const result = await run(batches[1 + (j % 2)]);
-          clicks.push(performance.now() - t);
+          const end = performance.now();
+          clicks.push(end - t);
+          intervals.push([performance.timeOrigin + t, performance.timeOrigin + end]);
           answers.push(result);
         }
-        // Join the background downloads only after ten rapid filter clicks.
-        // Measure the remaining wait separately from the first-use timings.
-        let waitMs;
+        const attachMs = await attach;
+        let transferClicks, compileClicks;
         if (prefetch) {
-          const wait = performance.now();
           await db.prefetch();
-          waitMs = performance.now() - wait;
+          const { transfers, compiles } = await db._call({ cmd: "timings" });
+          equal([transfers.length, compiles.length], [2, 2], "prefetch spans");
+          const overlaps = (spans) =>
+            intervals.filter(([a, b]) => spans.some(([start, end]) => a < end && b > start)).length;
+          transferClicks = overlaps(transfers);
+          compileClicks = overlaps(compiles);
+          if (!transferClicks) throw Error("no clicks during module transfer");
         }
         equal(await requests(), Number(prefetch), "General before first unsupported query");
         const { wasmBytes } = await db.memoryStats();
@@ -495,7 +678,16 @@ export async function benchmark(origin, gem, combined) {
         answers.push(other);
         expected ??= answers;
         equal(answers, expected, "benchmark answers");
-        samples[variant].push({ firstMs, clicks, waitMs, searchMs, generalMs, wasmBytes });
+        samples[variant].push({
+          firstMs,
+          clicks,
+          attachMs,
+          transferClicks,
+          compileClicks,
+          searchMs,
+          generalMs,
+          wasmBytes,
+        });
       } finally {
         db.close();
       }
@@ -519,7 +711,13 @@ export async function benchmark(origin, gem, combined) {
         samples: runs.length,
         firstMs: summary(runs.map((r) => r.firstMs)),
         clickMs: summary(runs.flatMap((r) => r.clicks)),
-        ...(runs[0].waitMs !== undefined ? { waitMs: summary(runs.map((r) => r.waitMs)) } : {}),
+        ...(combined ? { attachMs: summary(runs.map((r) => r.attachMs)) } : {}),
+        ...(runs[0].transferClicks !== undefined
+          ? {
+              transferClicks: runs.reduce((sum, r) => sum + r.transferClicks, 0),
+              compileClicks: runs.reduce((sum, r) => sum + r.compileClicks, 0),
+            }
+          : {}),
         ...(runs[0].searchMs !== undefined ? { searchMs: summary(runs.map((r) => r.searchMs)) } : {}),
         generalMs: summary(runs.map((r) => r.generalMs)),
         wasmBytes: summary(runs.map((r) => r.wasmBytes)),

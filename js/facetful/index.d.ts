@@ -206,7 +206,7 @@ export declare class Facetful {
     name: string,
     url: string | URL,
     options?: { searchColumns?: string[]; persist?: string; expectedBytes?: number },
-  ): Promise<{ name: string; rows: number; indexedWhileLoading: number; searchReady: boolean; persisted: boolean; elapsedMs: number }>;
+  ): Promise<{ name: string; rows: number; indexedWhileLoading: number; searchReady: boolean; searchIndexError?: string; persisted: boolean; elapsedMs: number }>;
 
   /**
    * Fetch the other part of a table's split image (`facetful split`) and
@@ -217,13 +217,15 @@ export declare class Facetful {
   attach(
     url: string | URL,
     options?: { table?: string; searchColumns?: string[]; persist?: string; expectedBytes?: number },
-  ): Promise<{ columns: number; persisted: boolean; elapsedMs: number }>;
+  ): Promise<{ columns: number; searchIndexError?: string; persisted: boolean; elapsedMs: number }>;
 
   /** `attach` from a part stored in OPFS (opened lazily, like `loadOpfs`). */
   attachOpfs(path: string, options?: { table?: string; cacheBytes?: number }): Promise<{ columns: number; elapsedMs: number }>;
 
   /**
    * Resolves when the table's search index, from `loadUrl`, is in use.
+   * If the split worker could not download Search, loadUrl or attach
+   * returns searchIndexError and this rejects. Retry with buildSearchIndex.
    * Until then (`searchReady: false`: the download outran indexing),
    * `search()` scans the rows and matches words as typed, the last as a
    * prefix: no spelling corrections and no other forms of a word, so

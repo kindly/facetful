@@ -202,15 +202,15 @@ async function streamImage({ url, searchColumns, persist, expectedBytes }, index
   // (images also say their size in their header)
   expectedBytes ??= r.headers.get("content-encoding") || gzip ? 0 : Number(r.headers.get("content-length")) || 0;
   const out = persist ? await opfsAppender(persist) : null;
-  let loaded;
+  let loaded, searchIndexError;
   try {
     // the download has begun: until the engine is up its bytes wait in the
     // response stream
     await engineReady;
-    if (indexReady) await indexReady;
+    if (indexReady) searchIndexError = await indexReady;
     loaded = await engine.openStream(bodyChunks(stream), {
       expectedBytes,
-      searchColumns,
+      searchColumns: searchIndexError ? undefined : searchColumns,
       onChunk: out ? (c) => out.write(c) : undefined,
     });
   } catch (err) {
@@ -218,7 +218,7 @@ async function streamImage({ url, searchColumns, persist, expectedBytes }, index
     throw err;
   }
   out?.close();
-  return { ...loaded, persisted: !!out };
+  return { ...loaded, persisted: !!out, searchIndexError };
 }
 
 /** Index the groups a download outran, in the background. */
@@ -393,11 +393,13 @@ export async function handleMessage(e, { startEngine = instantiate, indexReady, 
       }
       setTable(e.data.name, loaded.handle);
       lastTable = loaded.handle;
+      if (loaded.searchIndexError) builds.set(loaded.handle, { error: loaded.searchIndexError });
       reply({
         ok: true,
         rows: loaded.rows,
         indexedWhileLoading: loaded.indexedWhileLoading,
-        searchReady: loaded.indexLeft === 0,
+        searchReady: !loaded.searchIndexError && loaded.indexLeft === 0,
+        ...(loaded.searchIndexError && { searchIndexError: loaded.searchIndexError }),
         persisted: loaded.persisted,
         elapsedMs: performance.now() - t0,
       });
@@ -416,7 +418,9 @@ export async function handleMessage(e, { startEngine = instantiate, indexReady, 
       const p = await part;
       // finishes any index build under way on either part, then merges them
       engine.attach(handle, p.handle);
+      if (p.searchIndexError) builds.set(handle, { error: p.searchIndexError });
       reply({
+        ...(p.searchIndexError && { searchIndexError: p.searchIndexError }),
         ok: true,
         columns: engine.describe(handle).columns.length,
         persisted: !!p.persisted,
@@ -426,6 +430,8 @@ export async function handleMessage(e, { startEngine = instantiate, indexReady, 
       const handle = e.data.table ? tables.get(e.data.table) : lastTable;
       if (!handle) throw new Error("no table loaded");
       await settled(handle);
+      const error = builds.get(handle)?.error;
+      if (error) throw new Error(error);
       reply({ ok: true });
     } else if (cmd === "loadParquet") {
       // transcode-only path: parquet buffer -> in-memory table

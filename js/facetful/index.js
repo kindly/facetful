@@ -116,13 +116,15 @@ export class Facetful {
    * opens anyway (`searchReady: false`): the rest is indexed in the
    * background, search() scans meanwhile (words as typed, without the
    * index's corrections and word forms), and `searchReady()` resolves when
-   * the index is in use. `persist` (an OPFS path) writes the image there
+   * the index is in use. If the split worker cannot download Search, the
+   * table opens with searchIndexError. Retry with buildSearchIndex().
+   * `persist` (an OPFS path) writes the image there
    * as it arrives, for `loadOpfs` on a later visit; without OPFS it is
    * skipped (`persisted: false`). `expectedBytes` sizes the buffer once when
    * the server compresses the response (otherwise Content-Length does).
    */
   async loadUrl(name, url, { searchColumns, persist, expectedBytes } = {}) {
-    const { rows, indexedWhileLoading, searchReady, persisted, elapsedMs } = await this._call({
+    const { rows, indexedWhileLoading, searchReady, persisted, elapsedMs, searchIndexError } = await this._call({
       cmd: "loadUrl",
       name,
       url: String(new URL(url, globalThis.location?.href)),
@@ -130,7 +132,7 @@ export class Facetful {
       persist,
       expectedBytes,
     });
-    return { name, rows, indexedWhileLoading, searchReady, persisted, elapsedMs };
+    return { name, rows, indexedWhileLoading, searchReady, persisted, elapsedMs, ...(searchIndexError && { searchIndexError }) };
   }
 
   /**
@@ -139,10 +141,11 @@ export class Facetful {
    * columns of both parts. With `searchColumns` (of this part) it is indexed
    * as it arrives, and the table's index and its become one over both, so
    * search() then takes the columns of both. `persist` writes it to OPFS
-   * as it arrives (`attachOpfs` on a later visit).
+   * as it arrives (`attachOpfs` on a later visit). The split worker can
+   * return searchIndexError as in loadUrl().
    */
   async attach(url, { table, searchColumns, persist, expectedBytes } = {}) {
-    const { columns, persisted, elapsedMs } = await this._call({
+    const { columns, persisted, elapsedMs, searchIndexError } = await this._call({
       cmd: "attach",
       table,
       url: String(new URL(url, globalThis.location?.href)),
@@ -150,7 +153,7 @@ export class Facetful {
       persist,
       expectedBytes,
     });
-    return { columns, persisted, elapsedMs };
+    return { columns, persisted, elapsedMs, ...(searchIndexError && { searchIndexError }) };
   }
 
   /** `attach` from a part stored in OPFS (opened lazily, like `loadOpfs`). */
@@ -160,7 +163,8 @@ export class Facetful {
     return { columns, elapsedMs };
   }
 
-  /** Resolves when the table's search index, from `loadUrl`, is in use. */
+  /** Resolves when indexing finishes. Rejects if the split worker could
+   * not download Search for the most recent indexing request. */
   async searchReady({ table } = {}) {
     await this._call({ cmd: "searchReady", table });
   }

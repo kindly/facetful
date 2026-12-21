@@ -8,7 +8,9 @@ const parts = new Map();
 for (const name of ["search", "general"]) {
   if (params.has(name)) parts.set(name, { url: params.get(name), installed: false });
 }
-let engine, namespace, init, fault, queue;
+let engine, namespace, init, fault, queue, mutation;
+const timeoutMs = Number(params.get("moduleTimeoutMs") ?? 15000);
+class DownloadError extends Error {}
 
 async function start(bytes, opfsRead) {
   const core = await WebAssembly.compile(bytes);
@@ -29,10 +31,19 @@ async function start(bytes, opfsRead) {
   return engine;
 }
 
-async function compile(name, part, background) {
-  const response = await fetch(part.url, { priority: background ? "low" : "auto" });
-  if (!response.ok) throw Error(name + " request failed: HTTP " + response.status);
-  const module = await WebAssembly.compile(await response.arrayBuffer());
+async function compile(name, part) {
+  // Demand can join a prefetch. Use normal priority and bound both the
+  // response headers and body, including when a server stops mid-transfer.
+  const signal = AbortSignal.timeout(timeoutMs);
+  let bytes;
+  try {
+    const response = await fetch(part.url, { signal });
+    if (!response.ok) throw Error("HTTP " + response.status);
+    bytes = await response.arrayBuffer();
+  } catch (err) {
+    throw new DownloadError(name + " request failed: " + (signal.aborted ? "timed out" : err.message));
+  }
+  const module = await WebAssembly.compile(bytes);
   await init;
   if (fault) throw fault;
   if (!engine) throw Error("split core failed to initialize");
@@ -50,7 +61,8 @@ async function compile(name, part, background) {
 // never mutates the table or changes the facet dispatch path.
 function compiled(name, part, background) {
   if (!part.compiled) {
-    part.compiled = compile(name, part, background).catch((err) => {
+    part.background = background;
+    part.compiled = compile(name, part).catch((err) => {
       part.compiled = null;
       throw err;
     });
@@ -70,7 +82,16 @@ async function prefetch(selection) {
 }
 
 async function install(name, part) {
-  const module = await compiled(name, part, false);
+  // The hint still reports its own failure. All real callers share the
+  // single foreground retry. Never retry a build mismatch or a link error.
+  const joinedHint = part.compiled && part.background;
+  let module;
+  try {
+    module = await compiled(name, part, false);
+  } catch (err) {
+    if (!joinedHint || !(err instanceof DownloadError)) throw err;
+    module = await compiled(name, part, false);
+  }
   if (fault) throw fault;
   // Active element segments replace the stubs synchronously. Never reuse a
   // worker after an error once table writes may have started.
@@ -119,8 +140,10 @@ const searchCommands = new Set([
   "searchSuggest",
 ]);
 const generalCommands = new Set(["prepare", "materialize", "loadParquet", "openParquet"]);
-// Keep later mutations behind a query while it waits for a module. Downloads
-// may overlap. The install never waits for the queue that requested it.
+// Only the facet probe is guaranteed free of UDF side effects. It and
+// metadata reads can pass a waiting query, never an intervening mutation.
+// A declined probe joins the original order before executing General.
+const metadata = new Set(["describe", "memoryStats", "cacheStats"]);
 self.onmessage = (event) => {
   const { data } = event;
   if (data.cmd === "init") {
@@ -138,10 +161,14 @@ self.onmessage = (event) => {
   const direct = searchCommands.has(cmd) || data.searchColumns;
   const search = unloaded("search") && (direct || statements.some((s) => s && /search/i.test(s)));
   const general = unloaded("general") && (generalCommands.has(cmd) || (cmd === "searchSuggest" && data.where));
-  const probe = unloaded("general") && (cmd === "query" || cmd === "queryBatch");
-  if (!queue && !search && !general && !probe && cmd !== "loadSearch") return handleMessage(event);
-
+  const query = cmd === "query" || cmd === "queryBatch";
+  const stream = cmd === "loadUrl" || cmd === "attach";
   const previous = queue;
+  const barrier = mutation;
+  const probe = query && (unloaded("general") || (previous && parts.has("general")));
+  const independent = probe || metadata.has(cmd);
+  if (!previous && !search && !general && !probe && cmd !== "loadSearch") return handleMessage(event);
+
   const dispatch = async () => {
     if (search && !direct && !engine) {
       await init;
@@ -149,26 +176,48 @@ self.onmessage = (event) => {
     }
     const indexReady = search && (direct || statements.some(usesSearch)) ? ensure("search") : undefined;
     const sqlReady = general ? ensure("general") : undefined;
-    if (previous) await previous;
+    const wait = independent ? barrier : previous;
+    if (wait) await wait;
     if (fault) throw fault;
-    if (data.searchColumns && (cmd === "loadUrl" || cmd === "attach")) {
-      return handleMessage(event, { indexReady });
+    if (stream) {
+      // Register the load before releasing the barrier. The ordinary
+      // per-table loading map orders readers and attach, while both images
+      // can stream at once. Only network failures permit an unindexed load.
+      const optionalIndex = indexReady?.catch((err) => {
+        if (err instanceof DownloadError) return err.message;
+        throw err;
+      });
+      optionalIndex?.catch(() => {}); // image fetch may fail first
+      handleMessage(event, { indexReady: optionalIndex }).catch(fail);
+      return;
     }
     if (indexReady) await indexReady;
     if (sqlReady) await sqlReady;
+    if (fault) throw fault;
     if (cmd === "loadSearch") {
       if (!parts.has("search")) throw Error("unavailable module search");
       return postMessage({ id: data.id, ok: true });
     }
-    if (probe && unloaded("general")) {
-      return handleMessage(event, { loadGeneral: () => ensure("general") });
+    if (probe && (previous || unloaded("general"))) {
+      return handleMessage(event, {
+        loadGeneral: async () => {
+          const ready = ensure("general");
+          if (previous) await previous;
+          if (ready) await ready;
+          if (fault) throw fault;
+        },
+      });
     }
     return handleMessage(event);
   };
   const current = dispatch().catch(fail);
-  queue = current;
-  current.then(() => {
-    if (queue === current) queue = null;
+  // Even a fast reply must not release a later write past a slower read.
+  const tail = independent && previous ? Promise.all([previous, current]) : current;
+  queue = tail;
+  if (!independent && !query && cmd !== "prepare" && cmd !== "loadSearch" && cmd !== "searchSuggest") mutation = tail;
+  tail.then(() => {
+    if (queue === tail) queue = null;
+    if (mutation === tail) mutation = null;
   });
   return current;
 };

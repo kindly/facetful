@@ -60,7 +60,7 @@ await db.query("select id from t limit 10"); // adds General
 
 Base is 12,919 bytes smaller than at `1f5c904` (10.4%). Base plus
 Search is 153,410 bytes, 29,101 below Lite. All three total 276,534 bytes,
-6.7% above Full. These figures exclude the bundled worker (16,485 bytes
+6.7% above Full. These figures exclude the bundled worker (16,863 bytes
 Brotli) and the data. Base remains above the proposal's 100 KB target.
 
 ### Background prefetch
@@ -80,18 +80,40 @@ result. No speculative work runs during startup or table loading. If the
 first query itself needs an expansion, that download is still required.
 `searchColumns` also requests Search as part of loading a table.
 
-Prefetch has a low fetch priority hint and runs outside the command queue.
-It holds a compiled module until first use. It neither builds an index nor
-switches a facet query to General. A query that needs a pending module
-shares its download and waits for the remainder. An unrelated facet can
-still run. Prefetching both spends the full download budget even if the
-user never needs either feature.
+Prefetch runs outside the command queue. It holds a compiled module
+until first use. It neither builds an index nor switches a facet query
+to General. A query that needs a pending module shares its download.
+Both use normal fetch priority so a query cannot inherit a low priority.
+Prefetching both spends the full download budget even if the user never
+needs either feature. It can delay other downloads on the same connection.
 
 To start immediately on intent, such as opening a search panel, call
 `db.prefetch(["search"])`. Its promise resolves after compilation or
 rejects on failure. `db.prefetch()` covers all configured expansions.
 Repeated calls reuse the same work. Automatic failures are silent and a
 subsequent request retries. Single-file builds ignore the option.
+
+### Ordering and recovery
+
+- While a query waits for an expansion, the combined worker can still
+  answer Base facets, `describe`, `memoryStats` and `cacheStats`.
+  These reads stay behind earlier mutations. If Base declines a batch,
+  the worker waits for earlier commands before running General. This keeps
+  UDF calls, function registration and table replacement in order.
+- Each module fetch has a 15 second timeout covering headers and body.
+  Set `workerUrl.searchParams.set("moduleTimeoutMs", "30000")` to change
+  it. If a real request joins a prefetch that fails to download, the worker
+  retries once for all waiting callers. A manual prefetch promise still
+  reports the original error. Build mismatches and link errors never
+  trigger this retry.
+- With `searchColumns`, both image parts can stream at once. A named
+  reader waits for its own table to load. If Search fails to download,
+  `loadUrl` or `attach` returns a `searchIndexError` string and keeps the
+  data usable. `loadUrl` also returns `searchReady: false`. In this case
+  `db.searchReady()` rejects. Use `await db.buildSearchIndex(columns)`
+  with the full list of desired columns to retry. Image errors, invalid
+  index columns when Search is available and incompatible modules still
+  reject the operation.
 
 ### What moves out of Base
 
@@ -123,10 +145,13 @@ Node and Chromium compare both installation orders against unsplit Full.
 Tests count downloads, keep a prepared page across Search installation,
 check that a live index survives General installation, and cover concurrent
 queries, streamed indexing, a swapped module, cold prepared ranking and
-joins on a materialized table. The server also holds both prefetched
-responses open until a second Base query completes, then checks that
-each expansion was requested once. Separate tests cover selective
-prefetch, failed downloads, retry and SQL coercions.
+joins on a materialized table. The server holds responses open to verify
+that Base queries still complete after a foreground request joins a
+prefetch, and that both image requests start before the first finishes.
+Tests also cover a stalled response body, shared retry, index recovery,
+SQL coercions and function replacement. A test worker forces a Search
+preflight miss and verifies that a missing import stops subsequent calls.
+CI runs the Rust batch and search suites with `facet-base` enabled.
 
 ## Combined benchmark
 
@@ -141,34 +166,51 @@ node spikes/runtime-modules/test.mjs --bench --combined --gem
 Median / p95 milliseconds on Chromium 156 for Linux, with 32 fresh workers
 per variant in rotating order. The server simulates a shared 20 Mbps link
 and a 60 ms delay per request. First facets include startup through JS rows.
-Each trial then runs ten immediate filter clicks, a grouped search (except
-Lite) and a plain SELECT.
+Immediately after the first result the client starts `attach` on a second
+packed image. That part adds `Unit / Phase name` for GEM or `year` and `id`
+for the five-facet fixture. Each trial schedules 20 filter changes at
+12 ms intervals, with the first offset varied from 0 to 11 ms across
+trials. The client waits for each query result before sending the next.
+Click timing excludes the deliberate gaps. Attach timing includes download
+and merge.
 
 Auto loads expansions on demand. Prefetch uses the same build with
-`prefetch: true`. For this variant only, the harness calls
-`await db.prefetch()` after the clicks to measure the remaining wait for
-both modules. Its search and SELECT times therefore include installation
-and execution with the modules already compiled. Applications can leave
-the downloads running until they need a particular feature.
+`prefetch: true`. A benchmark-only script in both split variants records
+worker Resource Timing intervals from response start to end and measures
+each `WebAssembly.compile` call through resolution. The harness compares
+these intervals with the page's query intervals using their respective
+time origins. It checks identical answers, request counts and the final
+column count. After the clicks and attach, the prefetch variant waits for
+both modules to finish compiling before timing first use. Lite skips
+search. All variants execute a plain SELECT last.
 
-| Workload | Build | First facets | Filter click | Remaining wait | First search | First plain SELECT |
+| Workload | Build | First facets | Filter click | Attach | First search | First plain SELECT |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Eight facets and sums | Lite | 331.25 / 334.4 | 6.1 / 12.9 | — | — | 0.8 / 1.0 |
-| Eight facets and sums | Full | 375.75 / 377.7 | 6.6 / 13.1 | — | 3.7 / 5.1 | 0.9 / 1.7 |
-| Eight facets and sums | Auto | 301.4 / 303.5 | 6.3 / 12.4 | — | 85.15 / 87.1 | 122.7 / 124.1 |
-| Eight facets and sums | Prefetch | 301.15 / 303.7 | 6.15 / 12.3 | 83.6 / 85.5 | 4.95 / 5.2 | 8.1 / 8.5 |
-| Five facets | Lite | 489.45 / 499.3 | 1.8 / 5.2 | — | — | 0.9 / 1.1 |
-| Five facets | Full | 520.6 / 523.8 | 2.0 / 5.3 | — | 3.95 / 4.5 | 1.0 / 1.2 |
-| Five facets | Auto | 455.6 / 457.3 | 2.0 / 4.5 | — | 85.6 / 87.8 | 123.0 / 124.4 |
-| Five facets | Prefetch | 455.35 / 457.0 | 2.45 / 4.5 | 110.2 / 112.8 | 5.3 / 5.6 | 7.9 / 8.4 |
+| Eight facets and sums | Lite | 331.85 / 334.5 | 5.75 / 8.6 | 93.35 / 96 | — | 1 / 1.1 |
+| Eight facets and sums | Full | 377.35 / 380 | 6.8 / 9.2 | 93.75 / 96.7 | 3.6 / 3.7 | 0.9 / 1.1 |
+| Eight facets and sums | Auto | 302.45 / 304.8 | 6.35 / 8.3 | 93.35 / 96.8 | 85.5 / 87.4 | 122.95 / 124.5 |
+| Eight facets and sums | Prefetch | 302.55 / 305.2 | 6.1 / 8.5 | 139.15 / 142.2 | 3.9 / 4.2 | 7 / 7.4 |
+| Five facets | Lite | 487.85 / 491.4 | 2.2 / 3.9 | 108.5 / 110.8 | — | 1.1 / 1.3 |
+| Five facets | Full | 520.95 / 523.9 | 2.6 / 4 | 108.4 / 109.8 | 4.7 / 5 | 1 / 1.3 |
+| Five facets | Auto | 455.25 / 457.8 | 2.6 / 4.3 | 108.05 / 109 | 86.2 / 87.8 | 123.1 / 125 |
+| Five facets | Prefetch | 455.45 / 457.8 | 2.4 / 4.3 | 168.7 / 170.6 | 5 / 5.3 | 7.3 / 8 |
 
-Auto saved 30–34 ms against Lite and 65–74 ms against Full at startup.
-The median first result changed by 0.25 ms with prefetch in both workloads.
-Five-facet median clicks took 0.2 ms longer than Lite on demand and 0.65 ms
-longer with prefetch, exceeding the proposed 5% limit. Eight-facet clicks
-stayed within that limit. Keep this opt-in pending broader browser and
-phone tests. A page expecting just search can prefetch Search alone and
-avoid the 123 KB General download.
+Of 640 clicks with prefetch in each workload, 270 overlapped an expansion
+transfer on the eight-facet page and 302 on the five-facet page. Six in
+each workload overlapped a compile call. That sample is too small to draw
+a conclusion about compilation on slower devices.
+
+Auto saved 29–33 ms against Lite at startup. Enabling both prefetches
+changed median first-result time by at most 0.2 ms. The median click with
+prefetch was within 0.25 ms of Auto in both workloads. Both split variants
+exceeded the proposed 5% median click budget relative to Lite.
+
+Prefetching both modules competed for bandwidth with the second image.
+It increased median attach time by 45.8 ms for eight facets and 60.65 ms
+for five. Keep it opt-in. If the second image is important, wait for
+`attach` and then call `db.prefetch(["search"])` when search is likely.
+This simulation shares bandwidth evenly. Actual priority handling,
+mobile devices and other browsers still need testing.
 
 ## Earlier two-module experiments
 

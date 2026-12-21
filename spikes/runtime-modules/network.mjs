@@ -6,6 +6,28 @@ import { readFileSync } from "node:fs";
 import { brotliCompressSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
+// Only the benchmark bundle records these times. Worker and page use
+// different time origins, so compare absolute high-resolution timestamps.
+function instrument() {
+  const spans = [];
+  const compile = WebAssembly.compile;
+  WebAssembly.compile = async (bytes) => {
+    const start = performance.timeOrigin + performance.now();
+    const module = await compile(bytes);
+    spans.push([start, performance.timeOrigin + performance.now()]);
+    return module;
+  };
+  self.addEventListener("message", (event) => {
+    if (event.data.cmd !== "timings") return;
+    event.stopImmediatePropagation();
+    const transfers = performance
+      .getEntriesByType("resource")
+      .filter((entry) => /\/auto-(search|general)\.wasm/.test(entry.name))
+      .map((entry) => [performance.timeOrigin + entry.responseStart, performance.timeOrigin + entry.responseEnd]);
+    postMessage({ id: event.data.id, transfers, compiles: spans.slice(1) }); // omit Base
+  });
+}
+
 export function network(gem, combined) {
   const cwd = fileURLToPath(new URL("../../", import.meta.url));
   const dir = "target/runtime-modules/";
@@ -15,8 +37,16 @@ export function network(gem, combined) {
   const columns = gem
     ? "Status,Type,Region,Country/area,Technology,Subregion,Fuel (combustion only),CHP,Capacity (MW)"
     : "status,fuel,region,country,owner";
-  cli("split", source + ".facetful", dir + "projection.facetful", dir + "rest.facetful", "--first-columns", columns);
+  let input = source + ".facetful";
+  if (combined) {
+    // Project the working set before splitting so both parts share a split ID.
+    const extra = gem ? "Unit / Phase name" : "year,id";
+    cli("split", input, dir + "working.facetful", dir + "unused.facetful", "--first-columns", columns + "," + extra);
+    input = dir + "working.facetful";
+  }
+  cli("split", input, dir + "projection.facetful", dir + "rest.facetful", "--first-columns", columns);
   cli("pack", dir + "projection.facetful", dir + "bench.ff");
+  if (combined) cli("pack", dir + "rest.facetful", dir + "part.ff");
   const assets = new Map();
   function add(path, bytes) {
     const br = brotliCompressSync(bytes);
@@ -27,14 +57,22 @@ export function network(gem, combined) {
     ["lite", "js/facetful/worker.js"],
     [combined ? "auto" : "base", "spikes/runtime-modules/worker.mjs"],
   ]) {
-    add(
-      "/" + mode + ".js",
-      run("npx", "--yes", "esbuild@0.28.2", entry, "--bundle", "--external:hyparquet", "--format=esm", "--minify"),
+    const worker = run(
+      "npx",
+      "--yes",
+      "esbuild@0.28.2",
+      entry,
+      "--bundle",
+      "--external:hyparquet",
+      "--format=esm",
+      "--minify",
     );
+    add("/" + mode + ".js", worker);
+    if (mode === "auto") assets.set("/auto.js", brotliCompressSync("(" + instrument + ")();\n" + worker));
   }
   if (combined) assets.set("/full.js", assets.get("/lite.js"));
   const files = combined
-    ? ["full.wasm", "auto.wasm", "auto-search.wasm", "auto-general.wasm"]
+    ? ["full.wasm", "auto.wasm", "auto-search.wasm", "auto-general.wasm", "part.ff"]
     : ["base.wasm", "general.wasm"];
   for (const file of ["lite.wasm", ...files, "bench.ff"]) {
     add("/" + file, readFileSync(cwd + dir + file));

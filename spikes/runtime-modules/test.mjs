@@ -1,5 +1,5 @@
-// Local test server for actual worker fetches. Inject failures only for the
-// retry case and count requests on the server, independent of the loader.
+// Local server for worker fetches. Hold or fail selected requests and count
+// them independently of the loader.
 import { createServer } from "node:http";
 import { Worker } from "node:worker_threads";
 import { readFileSync, mkdtempSync, rmSync } from "node:fs";
@@ -22,13 +22,11 @@ globalThis.Worker = class extends Worker {
 };
 const root = new URL("../../", import.meta.url);
 const counts = new Map();
-// Hold both responses open until the client has served another Base query.
-// No timing thresholds are needed to distinguish a blocked query.
-let release = Promise.withResolvers();
-const started = new Map();
-function requestStarted(mode) {
-  if (!started.has(mode)) started.set(mode, Promise.withResolvers());
-  return started.get(mode);
+// Tests release held responses only after observing the intervening commands.
+const gates = new Map();
+function gate(mode) {
+  if (!gates.has(mode)) gates.set(mode, { started: Promise.withResolvers(), release: Promise.withResolvers() });
+  return gates.get(mode);
 }
 const result = Promise.withResolvers();
 const page = `<script type=module>
@@ -43,11 +41,11 @@ const server = createServer(async (req, res) => {
   if (path === "/") return res.end(page);
   if (path === "/count") return res.end(String(counts.get(mode) ?? 0));
   if (path === "/started") {
-    await requestStarted(mode).promise;
+    await gate(mode).started.promise;
     return res.end("ok");
   }
   if (path === "/release") {
-    release.resolve();
+    gate(mode ?? "held").release.resolve();
     return res.end("ok");
   }
   if (path === "/done") {
@@ -57,12 +55,23 @@ const server = createServer(async (req, res) => {
     result.resolve(JSON.parse(text));
     return;
   }
+  if (!bench && mode && path.endsWith(".facetful")) {
+    gate(mode).started.resolve();
+    if (mode === "part1") await gate(mode).release.promise;
+  }
   if (/\/(auto-)?(search|general)\.wasm$/.test(path)) {
     counts.set(mode, (counts.get(mode) ?? 0) + 1);
     if (!bench) {
-      requestStarted(mode).resolve();
-      if (mode === "held" || mode === "held-sql") await release.promise;
-      if (mode === "hint-error" && counts.get(mode) === 1) return res.writeHead(503).end();
+      gate(mode).started.resolve();
+      if (mode === "held" || mode === "held-sql") await gate("held").release.promise;
+      if (counts.get(mode) === 1) {
+        if (mode === "deadline-sql") {
+          res.write("partial response");
+          return; // never finish the body
+        }
+        if (["blocked-sql", "joined-sql", "udf-order"].includes(mode)) await gate(mode).release.promise;
+        if (["hint-error", "joined-sql", "index-error", "attach-error"].includes(mode)) return res.writeHead(503).end();
+      }
     }
   }
   res.setHeader(
@@ -72,14 +81,14 @@ const server = createServer(async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   if (bench && serve(path, res)) return;
   if (
-    !/^\/(js\/facetful\/[\w-]+\.js|spikes\/runtime-modules\/(worker|check)\.mjs|spikes\/facet-spike\/data-200000(\.part[12])?\.facetful|target\/runtime-modules\/(core|full|search|base|lite|general|auto|auto-search|auto-general)\.wasm)$/.test(
+    !/^\/(js\/facetful\/[\w-]+\.js|spikes\/runtime-modules\/(worker|check|missed-search)\.mjs|spikes\/facet-spike\/data-200000(\.part[12])?\.facetful|target\/runtime-modules\/(core|full|search|base|lite|general|auto|auto-search|auto-general)\.wasm)$/.test(
       path,
     )
   ) {
     res.writeHead(404).end();
     return;
   }
-  const swapped = mode === "swap" && counts.get(mode) === 1;
+  const swapped = (mode === "swap" || mode === "wrong-index") && counts.get(mode) === 1;
   const bytes = readFileSync(new URL(swapped ? "target/runtime-modules/auto-general.wasm" : path.slice(1), root));
   if (mode === "general-retry" && path.endsWith("/general.wasm") && counts.get(mode) === 1)
     return res.writeHead(503).end();
@@ -107,8 +116,7 @@ const timeout = setTimeout(
 try {
   if (!bench) console.log("Node", await check(origin));
   counts.clear();
-  started.clear();
-  release = Promise.withResolvers();
+  gates.clear();
   browser = spawn(
     process.env.FACETFUL_BROWSER || "chromium",
     ["--headless", "--disable-gpu", "--no-first-run", "--no-proxy-server", "--user-data-dir=" + profile, origin],
