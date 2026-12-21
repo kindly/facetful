@@ -21,6 +21,13 @@ build() {
     )
 }
 
-build full --features runtime-modules
-build lite --no-default-features
-build base --no-default-features --features facet-base
+case "$*" in
+    "") # Include the reference builds and the two earlier experiments for tests.
+        build full --features runtime-modules
+        build lite --no-default-features
+        build base --no-default-features --features facet-base
+        ;;
+    --combined-only) ;;
+    *) echo "usage: $0 [--combined-only]" >&2; exit 2 ;;
+esac
+build combined --features runtime-modules,facet-base

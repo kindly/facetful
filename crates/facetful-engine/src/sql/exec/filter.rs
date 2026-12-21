@@ -393,15 +393,25 @@ fn facet_test<'a>(expr: &'a Bound, schema: &crate::format::Schema) -> Option<Fac
 pub(super) fn facet_filter(expr: &Bound, schema: &crate::format::Schema) -> bool {
     match expr {
         Bound::Binary { op: BinOp::And, lhs, rhs, .. } => facet_filter(lhs, schema) && facet_filter(rhs, schema),
+        #[cfg(feature = "search")]
+        _ if super::search::literal_search(expr).is_some() => true,
         _ => dict_equality(expr).is_some_and(|(col, _)| schema.columns[col].is_dict())
             || facet_test(expr, schema).is_some(),
     }
 }
 
 #[cfg(feature = "facet-base")]
-fn facet_bits<S: ReadAt>(
-    test: FacetTest<'_>, table: &mut Table<S>, g: usize, rows: usize, sh: &Shared, cols: &mut Cols,
-) -> Result<Vec<u8>, FormatError> {
+fn extra_facet_bits<S: ReadAt>(
+    c: &Conjunct, table: &mut Table<S>, g: usize, rows: usize, sh: &Shared, cols: &mut Cols,
+) -> Result<Option<Vec<u8>>, FormatError> {
+    // A literal search can use the scan or index mask without the general
+    // evaluator. Share its cache key and packed representation with SQL.
+    #[cfg(feature = "search")]
+    if let Some(spec) = &c.search {
+        let mask = super::search::group_mask(table, g, rows, spec, &sh.dicts)?;
+        return Ok(Some(pack_bits(&mask)));
+    }
+    let Some(test) = facet_test(&c.expr, &table.catalog().schema) else { return Ok(None) };
     let col = match test { FacetTest::In(c, _) | FacetTest::Range(c, ..) => c };
     sh.load(table, g, cols, &[col], rows)?;
     let (lane, valid) = &cols[&col];
@@ -427,7 +437,7 @@ fn facet_bits<S: ReadAt>(
             *b &= v;
         }
     }
-    Ok(bits)
+    Ok(Some(bits))
 }
 
 /// Pack dictionary equality directly into the cache representation. A
@@ -482,8 +492,7 @@ pub(super) fn keep_words<S: ReadAt>(
                     dict_eq_bits(codes, code, valid.as_deref().map(Vec::as_slice))
                 } else {
                     #[cfg(feature = "facet-base")]
-                    let extra = facet_test(&c.expr, &table.catalog().schema)
-                        .map(|test| facet_bits(test, table, g, rows, sh, cols)).transpose()?;
+                    let extra = extra_facet_bits(c, table, g, rows, sh, cols)?;
                     #[cfg(not(feature = "facet-base"))]
                     let extra: Option<Vec<u8>> = None;
                     let Some(bits) = extra else {

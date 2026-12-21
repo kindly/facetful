@@ -627,6 +627,7 @@ impl Strategy {
 /// The rows a query's WHERE keeps, per row group: one byte per row, `None`
 /// for a group it does not filter. Through the same conjuncts and mask
 /// cache as a query, so a later query with the same filter reuses them.
+#[cfg_attr(all(feature = "facet-base", feature = "runtime-modules"), inline(never))]
 pub fn filter_rows<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery) -> Result<Vec<Option<Vec<u8>>>, FormatError> {
     let folded = fold_query(q, table.catalog());
     let sh = Shared::new(table, folded.as_ref())?;

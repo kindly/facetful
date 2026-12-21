@@ -11,7 +11,8 @@ import { check } from "./check.mjs";
 
 const bench = process.argv.includes("--bench");
 const gem = process.argv.includes("--gem");
-const serve = bench && (await import("./network.mjs")).network(gem);
+const combined = process.argv.includes("--combined");
+const serve = bench && (await import("./network.mjs")).network(gem, combined);
 
 globalThis.Worker = class extends Worker {
   constructor(url) {
@@ -24,7 +25,7 @@ const counts = new Map();
 const result = Promise.withResolvers();
 const page = `<script type=module>
 import { check, benchmark } from "/spikes/runtime-modules/check.mjs";
-(${bench} ? benchmark(location.origin,${gem}) : check(location.origin)).then(data=>({data}), e=>({error:e.stack || String(e)}))
+(${bench} ? benchmark(location.origin,${gem},${combined}) : check(location.origin)).then(data=>({data}), e=>({error:e.stack || String(e)}))
 .then(r=>fetch("/done",{method:"POST",body:JSON.stringify(r)}));
 </script>`;
 const server = createServer(async (req, res) => {
@@ -40,7 +41,7 @@ const server = createServer(async (req, res) => {
     result.resolve(JSON.parse(text));
     return;
   }
-  if (path.endsWith("/search.wasm") || path.endsWith("/general.wasm")) {
+  if (/\/(auto-)?(search|general)\.wasm$/.test(path)) {
     counts.set(mode, (counts.get(mode) ?? 0) + 1);
   }
   res.setHeader(
@@ -50,14 +51,15 @@ const server = createServer(async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   if (bench && serve(path, res)) return;
   if (
-    !/^\/(js\/facetful\/[\w-]+\.js|spikes\/runtime-modules\/(worker|check)\.mjs|spikes\/facet-spike\/data-200000(\.part[12])?\.facetful|target\/runtime-modules\/(core|full|search|base|lite|general)\.wasm)$/.test(
+    !/^\/(js\/facetful\/[\w-]+\.js|spikes\/runtime-modules\/(worker|check)\.mjs|spikes\/facet-spike\/data-200000(\.part[12])?\.facetful|target\/runtime-modules\/(core|full|search|base|lite|general|auto|auto-search|auto-general)\.wasm)$/.test(
       path,
     )
   ) {
     res.writeHead(404).end();
     return;
   }
-  const bytes = readFileSync(new URL(path.slice(1), root));
+  const swapped = mode === "swap" && counts.get(mode) === 1;
+  const bytes = readFileSync(new URL(swapped ? "target/runtime-modules/auto-general.wasm" : path.slice(1), root));
   if (mode === "general-retry" && path.endsWith("/general.wasm") && counts.get(mode) === 1)
     return res.writeHead(503).end();
   if (mode === "retry" && path.endsWith("/search.wasm")) {
@@ -79,7 +81,7 @@ const timeout = setTimeout(
     browser?.kill();
     process.exit(1);
   },
-  bench ? 180000 : 60000,
+  bench ? 300000 : 60000,
 );
 try {
   if (!bench) console.log("Node", await check(origin));

@@ -21,16 +21,24 @@ export async function check(origin) {
     return Facetful.start({ wasmUrl: wasm("core"), workerUrl });
   };
   const requests = async (mode) => (await fetch(origin + "/count?mode=" + mode)).json();
+  function auto(mode) {
+    const workerUrl = new URL("./worker.mjs", import.meta.url);
+    workerUrl.searchParams.set("search", wasm("auto-search") + "?mode=" + mode);
+    workerUrl.searchParams.set("general", wasm("auto-general") + "?mode=" + mode + "-sql");
+    return Facetful.start({ wasmUrl: wasm("auto"), workerUrl });
+  }
   const out = {};
-  for (const mode of ["full", "split"]) {
+  for (const mode of ["full", "split", "auto"]) {
     const t0 = performance.now();
-    const db = mode === "full" ? Facetful.start({ wasmUrl: wasm("full") }) : split(mode);
+    const db = mode === "full" ? Facetful.start({ wasmUrl: wasm("full") }) : mode === "auto" ? auto(mode) : split(mode);
     try {
       await db.loadUrl("t", asset(".part1"));
       await db.attach(asset(".part2"), { table: "t" });
       const counts = rows(await db.query(facet));
       const first = performance.now();
+      if (mode === "auto") equal(await requests("auto-sql"), 0, "plain facet in Base");
       const h = await db.prepare("select id,country,capacity from t where capacity > 3");
+      if (mode === "auto") equal(await requests("auto-sql"), 1, "General for prepare");
       const page = rows(await h.page(70000, 70512));
       equal(page.length, 512, "retained page length");
       await db.query("select 'search( … )' as example from t limit 1");
@@ -56,6 +64,8 @@ export async function check(origin) {
     }
   }
   delete out.reference;
+  await checkCombined(auto, wasm, asset, requests);
+  out.combined = "both install orders matched Full";
   const db = split("retry");
   try {
     await db.loadUrl("t", asset(""));
@@ -103,6 +113,121 @@ export async function check(origin) {
   await checkBase(origin, asset, requests);
   out.facets = "matched Lite";
   return out;
+}
+
+async function checkCombined(auto, wasm, asset, requests) {
+  const grouped =
+    "select status, count(*) as n from t where search('country owner_1', country, owner) group by status order by status";
+  const filtered =
+    "select region, count(*) as n, sum(capacity) as mw from t where search(:q, country, owner) and status in ('status_0','status_1') and id > 100 group by region order by region";
+  const params = { q: "country owner_1" };
+  const reference = Facetful.start({ wasmUrl: wasm("full") });
+  const db = auto("first");
+  const both = [reference, db];
+  async function compare(label, run) {
+    const [expected, actual] = await Promise.all(both.map(run));
+    equal(actual, expected, label);
+    return actual;
+  }
+  async function counts(mode, search, general) {
+    equal(await Promise.all([requests(mode), requests(mode + "-sql")]), [search, general], mode + " requests");
+  }
+  try {
+    await Promise.all(both.map((engine) => engine.loadUrl("t", asset(""))));
+    await compare("Base alone", async (engine) => (await engine.query(refresh([]))).map(rows));
+    await counts("first", 0, 0);
+    const scanned = await compare("grouped scan", async (engine) => rows(await engine.query(grouped)));
+    if (!scanned.length || !scanned.some((r) => r.n > 0)) throw Error("empty search fixture");
+    await counts("first", 1, 0);
+    const batch = async (engine) =>
+      (await engine.query([facet, filtered, scan, typo], { params, dictText: true })).map(rows);
+    await compare("filtered scan", batch);
+    await Promise.all(both.map((engine) => engine.buildSearchIndex(cols)));
+    await compare("indexed facets", batch);
+    await compare("completions", (engine) => engine.searchSuggest("coun", { columns: cols }));
+    await counts("first", 1, 0);
+    await compare("filtered completions", (engine) =>
+      engine.searchSuggest("coun", { columns: cols, where: "id > 100" }),
+    );
+    await counts("first", 1, 1);
+    await compare("rank after General", async (engine) => rows(await engine.query(ranked)));
+    await compare("index after General", batch);
+    await compare("general scalar", async (engine) =>
+      rows(await engine.query("select upper(country) as k from t limit 3")),
+    );
+    await counts("first", 1, 1);
+  } finally {
+    both.forEach((engine) => engine.close());
+  }
+
+  const relational = auto("join");
+  try {
+    await relational.loadUrl("t", asset(""));
+    const m = await relational.materialize("m", "select country, count(*) as n from t group by country");
+    equal(m.rows, 200, "materialized rows");
+    equal(
+      rows(await relational.query("select count(*) as n from t join m on t.country = m.country", { table: "t" })),
+      [{ n: 200000 }],
+      "join",
+    );
+    await counts("join", 0, 1);
+  } finally {
+    relational.close();
+  }
+
+  const swapped = auto("swap");
+  try {
+    await swapped.loadUrl("t", asset(""));
+    const error = await swapped.query(grouped).then(
+      () => "",
+      (e) => e.message,
+    );
+    if (!error.includes("mismatch")) throw Error("wrong module accepted: " + error);
+    await swapped.query(facet);
+    await swapped.query(grouped);
+    await counts("swap", 2, 0);
+  } finally {
+    swapped.close();
+  }
+
+  const stream = auto("indexed");
+  try {
+    await stream.loadUrl("t", asset(""), { searchColumns: cols });
+    await stream.searchReady({ table: "t" });
+    await stream.query(grouped);
+    equal((await stream.searchSuggest("coun", { columns: cols })).indexed, true, "auto streamed index");
+    await counts("indexed", 1, 0);
+  } finally {
+    stream.close();
+  }
+
+  // A single request can require both expansions, even from a cold start.
+  const cold = auto("cold");
+  try {
+    const load = cold.loadUrl("t", asset(""));
+    const prepared = cold.prepare(ranked, { table: "t" });
+    const [, h] = await Promise.all([load, prepared]);
+    equal((await h.page(0, 10)).rowCount, 10, "cold prepared rank");
+    await h.close();
+    await counts("cold", 1, 1);
+  } finally {
+    cold.close();
+  }
+
+  const concurrent = auto("concurrent");
+  try {
+    await concurrent.loadUrl("t", asset(""));
+    const [a, b, c] = await Promise.all([
+      concurrent.query(grouped),
+      concurrent.query(ranked),
+      concurrent.query(grouped),
+    ]);
+    equal(rows(a), rows(c), "concurrent queries");
+    equal(b.rowCount, 10, "concurrent rank");
+    await counts("concurrent", 1, 1);
+  } finally {
+    concurrent.close();
+  }
 }
 
 function baseOptions(origin, mode) {
@@ -222,7 +347,7 @@ async function checkBase(origin, asset, requests) {
 
 // Time through the public API returning all first results. Do the correctness
 // checks and server request accounting outside the timed intervals.
-export async function benchmark(origin, gem) {
+export async function benchmark(origin, gem, combined) {
   const columns = gem
     ? ["Status", "Type", "Region", "Country/area", "Technology", "Subregion", "Fuel (combustion only)", "CHP"]
     : dims;
@@ -237,14 +362,22 @@ export async function benchmark(origin, gem) {
       ];
   const batches = [[], filters.slice(1), filters].map((f) => refresh(f, columns, gem ? "Capacity (MW)" : null));
   const query = 'select "' + columns[0] + '" as k from t limit 10';
-  const samples = { lite: [], base: [] };
-  let expected;
-  for (let i = 0; i < 32; i++) {
-    for (const mode of i % 2 ? ["base", "lite"] : ["lite", "base"]) {
+  const modes = combined ? ["lite", "full", "auto"] : ["lite", "base"];
+  const samples = Object.fromEntries(modes.map((mode) => [mode, []]));
+  const searchFacet = gem
+    ? "select Region, count(*) as n from t where search('operating',Status) group by Region order by Region"
+    : "select country, count(*) as n from t where search('status',status) group by country order by country";
+  let expected, expectedSearch;
+  for (let i = 0; i < (combined ? 30 : 32); i++) {
+    for (const mode of modes) {
       const key = mode + i;
-      const requests = async () => (await fetch(origin + "/count?mode=" + key)).json();
+      const requests = async (suffix = "") => (await fetch(origin + "/count?mode=" + key + suffix)).json();
       const workerUrl = new URL("/" + mode + ".js", origin);
       if (mode === "base") workerUrl.searchParams.set("general", origin + "/general.wasm?mode=" + key);
+      if (mode === "auto") {
+        workerUrl.searchParams.set("general", origin + "/auto-general.wasm?mode=" + key);
+        workerUrl.searchParams.set("search", origin + "/auto-search.wasm?mode=" + key + "-search");
+      }
       const start = performance.now();
       const db = Facetful.start({ wasmUrl: origin + "/" + mode + ".wasm", workerUrl });
       try {
@@ -262,18 +395,31 @@ export async function benchmark(origin, gem) {
         }
         equal(await requests(), 0, "General before first unsupported query");
         const { wasmBytes } = await db.memoryStats();
+        let searchMs;
+        if (combined && mode !== "lite") {
+          equal(await requests("-search"), 0, "premature Search");
+          const started = performance.now();
+          const result = rows(await db.query(searchFacet));
+          searchMs = performance.now() - started;
+          if (!result.length) throw Error("empty grouped search");
+          expectedSearch ??= result;
+          equal(result, expectedSearch, "grouped search");
+          equal(await requests("-search"), mode === "auto" ? 1 : 0, "Search request");
+          equal(await requests(), 0, "General during grouped search");
+        }
         const t = performance.now();
         const other = rows(await db.query(query));
         const generalMs = performance.now() - t;
-        equal(await requests(), mode === "base" ? 1 : 0, "General after first unsupported query");
+        equal(await requests(), mode === "base" || mode === "auto" ? 1 : 0, "General after first unsupported query");
         answers.push(other);
         expected ??= answers;
         equal(answers, expected, "benchmark answers");
-        samples[mode].push({ firstMs, clicks, generalMs, wasmBytes });
+        samples[mode].push({ firstMs, clicks, searchMs, generalMs, wasmBytes });
       } finally {
         db.close();
       }
     }
+    modes.push(modes.shift());
   }
   function summary(values) {
     const sorted = values.sort((a, b) => a - b);
@@ -292,6 +438,7 @@ export async function benchmark(origin, gem) {
         samples: runs.length,
         firstMs: summary(runs.map((r) => r.firstMs)),
         clickMs: summary(runs.flatMap((r) => r.clicks)),
+        ...(runs[0].searchMs !== undefined ? { searchMs: summary(runs.map((r) => r.searchMs)) } : {}),
         generalMs: summary(runs.map((r) => r.generalMs)),
         wasmBytes: summary(runs.map((r) => r.wasmBytes)),
       },

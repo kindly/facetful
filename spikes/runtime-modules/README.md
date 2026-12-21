@@ -1,16 +1,12 @@
 # Load code into a running Facetful worker
 
-The Search experiment starts with the SQL engine, including joins and paging. It
-downloads Search on the first SQL call to `search` or `search_rank`, on
-an index request or when streaming with `searchColumns`. It uses the
-existing `workerUrl` and `wasmUrl` options. The three published browser builds
-and the CLI keep their current defaults.
-
-The Base experiment splits Lite separately to measure how quickly a facet
-page can open. It installs General on the first query outside the facet
-subset or on `prepare`. It has the same SQL scope as Lite. These are two
-independent experiments. Loading Search into Base still needs a combined
-build.
+The combined prototype compiles Full once and splits the linked WASM
+into Base, Search and General. A facet page can add Search without
+downloading General. Pages that already loaded General can add Search
+while keeping a prepared result open. General includes joins, image
+writing and materialization. The worker installs each expansion once in
+the running instance. Published browser builds and the CLI keep their
+current defaults.
 
 ## Reproduce
 
@@ -19,6 +15,10 @@ and Binaryen 130 (`wasm-dis`, `wasm-split` and `wasm-opt` on PATH):
 
 ```sh
 rustup toolchain install nightly-2026-12-05 --profile minimal -c rust-src
+# Build only the three files for the combined worker
+spikes/runtime-modules/build.sh --combined-only
+
+# To run comparisons, include the reference builds and earlier experiments
 spikes/runtime-modules/build.sh
 node spikes/runtime-modules/test.mjs
 ```
@@ -26,27 +26,102 @@ node spikes/runtime-modules/test.mjs
 Set `FACETFUL_BROWSER` to the Chrome executable if it isn't named `chromium`.
 The test starts a loopback fixture server, runs the same scenario in Node
 worker threads and headless Chromium, then closes both. It uses the tracked
-200,000-row image. The smoke timings use uncompressed responses. Use the benchmark below
+200,000-row image. The smoke timings use uncompressed responses. Use the benchmarks
 for the startup comparison.
 
-All outputs go to `target/runtime-modules/`. This example runs Search on
-a browser page served from the checkout after building.
+## Combined build
+
+All outputs go to `target/runtime-modules/`. To try the combined build on a
+page served from the checkout, pass both expansion URLs to the same worker.
 
 ```js
 import { Facetful } from "/js/facetful/index.js";
 
 const workerUrl = new URL("/spikes/runtime-modules/worker.mjs", location.href);
-workerUrl.searchParams.set("search", new URL("/target/runtime-modules/search.wasm", location.href));
-const db = Facetful.start({
-  wasmUrl: new URL("/target/runtime-modules/core.wasm", location.href),
-  workerUrl
-});
+const wasm = new URL("/target/runtime-modules/", location.href);
+workerUrl.searchParams.set("search", new URL("auto-search.wasm", wasm));
+workerUrl.searchParams.set("general", new URL("auto-general.wasm", wasm));
+const db = Facetful.start({ wasmUrl: new URL("auto.wasm", wasm), workerUrl });
 await db.loadUrl("t", "/spikes/facet-spike/data-200000.facetful");
-await db.query("select country, count(*) from t group by country");
-await db.query("select count(*) from t where search('country', country)");
+await db.query("select country, count(*) from t group by country"); // Base
+await db.query("select status, count(*) from t where search('country', country) group by status"); // adds Search
+await db.query("select id from t limit 10"); // adds General
 ```
 
-## Core and Search
+| Artifact | Brotli bytes | First use |
+| --- | ---: | --- |
+| `auto.wasm` | 124,477 | Table loading, SQL parsing and binding, facet queries |
+| `auto-search.wasm` | 39,265 | Word scans, indexing, search suggestions |
+| `auto-general.wasm` | 111,887 | Other SQL, prepared results, joins, materialization, Parquet compilation |
+
+Base plus Search is 163,742 bytes, 18,951 below Lite. All three total
+275,629 bytes, 6.3% above Full. These figures exclude the bundled worker
+(about 16 KB Brotli) and the data. Base is still above the proposal's
+100 KB target.
+
+A literal `search` in an AND filter uses a packed mask in the facet kernel
+for both scans and indexed queries. Bound parameters work too. Ranking,
+search in an arbitrary expression, and suggestions with a WHERE filter
+need both expansions. A first ranked query can incur two sequential downloads.
+Explicit index requests and `searchColumns` load Search directly.
+
+The splitter walks direct calls from each expansion and keeps shared
+functions and all indirect targets in Base. The vector evaluator's
+indirect callbacks stay in Base, but the scalar function they call lives
+in General. The build checks those three calls along with the other
+boundaries. Inspect `auto.manifest`, `auto-search-boundary.txt` and
+`auto-general-boundary.txt` after changing Rust or Binaryen. Binaryen
+optimizes each part separately. The build checks that installations
+patch disjoint table slots. The loader checks the build namespace and
+a custom section identifying each expansion before installing it.
+Deploy matching files and retain those sections.
+
+Node and Chromium compare both installation orders against unsplit Full.
+Tests count downloads, keep a prepared page across Search installation,
+check that a live index survives General installation, and cover concurrent
+queries, streamed indexing, a swapped module, cold prepared ranking and
+joins on a materialized table.
+
+## Combined benchmark
+
+After the full comparison build, use the [benchmark setup](#startup-benchmark)
+below. The second command requires the local GEM dataset.
+
+```sh
+node spikes/runtime-modules/test.mjs --bench --combined
+node spikes/runtime-modules/test.mjs --bench --combined --gem
+```
+
+Median / p95 milliseconds on Chromium 156 for Linux, with 30 fresh workers
+per build in rotating order. After ten filter clicks, Full and Auto run
+a grouped search before the plain SELECT. The harness verifies that Auto
+downloads Search alone for that operation. Lite skips the search.
+
+| Workload | Build | First facets | Filter click | First search | First plain SELECT |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Eight facets and sums | Lite | 331.25 / 334.5 | 6.2 / 13.1 | — | 0.8 / 1.0 |
+| Eight facets and sums | Full | 375.2 / 377.5 | 6.3 / 13.1 | 3.6 / 5.0 | 0.85 / 1.5 |
+| Eight facets and sums | Auto | 306.55 / 310.0 | 5.9 / 12.4 | 84.0 / 86.0 | 118.35 / 119.9 |
+| Five facets | Lite | 489.8 / 492.5 | 1.8 / 5.2 | — | 1.0 / 1.2 |
+| Five facets | Full | 521.1 / 522.9 | 2.0 / 5.3 | 4.0 / 4.3 | 0.9 / 1.2 |
+| Five facets | Auto | 460.65 / 463.6 | 2.2 / 4.5 | 84.4 / 85.7 | 118.4 / 120.1 |
+
+Auto saved 25–29 ms against Lite and 60–69 ms against Full at startup.
+One five-facet Auto launch took 655 ms. The median five-facet click was
+0.4 ms slower than Lite, exceeding the proposed 5% limit. The eight-facet
+median improved by 0.3 ms. Keep this opt-in pending profiling and broader
+browser and phone tests. Pages that need search or a grid immediately
+should account for the first download, which can cost more than the
+startup saving.
+
+## Earlier two-module experiments
+
+The following results are from the earlier prototypes at `da4eb91`.
+The default build script still generates both pairs for comparison.
+For Core and Search, pass `core.wasm` and only the `search` worker
+parameter pointing at `search.wasm`.
+
+### Core and Search
 
 - The split comes from a linked Full build. The script walks direct calls,
   retains all function table targets and checks eight guarded calls into
@@ -69,7 +144,7 @@ The unsplit reference measured 259,123 bytes Brotli, Core 225,156 and
 Search 39,671. Initial WASM saves 33,967 bytes against Full. Both parts
 together add 5,704 bytes. Core is still larger than today's SQL build.
 
-## Base and General
+### Base and General
 
 To run the Base experiment, use the same worker with the General URL.
 
@@ -139,9 +214,9 @@ The harness projects and packs five dictionary columns from the tracked
 workers, precompresses the assets with Brotli and serves them with
 `no-store`, a simulated 60 ms delay per request and a shared 20 Mbps
 downlink. Each variant has a fresh worker per trial in one Chromium
-session. Each starts three requests for worker JS, WASM and data. Only
-Base needs a fourth request for the first plain SELECT. The harness
-checks results, including totals, and counts General requests.
+session. Each starts three requests for worker JS, WASM and data.
+Each expansion adds one request. The harness checks results, including
+totals, and counts expansion requests.
 
 First facets run from `Facetful.start` through decoding the first batch
 into JS rows. The main page is already loaded and no DOM rendering is
@@ -165,10 +240,3 @@ eight facets and 717 ms on five. Those outliers did not recur in the
 32-pair run (maxima 306 and 461 ms). The harness approximates network
 transfer on loopback. It does not simulate DNS, TLS, CPU throttling or
 real mobile networks.
-
-Keep Base experimental for pages that start and stay on facets. Profile
-five-facet clicks before considering a default change. A page that opens
-a grid immediately is better served by Lite in this comparison. The next
-integration test is whether a grouped search facet can add Search to Base
-without pulling in General or the image writer. The measured sizes here
-do not cover that combined build, other browsers or a phone.

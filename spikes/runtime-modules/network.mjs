@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { brotliCompressSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export function network(gem) {
+export function network(gem, combined) {
   const cwd = fileURLToPath(new URL("../../", import.meta.url));
   const dir = "target/runtime-modules/";
   const run = (cmd, ...args) => execFileSync(cmd, args, { cwd });
@@ -25,14 +25,18 @@ export function network(gem) {
   }
   for (const [mode, entry] of [
     ["lite", "js/facetful/worker.js"],
-    ["base", "spikes/runtime-modules/worker.mjs"],
+    [combined ? "auto" : "base", "spikes/runtime-modules/worker.mjs"],
   ]) {
     add(
       "/" + mode + ".js",
       run("npx", "--yes", "esbuild@0.28.2", entry, "--bundle", "--external:hyparquet", "--format=esm", "--minify"),
     );
   }
-  for (const file of ["lite.wasm", "base.wasm", "general.wasm", "bench.ff"]) {
+  if (combined) assets.set("/full.js", assets.get("/lite.js"));
+  const files = combined
+    ? ["full.wasm", "auto.wasm", "auto-search.wasm", "auto-general.wasm"]
+    : ["base.wasm", "general.wasm"];
+  for (const file of ["lite.wasm", ...files, "bench.ff"]) {
     add("/" + file, readFileSync(cwd + dir + file));
   }
 

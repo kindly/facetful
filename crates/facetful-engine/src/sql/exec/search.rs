@@ -276,20 +276,22 @@ fn has_phrase_ascii(text: &[u8], p: &Phrase) -> bool {
 
 /// `search('literal', column, …)` as a WHERE conjunct.
 #[cfg_attr(feature = "small", optimize(size))]
-pub(super) fn spec_of(b: &Bound) -> Option<Spec> {
+pub(super) fn literal_search(b: &Bound) -> Option<(&str, &[Bound])> {
     let Bound::Call { func, args, .. } = b else { return None };
     if func.name != "search" {
         return None;
     }
     let Bound::Str(q) = &args[0] else { return None };
-    let cols: Option<Vec<usize>> = args[1..]
-        .iter()
-        .map(|a| match a {
-            Bound::Column { index, .. } => Some(*index),
-            _ => None,
-        })
-        .collect();
-    let mut cols = cols?;
+    args[1..].iter().all(|a| matches!(a, Bound::Column { .. })).then_some((q, &args[1..]))
+}
+
+#[cfg_attr(feature = "small", optimize(size))]
+pub(super) fn spec_of(b: &Bound) -> Option<Spec> {
+    let (q, columns) = literal_search(b)?;
+    let mut cols: Vec<_> = columns.iter().map(|a| match a {
+        Bound::Column { index, .. } => *index,
+        _ => unreachable!("validated search column"),
+    }).collect();
     crate::sort_small(&mut cols);
     cols.dedup();
     let scope = scope_of(&cols);

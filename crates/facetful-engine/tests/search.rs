@@ -1209,3 +1209,34 @@ fn a_long_phrase_loses_no_words() {
         assert_eq!(n(&mut t, &swapped), 0, "indexed {indexed}");
     }
 }
+
+#[cfg(feature = "facet-base")]
+#[test]
+fn search_facets_use_the_word_mask_without_general() {
+    use facetful_engine::sql::{try_facets, NoCatalog};
+
+    both_paths(|t, path| {
+        let ix = t.search_index();
+        for q in QUERIES {
+            let filter = format!("search('{q}', {COLS}) and org in ('Mind', 'Climate Trust')");
+            let grouped = format!("select org, count(*) from t where {filter} group by org");
+            let total = format!("select count(*) from t where {filter}");
+            let mut results = try_facets(t, &[&grouped, &total], &mut NoCatalog, false).expect("facet batch");
+            let want = expected_on(ix.as_deref(), q, |i| matches!(ORGS[(i * 7) % ORGS.len()], "Mind" | "Climate Trust")).0;
+            for result in &mut results {
+                result.ensure_rows();
+                let got: i64 = result.rows.iter().map(|row| match row.last() {
+                    Some(Val::Int(n)) => *n,
+                    _ => panic!("expected a count"),
+                }).sum();
+                assert_eq!(got, want, "{path} search('{q}')");
+            }
+        }
+        for sql in [
+            "select count(*) from t where search('health', title) or org = 'Mind'",
+            "select org, search_rank('health', title) from t",
+        ] {
+            assert!(try_facets(t, &[sql], &mut NoCatalog, true).is_none());
+        }
+    });
+}

@@ -1,6 +1,6 @@
 // Input is the unstripped linked module. Binaryen 130's flat declaration
 // names are also the names that wasm-split accepts in a split list.
-import { readFileSync as read, writeFileSync as write } from "node:fs";
+import { appendFileSync, readFileSync as read, writeFileSync as write } from "node:fs";
 import { execFileSync as run } from "node:child_process";
 import { createHash } from "node:crypto";
 import { brotliCompressSync, gzipSync } from "node:zlib";
@@ -85,91 +85,149 @@ if (name === "lite") {
   process.exit(0);
 }
 
-const base = name === "base";
-const primaryName = base ? "base" : "core";
-const secondaryName = base ? "general" : "search";
-// Audit each direct caller of a deferred function, including calls created by LTO.
-// Search uses syntax or index state. The facet split has one internal gate.
-// query_facets validates every filter before entering execute_family.
-// Other SQL and prepared results go straight to General.
-const callers = base
-  ? new Map([[one(/6filter16evaluate_pendingNt.*3SrcEB/), /5batch14execute_familyNt/]])
-  : new Map([
-      [one(/3sql4exec6search5parse$/), /6search7spec_of$/],
-      [one(/3sql4exec6search10group_maskNt/), /6filter16evaluate_pendingNt/],
-      [one(/3sql4exec6search11eval_search$/), /4eval13eval_call_vec$/],
-      [one(/3sql4exec6search9eval_rank$/), /4eval13eval_call_vec$/],
-      [one(/3SrcE11start_indexB/), /9TableLoad.*3SrcE4takeB/],
-      [one(/3SrcE18begin_search_indexB/), /^load_finish$/],
-      [one(/3SrcE17search_index_stepB/), /^table_attach$/],
-      [one(/12search_indexNt\w+_11SearchIndex5merge$/), /^table_attach$/],
-    ]);
-const gates = new Set(callers.keys());
-const deferred = base ? /^(prepared_|query_run|query_batch$)/ : /^(table_.*search|load_index_|search_suggest_)/;
-for (const [symbol, fn] of exported) if (deferred.test(symbol)) gates.add(fn);
+// Each enabled expansion owns its entry points. Stop at another module's
+// gates while walking the graph, then keep common helpers in the primary.
+const combined = name === "combined";
+const primaryName = combined ? "auto" : name === "full" ? "core" : "base";
+const parts = [];
+function part(label, symbols, boundaries) {
+  const gates = new Set(boundaries.map(([fn]) => fn));
+  for (const [symbol, fn] of exported) if (symbols.test(symbol)) gates.add(fn);
+  parts.push({ label, gates, boundaries, output: combined ? "auto-" + label : label });
+}
 
+if (name !== "base") {
+  const mask = one(/6search10group_maskNt/);
+  part("search", /^(table_.*search|load_index_|search_suggest_)/, [
+    [one(/6search5parse$/), /6search7spec_of$/],
+    [mask, /6filter16evaluate_pendingNt/],
+    ...(combined ? [[mask, /5batch14execute_familyNt/]] : []),
+    [one(/6search11eval_search$/), /4eval13eval_call_vec$/],
+    [one(/6search9eval_rank$/), /4eval13eval_call_vec$/],
+    [one(/3SrcE11start_indexB/), /9TableLoad.*3SrcE4takeB/],
+    [one(/3SrcE18begin_search_indexB/), /^load_finish$/],
+    [one(/3SrcE17search_index_stepB/), /^table_attach$/],
+    [one(/12search_indexNt\w+_11SearchIndex5merge$/), /^table_attach$/],
+  ]);
+}
+if (name !== "full") {
+  const boundaries = [[one(/6filter16evaluate_pendingNt.*3SrcEB/), /5batch14execute_familyNt/]];
+  if (combined) {
+    // Filtered suggestions and expression/rank search need both modules.
+    const evalVec = one(/4eval8eval_vec$/);
+    const scalar = one(/6scalar9scalar_fn$/);
+    boundaries.push(
+      [one(/4exec11filter_rowsNt/), /^table_search_suggest$/],
+      [evalVec, /6search11eval_search$/],
+      [evalVec, /6search9eval_rank/],
+      // These three compiler-generated callbacks are retained as indirect
+      // targets but only the general vector evaluator invokes them.
+      [scalar, /4eval13eval_call_vecs/, 3],
+    );
+  }
+  part(
+    "general",
+    /^(prepared_|query_run|query_batch$|table_materialize$|compile_|image_open_table$|outcome_image$)/,
+    boundaries,
+  );
+}
+
+const gates = new Set(parts.flatMap((p) => [...p.gates]));
+for (const fn of indirect) assert.ok(!gates.has(fn), fn);
 const core = reachable([...exported.values(), ...indirect], gates);
-const secondaryFns = reachable(gates, new Set());
-const moved = [...secondaryFns].filter((fn) => !core.has(fn)).sort();
-assert.ok(moved.length > gates.size);
-for (const name of indirect) assert.ok(!gates.has(name), name);
-const edges = [];
-for (const fn of core) {
-  for (const child of calls.get(fn)) {
-    if (!gates.has(child)) continue;
-    assert.ok(callers.get(child)?.test(fn), "unaudited call: " + fn + " -> " + child);
-    edges.push(fn + " -> " + child);
+for (const p of parts) {
+  p.functions = reachable(p.gates, gates.difference(p.gates));
+}
+for (const p of parts) {
+  for (const other of parts) {
+    if (p !== other) for (const fn of p.functions.intersection(other.functions)) core.add(fn);
   }
 }
-assert.equal(edges.length, callers.size);
-write(secondaryName + "-boundary.txt", edges.sort().join("\n") + "\n");
-write(secondaryName + ".list", moved.join("\n") + "\n");
-console.log(secondaryName + " functions:", moved.length, "direct calls across the boundary:", edges.length);
+for (const p of parts) {
+  const moved = p.functions.difference(core);
+  assert.ok(moved.size > p.gates.size);
+  const edges = [];
+  const counts = p.boundaries.map(() => 0);
+  for (const [fn, children] of calls) {
+    if (moved.has(fn)) continue;
+    for (const child of children) {
+      if (!moved.has(child)) continue;
+      const index = p.boundaries.findIndex(([gate, caller]) => gate === child && caller.test(fn));
+      assert.notEqual(index, -1, "unaudited call: " + fn + " -> " + child);
+      counts[index]++;
+      edges.push(fn + " -> " + child);
+    }
+  }
+  p.boundaries.forEach(([, caller, count = 1], i) => assert.equal(counts[i], count, String(caller)));
+  write(p.output + "-boundary.txt", edges.sort().join("\n") + "\n");
+  p.list = [...moved].sort().join("\n") + "\n";
+  write(p.output + ".list", p.list);
+  console.log(p.output + " functions:", moved.size, "direct calls across the boundary:", edges.length);
+}
 
-const id =
-  "facetful-" +
-  createHash("sha256")
-    .update(read(input))
-    .update(read(secondaryName + ".list"))
-    .digest("hex")
-    .slice(0, 24);
+const manifest = parts.map((p) => p.label + "\n" + p.list).join("\n");
+write(primaryName + ".manifest", manifest);
+const id = "facetful-" + createHash("sha256").update(read(input)).update(manifest).digest("hex").slice(0, 24);
+const prefix = primaryName + "-raw-";
 run(
   "wasm-split",
   [
     input,
     ...flags,
-    "--split-funcs=@" + secondaryName + ".list",
+    "--multi-split",
+    "--manifest=" + primaryName + ".manifest",
+    "--out-prefix=" + prefix,
     "--import-namespace=" + id,
     "--placeholder-namespace=" + id,
-    "-o1",
+    "-o",
     primaryName + ".raw",
-    "-o2",
-    secondaryName + ".raw",
   ],
   { stdio: "inherit" },
 );
-if (!base) optimize(input, "full.wasm");
-for (const n of [primaryName, secondaryName]) optimize(n + ".raw", n + ".wasm");
+if (name === "full") optimize(input, "full.wasm");
+optimize(primaryName + ".raw", primaryName + ".wasm");
 const moduleOf = (n) => new WebAssembly.Module(read(n + ".wasm"));
 const primary = moduleOf(primaryName);
-const secondary = moduleOf(secondaryName);
 const env = { opfs_read: () => -1, udf_call: () => -1, now_ms: Date.now };
 const missing = {};
 for (const entry of WebAssembly.Module.imports(primary)) {
   if (entry.module === "env") continue;
-  assert.equal(entry.module, id + ".deferred");
-  missing[entry.name] = () => {
+  assert.ok(
+    parts.some((p) => entry.module === id + "." + p.label),
+    entry.module,
+  );
+  (missing[entry.module] ??= {})[entry.name] = () => {
     throw Error("unexpected call during install");
   };
 }
-assert.ok(Object.keys(missing).length);
-const imports = WebAssembly.Module.imports(secondary);
-assert.ok(imports.some((x) => x.kind === "table") && imports.every((x) => x.module === id));
-const { exports } = new WebAssembly.Instance(primary, { env, [id + ".deferred"]: missing });
+const { exports } = new WebAssembly.Instance(primary, { env, ...missing });
 for (const symbol of WebAssembly.Module.exports(original)) assert.ok(symbol.name in exports, symbol.name);
 const tables = Object.values(exports).filter((x) => x instanceof WebAssembly.Table);
-const before = tables.map((t) => Array.from({ length: t.length }, (_, i) => t.get(i)));
-new WebAssembly.Instance(secondary, { [id]: exports });
-const changed = before.flatMap((slots, i) => slots.filter((fn, j) => fn !== tables[i].get(j)));
-assert.equal(changed.length, Object.keys(missing).length, "unexpected table patch");
-report([base ? "lite" : "full", primaryName, secondaryName]);
+const changed = new Set();
+for (const p of parts) {
+  optimize(prefix + p.label + ".wasm", p.output + ".wasm");
+  // Both expansions import the same primary. Mark their roles with
+  // empty custom sections so a swapped pair fails before table writes.
+  const role = Buffer.from("facetful." + p.label);
+  assert.ok(role.length < 127);
+  appendFileSync(p.output + ".wasm", Buffer.concat([Buffer.from([0, role.length + 1, role.length]), role]));
+  const secondary = moduleOf(p.output);
+  const imports = WebAssembly.Module.imports(secondary);
+  assert.ok(imports.some((x) => x.kind === "table") && imports.every((x) => x.module === id));
+  const before = tables.map((t) => Array.from({ length: t.length }, (_, i) => t.get(i)));
+  new WebAssembly.Instance(secondary, { [id]: exports });
+  const count = changed.size;
+  before.forEach((slots, i) =>
+    slots.forEach((fn, j) => {
+      if (fn === tables[i].get(j)) return;
+      const slot = i + ":" + j;
+      assert.ok(!changed.has(slot), "overlapping table patch " + slot);
+      changed.add(slot);
+    }),
+  );
+  const stubs = Object.keys(missing[id + "." + p.label]);
+  assert.ok(stubs.length);
+  assert.equal(changed.size - count, stubs.length, "unexpected table patch");
+}
+const references = combined ? [] : [name === "base" ? "lite" : "full"];
+report([...references, primaryName, ...parts.map((p) => p.output)]);
