@@ -22,6 +22,14 @@ globalThis.Worker = class extends Worker {
 };
 const root = new URL("../../", import.meta.url);
 const counts = new Map();
+// Hold both responses open until the client has served another Base query.
+// No timing thresholds are needed to distinguish a blocked query.
+let release = Promise.withResolvers();
+const started = new Map();
+function requestStarted(mode) {
+  if (!started.has(mode)) started.set(mode, Promise.withResolvers());
+  return started.get(mode);
+}
 const result = Promise.withResolvers();
 const page = `<script type=module>
 import { check, benchmark } from "/spikes/runtime-modules/check.mjs";
@@ -34,6 +42,14 @@ const server = createServer(async (req, res) => {
     mode = u.searchParams.get("mode");
   if (path === "/") return res.end(page);
   if (path === "/count") return res.end(String(counts.get(mode) ?? 0));
+  if (path === "/started") {
+    await requestStarted(mode).promise;
+    return res.end("ok");
+  }
+  if (path === "/release") {
+    release.resolve();
+    return res.end("ok");
+  }
   if (path === "/done") {
     let text = "";
     for await (const chunk of req) text += chunk;
@@ -43,6 +59,11 @@ const server = createServer(async (req, res) => {
   }
   if (/\/(auto-)?(search|general)\.wasm$/.test(path)) {
     counts.set(mode, (counts.get(mode) ?? 0) + 1);
+    if (!bench) {
+      requestStarted(mode).resolve();
+      if (mode === "held" || mode === "held-sql") await release.promise;
+      if (mode === "hint-error" && counts.get(mode) === 1) return res.writeHead(503).end();
+    }
   }
   res.setHeader(
     "Content-Type",
@@ -86,6 +107,8 @@ const timeout = setTimeout(
 try {
   if (!bench) console.log("Node", await check(origin));
   counts.clear();
+  started.clear();
+  release = Promise.withResolvers();
   browser = spawn(
     process.env.FACETFUL_BROWSER || "chromium",
     ["--headless", "--disable-gpu", "--no-first-run", "--no-proxy-server", "--user-data-dir=" + profile, origin],

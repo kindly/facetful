@@ -250,3 +250,33 @@ fn facet_probe_preserves_nulls_order_and_rejects_mixed_batches() {
         assert!(try_facets(&mut t, &[sqls[0], other], &mut NoCatalog, false).is_none(), "{other}");
     }
 }
+
+#[cfg(feature = "facet-base")]
+#[test]
+fn facet_binding_matches_general_and_defers_coercions() {
+    use facetful_engine::sql::{try_facets, NoCatalog};
+
+    let mut t = table();
+    let queries = [
+        "select region, count(*), count(capacity), sum(year), sum(capacity), min(year), max(capacity) from t group by region order by region",
+        "select year, count(distinct region) from t where region in ('eu','asia') group by year order by year",
+        "select count(*) from t where year between 2000 and 2003 and region = 'us'",
+    ];
+    let results = try_facets(&mut t, &queries, &mut NoCatalog, false).unwrap();
+    for (sql, result) in queries.iter().zip(results) {
+        let expected = run_query(&mut table(), sql).unwrap();
+        assert_eq!(rows_of(result), rows_of(expected), "{sql}");
+    }
+    for predicate in [
+        "year = '2003'",
+        "region = 1",
+        "region in ('eu', 1)",
+        "year between '2001' and '2002'",
+        "upper(region) = 'US'",
+        "region in ('a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p')",
+    ] {
+        let sql = format!("select count(*) from t where {predicate}");
+        assert!(try_facets(&mut t, &[&sql], &mut NoCatalog, true).is_none(), "{sql}");
+        assert!(run_query(&mut table(), &sql).is_ok(), "{sql}");
+    }
+}

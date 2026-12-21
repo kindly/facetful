@@ -41,7 +41,11 @@ const workerUrl = new URL("/spikes/runtime-modules/worker.mjs", location.href);
 const wasm = new URL("/target/runtime-modules/", location.href);
 workerUrl.searchParams.set("search", new URL("auto-search.wasm", wasm));
 workerUrl.searchParams.set("general", new URL("auto-general.wasm", wasm));
-const db = Facetful.start({ wasmUrl: new URL("auto.wasm", wasm), workerUrl });
+const db = Facetful.start({
+  wasmUrl: new URL("auto.wasm", wasm),
+  workerUrl,
+  prefetch: ["search"] // optional, starts after the first successful query
+});
 await db.loadUrl("t", "/spikes/facet-spike/data-200000.facetful");
 await db.query("select country, count(*) from t group by country"); // Base
 await db.query("select status, count(*) from t where search('country', country) group by status"); // adds Search
@@ -50,14 +54,46 @@ await db.query("select id from t limit 10"); // adds General
 
 | Artifact | Brotli bytes | First use |
 | --- | ---: | --- |
-| `auto.wasm` | 124,477 | Table loading, SQL parsing and binding, facet queries |
-| `auto-search.wasm` | 39,265 | Word scans, indexing, search suggestions |
-| `auto-general.wasm` | 111,887 | Other SQL, prepared results, joins, materialization, Parquet compilation |
+| `auto.wasm` | 111,558 | Table loading, SQL parsing and binding, facet queries |
+| `auto-search.wasm` | 41,852 | Word scans, indexing, search suggestions |
+| `auto-general.wasm` | 123,124 | Other SQL, prepared results, joins, materialization, Parquet compilation |
 
-Base plus Search is 163,742 bytes, 18,951 below Lite. All three total
-275,629 bytes, 6.3% above Full. These figures exclude the bundled worker
-(about 16 KB Brotli) and the data. Base is still above the proposal's
-100 KB target.
+Base is 12,919 bytes smaller than at `1f5c904` (10.4%). Base plus
+Search is 153,410 bytes, 29,101 below Lite. All three total 276,534 bytes,
+6.7% above Full. These figures exclude the bundled worker (16,485 bytes
+Brotli) and the data. Base remains above the proposal's 100 KB target.
+
+### Background prefetch
+
+The default is on-demand loading. With the split worker, `Facetful.start`
+and `Facetful.open` also accept a `prefetch` option.
+
+| Option | After the first successful query, batch or prepare |
+| --- | --- |
+| Omitted, `false` or `[]` | No background requests |
+| `["search"]` | Fetch and compile Search |
+| `["general"]` | Fetch and compile General, including relational queries |
+| `true` or `["search", "general"]` | Fetch and compile both in parallel on the combined build |
+
+The main thread schedules the hint in a later task after delivering that
+result. No speculative work runs during startup or table loading. If the
+first query itself needs an expansion, that download is still required.
+`searchColumns` also requests Search as part of loading a table.
+
+Prefetch has a low fetch priority hint and runs outside the command queue.
+It holds a compiled module until first use. It neither builds an index nor
+switches a facet query to General. A query that needs a pending module
+shares its download and waits for the remainder. An unrelated facet can
+still run. Prefetching both spends the full download budget even if the
+user never needs either feature.
+
+To start immediately on intent, such as opening a search panel, call
+`db.prefetch(["search"])`. Its promise resolves after compilation or
+rejects on failure. `db.prefetch()` covers all configured expansions.
+Repeated calls reuse the same work. Automatic failures are silent and a
+subsequent request retries. Single-file builds ignore the option.
+
+### What moves out of Base
 
 A literal `search` in an AND filter uses a packed mask in the facet kernel
 for both scans and indexed queries. Bound parameters work too. Ranking,
@@ -65,13 +101,20 @@ search in an arbitrary expression, and suggestions with a WHERE filter
 need both expansions. A first ranked query can incur two sequential downloads.
 Explicit index requests and `searchColumns` load Search directly.
 
-The splitter walks direct calls from each expansion and keeps shared
-functions and all indirect targets in Base. The vector evaluator's
-indirect callbacks stay in Base, but the scalar function they call lives
-in General. The build checks those three calls along with the other
-boundaries. Inspect `auto.manifest`, `auto-search-boundary.txt` and
-`auto-general-boundary.txt` after changing Rust or Binaryen. Binaryen
-optimizes each part separately. The build checks that installations
+The facet binder accepts simple aggregate calls and typed filters. It
+hands mixed-type comparisons, long IN lists and function rewrites to
+General before executing any rows. The regular binder handles diagnostics.
+
+The splitter retains shared functions and unclassified function pointers.
+On the combined build it moves 20 private callbacks and shims to General
+and 24 to Search. Binaryen leaves forwarding stubs in the original table.
+These assignments depend on Rust symbol names and the enclosing functions
+only running with their expansion installed. The script checks each group's
+size and all direct calls across the boundary. Review `auto.manifest`,
+`auto-*-callbacks.txt` and `auto-*-boundary.txt` after changing the toolchain
+or these call sites. The counts alone cannot prove indirect-call safety.
+
+Binaryen optimizes each part separately. The build checks that installations
 patch disjoint table slots. The loader checks the build namespace and
 a custom section identifying each expansion before installing it.
 Deploy matching files and retain those sections.
@@ -80,7 +123,10 @@ Node and Chromium compare both installation orders against unsplit Full.
 Tests count downloads, keep a prepared page across Search installation,
 check that a live index survives General installation, and cover concurrent
 queries, streamed indexing, a swapped module, cold prepared ranking and
-joins on a materialized table.
+joins on a materialized table. The server also holds both prefetched
+responses open until a second Base query completes, then checks that
+each expansion was requested once. Separate tests cover selective
+prefetch, failed downloads, retry and SQL coercions.
 
 ## Combined benchmark
 
@@ -92,27 +138,37 @@ node spikes/runtime-modules/test.mjs --bench --combined
 node spikes/runtime-modules/test.mjs --bench --combined --gem
 ```
 
-Median / p95 milliseconds on Chromium 156 for Linux, with 30 fresh workers
-per build in rotating order. After ten filter clicks, Full and Auto run
-a grouped search before the plain SELECT. The harness verifies that Auto
-downloads Search alone for that operation. Lite skips the search.
+Median / p95 milliseconds on Chromium 156 for Linux, with 32 fresh workers
+per variant in rotating order. The server simulates a shared 20 Mbps link
+and a 60 ms delay per request. First facets include startup through JS rows.
+Each trial then runs ten immediate filter clicks, a grouped search (except
+Lite) and a plain SELECT.
 
-| Workload | Build | First facets | Filter click | First search | First plain SELECT |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Eight facets and sums | Lite | 331.25 / 334.5 | 6.2 / 13.1 | — | 0.8 / 1.0 |
-| Eight facets and sums | Full | 375.2 / 377.5 | 6.3 / 13.1 | 3.6 / 5.0 | 0.85 / 1.5 |
-| Eight facets and sums | Auto | 306.55 / 310.0 | 5.9 / 12.4 | 84.0 / 86.0 | 118.35 / 119.9 |
-| Five facets | Lite | 489.8 / 492.5 | 1.8 / 5.2 | — | 1.0 / 1.2 |
-| Five facets | Full | 521.1 / 522.9 | 2.0 / 5.3 | 4.0 / 4.3 | 0.9 / 1.2 |
-| Five facets | Auto | 460.65 / 463.6 | 2.2 / 4.5 | 84.4 / 85.7 | 118.4 / 120.1 |
+Auto loads expansions on demand. Prefetch uses the same build with
+`prefetch: true`. For this variant only, the harness calls
+`await db.prefetch()` after the clicks to measure the remaining wait for
+both modules. Its search and SELECT times therefore include installation
+and execution with the modules already compiled. Applications can leave
+the downloads running until they need a particular feature.
 
-Auto saved 25–29 ms against Lite and 60–69 ms against Full at startup.
-One five-facet Auto launch took 655 ms. The median five-facet click was
-0.4 ms slower than Lite, exceeding the proposed 5% limit. The eight-facet
-median improved by 0.3 ms. Keep this opt-in pending profiling and broader
-browser and phone tests. Pages that need search or a grid immediately
-should account for the first download, which can cost more than the
-startup saving.
+| Workload | Build | First facets | Filter click | Remaining wait | First search | First plain SELECT |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Eight facets and sums | Lite | 331.25 / 334.4 | 6.1 / 12.9 | — | — | 0.8 / 1.0 |
+| Eight facets and sums | Full | 375.75 / 377.7 | 6.6 / 13.1 | — | 3.7 / 5.1 | 0.9 / 1.7 |
+| Eight facets and sums | Auto | 301.4 / 303.5 | 6.3 / 12.4 | — | 85.15 / 87.1 | 122.7 / 124.1 |
+| Eight facets and sums | Prefetch | 301.15 / 303.7 | 6.15 / 12.3 | 83.6 / 85.5 | 4.95 / 5.2 | 8.1 / 8.5 |
+| Five facets | Lite | 489.45 / 499.3 | 1.8 / 5.2 | — | — | 0.9 / 1.1 |
+| Five facets | Full | 520.6 / 523.8 | 2.0 / 5.3 | — | 3.95 / 4.5 | 1.0 / 1.2 |
+| Five facets | Auto | 455.6 / 457.3 | 2.0 / 4.5 | — | 85.6 / 87.8 | 123.0 / 124.4 |
+| Five facets | Prefetch | 455.35 / 457.0 | 2.45 / 4.5 | 110.2 / 112.8 | 5.3 / 5.6 | 7.9 / 8.4 |
+
+Auto saved 30–34 ms against Lite and 65–74 ms against Full at startup.
+The median first result changed by 0.25 ms with prefetch in both workloads.
+Five-facet median clicks took 0.2 ms longer than Lite on demand and 0.65 ms
+longer with prefetch, exceeding the proposed 5% limit. Eight-facet clicks
+stayed within that limit. Keep this opt-in pending broader browser and
+phone tests. A page expecting just search can prefetch Search alone and
+avoid the 123 KB General download.
 
 ## Earlier two-module experiments
 

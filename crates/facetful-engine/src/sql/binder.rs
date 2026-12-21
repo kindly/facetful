@@ -345,12 +345,27 @@ pub struct Binder<'a> {
     schema: &'a Schema,
     /// binding a query without FROM: no column is in scope
     no_from: std::cell::Cell<bool>,
+    #[cfg(feature = "facet-base")]
+    facets_only: bool,
 }
 
 impl<'a> Binder<'a> {
     #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(schema: &'a Schema) -> Self {
-        Self { schema, no_from: std::cell::Cell::new(false) }
+        Self {
+            schema,
+            no_from: std::cell::Cell::new(false),
+            #[cfg(feature = "facet-base")]
+            facets_only: false,
+        }
+    }
+
+    /// The probe discards diagnostics. Reject calls that would need a
+    /// rewrite before entering the general binder, then retry the entire
+    /// request with the regular binder once the module is available.
+    #[cfg(feature = "facet-base")]
+    pub(super) fn for_facets(schema: &'a Schema) -> Self {
+        Self { facets_only: true, ..Self::new(schema) }
     }
 
     #[cfg_attr(feature = "small", optimize(size))]
@@ -580,7 +595,13 @@ impl<'a> Binder<'a> {
             Expr::Binary { op, lhs, rhs, span } => {
                 let l = self.bind(lhs, allow_aggregate)?;
                 let r = self.bind(rhs, allow_aggregate)?;
-                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                    && !comparable(l.ty(), r.ty())
+                {
+                    #[cfg(feature = "facet-base")]
+                    if self.facets_only {
+                        return Err(Diagnostic::new("comparison needs coercion", *span));
+                    }
                     if let Some(b) = loosen_cmp(*op, &l, &r) {
                         return Ok(b);
                     }
@@ -762,6 +783,37 @@ impl<'a> Binder<'a> {
             ));
         }
 
+        #[cfg(feature = "facet-base")]
+        if self.facets_only {
+            // Only accept signatures that need no SQLite affinity conversion,
+            // constant folding, value set, or user-defined function execution.
+            let ty = match (func.name, bound_args.as_slice()) {
+                ("count" | "count_distinct", [_]) => Ty::Int,
+                ("min" | "max", [b]) => b.ty(),
+                ("sum", [b]) if b.ty().numeric() => if b.ty() == Ty::Float { Ty::Float } else { Ty::Int },
+                ("in", [Bound::Column { ty: Ty::Text, .. }, choices @ ..])
+                    if bound_args.len() <= IN_LIST_AS_SET && choices.iter().all(|b| matches!(b, Bound::Str(_))) => Ty::Bool,
+                ("between", [Bound::Column { ty: Ty::Int | Ty::Date | Ty::Timestamp, .. }, Bound::Number(..), Bound::Number(..)]) => Ty::Bool,
+                #[cfg(feature = "search")]
+                ("search", [Bound::Str(_), cols @ ..])
+                    if cols.iter().all(|b| matches!(b, Bound::Column { ty: Ty::Text, .. })) => Ty::Bool,
+                _ => return Err(Diagnostic::new("call needs general binding", span)),
+            };
+            return Ok(Bound::Call { func, args: bound_args, ty });
+        }
+        self.finish_call(func, bound_args, args, span)
+    }
+
+    #[cfg_attr(feature = "facet-base", inline(never))]
+    #[cfg_attr(feature = "small", optimize(size))]
+    fn finish_call(
+        &self,
+        func: &'static FuncDef,
+        bound_args: Vec<Bound>,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Bound, Diagnostic> {
+        let name = func.name;
         if matches!(func.name, "in_set" | "exists_set") != matches!(bound_args.get(1), Some(Bound::Set(_))) {
             return Err(Diagnostic::new(format!("unknown function '{name}'"), span));
         }
@@ -1130,13 +1182,11 @@ fn numeric_bool(e: Bound) -> Bound {
     if e.ty() == Ty::Bool { call("int", vec![e], Ty::Int) } else { e }
 }
 
-/// A comparison of an expression with a literal of another type, with the
-/// literal converted; None when the types already compare (or nothing can).
+/// For incompatible types, try converting a literal to the type of the
+/// other operand. Return None when no conversion applies.
 #[cfg_attr(feature = "small", optimize(size))]
+#[cfg_attr(feature = "facet-base", inline(never))]
 fn loosen_cmp(op: BinOp, l: &Bound, r: &Bound) -> Option<Bound> {
-    if comparable(l.ty(), r.ty()) {
-        return None;
-    }
     let (e, lit, op) = if is_literal(r) && !is_literal(l) {
         (l, r, op)
     } else if is_literal(l) && !is_literal(r) {

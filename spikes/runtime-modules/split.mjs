@@ -21,7 +21,7 @@ for (const line of wat.split("\n")) {
   }
   const exp = /^ \(export "([^"]+)" \(func \$([^)]+)/.exec(line);
   if (exp) exported.set(exp[1], exp[2]);
-  // Conservatively keep every function pointer, irrespective of signature.
+  // Record every function pointer. Only audited private callbacks can move.
   if (line.startsWith(" (elem ")) {
     assert.match(line, /^ \(elem \$\d+ \(i32.const \d+\) (\$[^ ()]+ ?)+\)$/);
     for (const [, name] of line.matchAll(/ \$([^ )]+)/g)) if (!/^\d+$/.test(name)) indirect.add(name);
@@ -111,18 +111,18 @@ if (name !== "base") {
   ]);
 }
 if (name !== "full") {
-  const boundaries = [[one(/6filter16evaluate_pendingNt.*3SrcEB/), /5batch14execute_familyNt/]];
+  const boundaries = [
+    [one(/6filter16evaluate_pendingNt.*3SrcEB/), /5batch14execute_familyNt/],
+    [one(/6Binder11finish_call$/), /6Binder(4bind|9bind_call)$/],
+    [one(/6binder10loosen_cmp$/), /6Binder4bind$/],
+  ];
   if (combined) {
     // Filtered suggestions and expression/rank search need both modules.
     const evalVec = one(/4eval8eval_vec$/);
-    const scalar = one(/6scalar9scalar_fn$/);
     boundaries.push(
       [one(/4exec11filter_rowsNt/), /^table_search_suggest$/],
       [evalVec, /6search11eval_search$/],
       [evalVec, /6search9eval_rank/],
-      // These three compiler-generated callbacks are retained as indirect
-      // targets but only the general vector evaluator invokes them.
-      [scalar, /4eval13eval_call_vecs/, 3],
     );
   }
   part(
@@ -130,6 +130,40 @@ if (name !== "full") {
     /^(prepared_|query_run|query_batch$|table_materialize$|compile_|image_open_table$|outcome_image$)/,
     boundaries,
   );
+}
+
+// The table also contains private Rust closures and their vtable shims.
+// Move only callbacks whose enclosing function runs exclusively in one
+// expansion. Keep shared, generic and unfamiliar targets resident. Pin each
+// count to the audited toolchain and still check every incoming direct edge.
+// Binaryen leaves forwarding stubs in the original function table.
+function callbacks(label, groups) {
+  const part = parts.find((p) => p.label === label);
+  const selected = [];
+  for (const [pattern, expected] of groups) {
+    const matches = [...indirect].filter((fn) => pattern.test(fn));
+    assert.equal(matches.length, expected, "review indirect targets for " + pattern);
+    for (const fn of matches) {
+      indirect.delete(fn);
+      part.gates.add(fn);
+      selected.push(fn);
+    }
+  }
+  write(part.output + "-callbacks.txt", selected.sort().join("\n") + "\n");
+}
+if (combined) {
+  callbacks("general", [
+    [/4exec4eval13eval_call_vecs/, 10],
+    [/4exec4eval16eval_dict_scalars/, 4],
+    [/4exec4eval12udf_call_vecs/, 2],
+    [/4exec3aggNt\w+_6AggAcc11finish_lanes/, 2],
+    [/4exec6output15gather_segmentsNt/, 2],
+  ]);
+  callbacks("search", [
+    [/12search_index.*12IndexBuilder(3new|6finish|9add_group)/, 6],
+    [/4exec6search9eval_ranks/, 6],
+    [/4exec6search(5parse|16has_phrase_word|10token_tag|8has_word|11eval_search|7suggest)/, 12],
+  ]);
 }
 
 const gates = new Set(parts.flatMap((p) => [...p.gates]));

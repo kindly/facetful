@@ -8,6 +8,14 @@
 //   r.columnRaw("n")           // { values: Float64Array, validity } — near-zero copy
 //   [...r.rows()]              // row objects, materialized lazily
 
+function prefetchSelection(value) {
+  if (typeof value === "boolean") return value;
+  if (!Array.isArray(value) || value.some((name) => name !== "search" && name !== "general")) {
+    throw new TypeError('prefetch expects true, false, or an array of "search" and "general"');
+  }
+  return value.length ? [...new Set(value)] : false;
+}
+
 export class Facetful {
   /** Start the engine and wait for it: `start(options)` then `ready`. */
   static async open(options) {
@@ -20,8 +28,11 @@ export class Facetful {
    * made meanwhile wait for the engine in the worker, except that
    * `loadUrl` and `attach` start their download straight away, so the
    * image arrives while the wasm is still being fetched and compiled.
+   * Split workers can prefetch expansions after the first successful
+   * query or prepare. Default off. Pass true for all or a list of names.
    */
-  static start({ build = "full", wasmUrl, workerUrl, hyparquetUrl, udfs = true, maxHandles, strictTables = false } = {}) {
+  static start({ build = "full", wasmUrl, workerUrl, hyparquetUrl, udfs = true, maxHandles, strictTables = false, prefetch = false } = {}) {
+    const selection = prefetchSelection(prefetch);
     // each build a literal `new URL(...)`, so bundlers copy all three and
     // a page downloads only the one it asks for
     if (!wasmUrl) {
@@ -37,12 +48,13 @@ export class Facetful {
       ? new Worker(workerUrl, { type: "module" })
       : new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     const db = new Facetful(worker);
-    /** the build loaded, "full", "sql" or "lite": undefined until `ready` */
+    /** undefined until `ready` */
     db.build = undefined;
     db.ready = db
       ._call({ cmd: "init", wasmUrl: String(wasmUrl), hyparquetUrl, udfs, maxHandles, strictTables })
       .then(({ build: loaded }) => {
         db.build = loaded;
+        if (loaded === "auto") db._afterFirstQuery = selection;
         return db;
       });
     // a page that never awaits ready hears of a failed start from its
@@ -60,17 +72,34 @@ export class Facetful {
       const p = this._pending.get(id);
       if (!p) return;
       this._pending.delete(id);
-      if (msg.error) p.reject(new Error(msg.error));
-      else p.resolve(msg);
+      if (msg.error) return p.reject(new Error(msg.error));
+      p.resolve(msg);
+      // Send the hint in a later task, after the result has reached the
+      // caller. Never compete with the initial worker, image or query.
+      if (this._afterFirstQuery && (p.cmd === "query" || p.cmd === "queryBatch" || p.cmd === "prepare")) {
+        const modules = this._afterFirstQuery;
+        this._afterFirstQuery = false;
+        this._prefetchTimer = setTimeout(() => {
+          this.prefetch(modules).catch(() => {}); // a later use can retry
+        }, 0);
+      }
     };
   }
 
   _call(msg, transfer = []) {
     const id = this._nextId++;
     return new Promise((resolve, reject) => {
-      this._pending.set(id, { resolve, reject });
+      this._pending.set(id, { resolve, reject, cmd: msg.cmd });
       this._worker.postMessage({ id, ...msg }, transfer);
     });
+  }
+
+  /** Fetch and compile split modules now. Only a query that needs one waits
+   * for it. Unlike automatic prefetch, this promise reports download errors. */
+  async prefetch(modules = true) {
+    const selection = prefetchSelection(modules);
+    await this.ready;
+    if (selection && this.build === "auto") await this._call({ cmd: "prefetch", modules: selection });
   }
 
   /** Load a .facetful image (ArrayBuffer). Registered under `name`. */
@@ -320,6 +349,7 @@ export class Facetful {
   }
 
   close() {
+    clearTimeout(this._prefetchTimer);
     this._worker.terminate();
   }
 }

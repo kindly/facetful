@@ -3,7 +3,13 @@
 
 export type ColumnKind = "int" | "float" | "bool" | "text" | "date" | "timestamp";
 
+export type RuntimeModule = "search" | "general";
+
 export interface OpenOptions {
+  /** For the experimental split worker, fetch and compile these modules in
+   *  the background after the first successful query or prepare. True means
+   *  all available modules. Defaults to false. Ignored by single-file builds. */
+  prefetch?: boolean | readonly RuntimeModule[];
   /**
    * Which engine to load, gzipped size in brackets: "full" (about 310 KB)
    * has everything; "sql" (about 245 KB) leaves out search() and the word
@@ -177,8 +183,12 @@ export declare class Facetful {
   /** Resolves to this instance when the engine is up; rejects if it failed to start. */
   readonly ready: Promise<Facetful>;
 
-  /** The engine build loaded: "full", "sql" or "lite"; undefined until `ready` resolves. */
-  readonly build: "full" | "sql" | "lite" | undefined;
+  /** The loaded engine. The experimental split worker reports "auto". */
+  readonly build: "full" | "sql" | "lite" | "auto" | undefined;
+
+  /** Start prefetch immediately. Resolves after compilation, rejects on
+   *  failure. A later call retries. Single-file builds have nothing to fetch. */
+  prefetch(modules?: boolean | readonly RuntimeModule[]): Promise<void>;
 
   /** Load a .facetful image from an ArrayBuffer (transferred). */
   load(name: string, buffer: ArrayBuffer): Promise<LoadResult>;

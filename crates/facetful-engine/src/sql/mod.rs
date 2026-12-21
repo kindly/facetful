@@ -136,7 +136,7 @@ pub fn try_facets<S: ReadAt>(
         {
             return None;
         }
-        bound.push(binder::Binder::new(&schema).bind_query(&q).ok()?);
+        bound.push(binder::Binder::for_facets(&schema).bind_query(&q).ok()?);
     }
     exec::try_family(table, &bound, single)
 }

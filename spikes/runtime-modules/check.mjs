@@ -21,11 +21,11 @@ export async function check(origin) {
     return Facetful.start({ wasmUrl: wasm("core"), workerUrl });
   };
   const requests = async (mode) => (await fetch(origin + "/count?mode=" + mode)).json();
-  function auto(mode) {
+  function auto(mode, prefetch = false) {
     const workerUrl = new URL("./worker.mjs", import.meta.url);
     workerUrl.searchParams.set("search", wasm("auto-search") + "?mode=" + mode);
     workerUrl.searchParams.set("general", wasm("auto-general") + "?mode=" + mode + "-sql");
-    return Facetful.start({ wasmUrl: wasm("auto"), workerUrl });
+    return Facetful.start({ wasmUrl: wasm("auto"), workerUrl, prefetch });
   }
   const out = {};
   for (const mode of ["full", "split", "auto"]) {
@@ -65,6 +65,8 @@ export async function check(origin) {
   }
   delete out.reference;
   await checkCombined(auto, wasm, asset, requests);
+  await checkPrefetch(origin, auto, asset, requests);
+  out.prefetch = "nonblocking, shared and retryable";
   out.combined = "both install orders matched Full";
   const db = split("retry");
   try {
@@ -115,6 +117,64 @@ export async function check(origin) {
   return out;
 }
 
+async function checkPrefetch(origin, auto, asset, requests) {
+  const started = (mode) => fetch(origin + "/started?mode=" + mode, { signal: AbortSignal.timeout(5000) });
+  const held = auto("held", true);
+  try {
+    const firstError = await held.query(facet).then(
+      () => "",
+      (e) => e.message,
+    );
+    if (!firstError.includes("no table loaded")) throw Error("expected missing table error");
+    await held.loadUrl("t", asset(""));
+    equal(await requests("held"), 0, "no speculative Search during load");
+    equal(await requests("held-sql"), 0, "no speculative General during load");
+    const expected = rows((await held.query([facet]))[0]);
+    await Promise.all([started("held"), started("held-sql")]);
+    const warm = held.prefetch(); // shares the two blocked automatic requests
+    equal(rows(await held.query(facet)), expected, "Base passes both held responses");
+    const search = held.query(scan);
+    await fetch(origin + "/release");
+    await Promise.all([warm, search]);
+    await held.query(ranked);
+    await held.prefetch();
+    equal(await requests("held"), 1, "Search fetch reused");
+    equal(await requests("held-sql"), 1, "General fetch reused");
+  } finally {
+    await fetch(origin + "/release");
+    held.close();
+  }
+
+  const selective = auto("selective", ["search", "search"]);
+  try {
+    await selective.loadUrl("t", asset(""));
+    await selective.query(facet);
+    await started("selective");
+    await selective.prefetch(["search"]);
+    await selective.query(scan);
+    equal(await requests("selective"), 1, "one prefetched Search");
+    equal(await requests("selective-sql"), 0, "no unrequested General");
+  } finally {
+    selective.close();
+  }
+
+  const retry = auto("hint-error");
+  try {
+    await retry.loadUrl("t", asset(""));
+    const error = await retry.prefetch(["search"]).then(
+      () => "",
+      (e) => e.message,
+    );
+    if (!error.includes("503")) throw Error("missing prefetch error: " + error);
+    await retry.query(facet);
+    await retry.query(scan);
+    equal(await requests("hint-error"), 2, "failed prefetch retried on demand");
+    equal(await requests("hint-error-sql"), 0, "no collateral download");
+  } finally {
+    retry.close();
+  }
+}
+
 async function checkCombined(auto, wasm, asset, requests) {
   const grouped =
     "select status, count(*) as n from t where search('country owner_1', country, owner) group by status order by status";
@@ -158,6 +218,17 @@ async function checkCombined(auto, wasm, asset, requests) {
     await counts("first", 1, 1);
   } finally {
     both.forEach((engine) => engine.close());
+  }
+
+  const conversions = auto("coercion");
+  try {
+    await conversions.loadUrl("t", asset(""));
+    const ordinary = rows(await conversions.query("select count(*) as n from t where id = 200"));
+    await counts("coercion", 0, 0);
+    equal(rows(await conversions.query("select count(*) as n from t where id = '200'")), ordinary, "coercion retry");
+    await counts("coercion", 0, 1);
+  } finally {
+    conversions.close();
   }
 
   const relational = auto("join");
@@ -362,15 +433,17 @@ export async function benchmark(origin, gem, combined) {
       ];
   const batches = [[], filters.slice(1), filters].map((f) => refresh(f, columns, gem ? "Capacity (MW)" : null));
   const query = 'select "' + columns[0] + '" as k from t limit 10';
-  const modes = combined ? ["lite", "full", "auto"] : ["lite", "base"];
+  const modes = combined ? ["lite", "full", "auto", "prefetch"] : ["lite", "base"];
   const samples = Object.fromEntries(modes.map((mode) => [mode, []]));
   const searchFacet = gem
     ? "select Region, count(*) as n from t where search('operating',Status) group by Region order by Region"
     : "select country, count(*) as n from t where search('status',status) group by country order by country";
   let expected, expectedSearch;
-  for (let i = 0; i < (combined ? 30 : 32); i++) {
-    for (const mode of modes) {
-      const key = mode + i;
+  for (let i = 0; i < 32; i++) {
+    for (const variant of modes) {
+      const prefetch = variant === "prefetch";
+      const mode = prefetch ? "auto" : variant;
+      const key = variant + i;
       const requests = async (suffix = "") => (await fetch(origin + "/count?mode=" + key + suffix)).json();
       const workerUrl = new URL("/" + mode + ".js", origin);
       if (mode === "base") workerUrl.searchParams.set("general", origin + "/general.wasm?mode=" + key);
@@ -379,7 +452,7 @@ export async function benchmark(origin, gem, combined) {
         workerUrl.searchParams.set("search", origin + "/auto-search.wasm?mode=" + key + "-search");
       }
       const start = performance.now();
-      const db = Facetful.start({ wasmUrl: origin + "/" + mode + ".wasm", workerUrl });
+      const db = Facetful.start({ wasmUrl: origin + "/" + mode + ".wasm", workerUrl, prefetch });
       try {
         await db.loadUrl("t", origin + "/bench.ff");
         const run = async (batch) => (await db.query(batch, { dictText: true })).map(rows);
@@ -393,11 +466,19 @@ export async function benchmark(origin, gem, combined) {
           clicks.push(performance.now() - t);
           answers.push(result);
         }
-        equal(await requests(), 0, "General before first unsupported query");
+        // Join the background downloads only after ten rapid filter clicks.
+        // Measure the remaining wait separately from the first-use timings.
+        let waitMs;
+        if (prefetch) {
+          const wait = performance.now();
+          await db.prefetch();
+          waitMs = performance.now() - wait;
+        }
+        equal(await requests(), Number(prefetch), "General before first unsupported query");
         const { wasmBytes } = await db.memoryStats();
         let searchMs;
         if (combined && mode !== "lite") {
-          equal(await requests("-search"), 0, "premature Search");
+          equal(await requests("-search"), Number(prefetch), "Search before first use");
           const started = performance.now();
           const result = rows(await db.query(searchFacet));
           searchMs = performance.now() - started;
@@ -405,7 +486,7 @@ export async function benchmark(origin, gem, combined) {
           expectedSearch ??= result;
           equal(result, expectedSearch, "grouped search");
           equal(await requests("-search"), mode === "auto" ? 1 : 0, "Search request");
-          equal(await requests(), 0, "General during grouped search");
+          equal(await requests(), Number(prefetch), "General during grouped search");
         }
         const t = performance.now();
         const other = rows(await db.query(query));
@@ -414,7 +495,7 @@ export async function benchmark(origin, gem, combined) {
         answers.push(other);
         expected ??= answers;
         equal(answers, expected, "benchmark answers");
-        samples[mode].push({ firstMs, clicks, searchMs, generalMs, wasmBytes });
+        samples[variant].push({ firstMs, clicks, waitMs, searchMs, generalMs, wasmBytes });
       } finally {
         db.close();
       }
@@ -438,6 +519,7 @@ export async function benchmark(origin, gem, combined) {
         samples: runs.length,
         firstMs: summary(runs.map((r) => r.firstMs)),
         clickMs: summary(runs.flatMap((r) => r.clicks)),
+        ...(runs[0].waitMs !== undefined ? { waitMs: summary(runs.map((r) => r.waitMs)) } : {}),
         ...(runs[0].searchMs !== undefined ? { searchMs: summary(runs.map((r) => r.searchMs)) } : {}),
         generalMs: summary(runs.map((r) => r.generalMs)),
         wasmBytes: summary(runs.map((r) => r.wasmBytes)),

@@ -29,8 +29,8 @@ async function start(bytes, opfsRead) {
   return engine;
 }
 
-async function install(name, part) {
-  const response = await fetch(part.url);
+async function compile(name, part, background) {
+  const response = await fetch(part.url, { priority: background ? "low" : "auto" });
   if (!response.ok) throw Error(name + " request failed: HTTP " + response.status);
   const module = await WebAssembly.compile(await response.arrayBuffer());
   await init;
@@ -43,11 +43,41 @@ async function install(name, part) {
     WebAssembly.Module.customSections(module, "facetful." + name).length !== 1
   )
     throw Error(name + " build mismatch");
+  return module;
+}
+
+// Share a download and compilation across hints and real calls. Prefetch
+// never mutates the table or changes the facet dispatch path.
+function compiled(name, part, background) {
+  if (!part.compiled) {
+    part.compiled = compile(name, part, background).catch((err) => {
+      part.compiled = null;
+      throw err;
+    });
+  }
+  return part.compiled;
+}
+
+async function prefetch(selection) {
+  const names = selection === true ? [...parts.keys()] : selection;
+  for (const name of names) if (!parts.has(name)) throw Error("unavailable module " + name);
+  await Promise.all(
+    names.map((name) => {
+      const part = parts.get(name);
+      if (!part.installed) return compiled(name, part, true);
+    }),
+  );
+}
+
+async function install(name, part) {
+  const module = await compiled(name, part, false);
+  if (fault) throw fault;
   // Active element segments replace the stubs synchronously. Never reuse a
   // worker after an error once table writes may have started.
   try {
     new WebAssembly.Instance(module, { [namespace]: engine.w });
     part.installed = true;
+    part.compiled = null;
   } catch (err) {
     fault = err;
     throw err;
@@ -100,6 +130,10 @@ self.onmessage = (event) => {
   const fail = (err) => postMessage({ id: data.id, error: err.message });
   if (fault) return fail(fault);
   const { cmd } = data;
+  // Background work never enters the ordered command queue.
+  if (cmd === "prefetch") {
+    return prefetch(data.modules).then(() => postMessage({ id: data.id, ok: true }), fail);
+  }
   const statements = data.sqls ?? [data.sql, data.orderBy];
   const direct = searchCommands.has(cmd) || data.searchColumns;
   const search = unloaded("search") && (direct || statements.some((s) => s && /search/i.test(s)));
