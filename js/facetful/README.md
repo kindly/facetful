@@ -1,7 +1,7 @@
 # facetful
 
 A tiny columnar SQL engine for browser faceting. Rust compiled to 210–310 KB gz
-of WebAssembly (three builds, below), nothing else to load in the browser,
+of WebAssembly (or 130 KB up front with the new `auto` build, below), nothing else to load in the browser,
 running in a dedicated worker.
 
 Built for one job and fast at it: **exploring 100K–5M row datasets in the
@@ -118,13 +118,13 @@ when its grid goes: 5 may be open at once (`maxHandles` at `open`), and
 `prepare` rejects beyond that, naming the open statements. It is in every
 build, lite included. Design and measurements: `docs/result-handles.sv`.
 
-## Three builds: full, sql, lite
+## Builds: full, sql, lite, auto
 
-The package carries three engines, and a page downloads only the one it
+The package carries several engines, and a page downloads only the one it
 opens:
 
 ```js
-const db = await Facetful.open({ build: "lite" }); // "full" (the default), "sql" or "lite"
+const db = await Facetful.open({ build: "lite" }); // "full" (the default), "sql", "lite" or "auto"
 db.build; // "lite"
 ```
 
@@ -133,11 +133,51 @@ db.build; // "lite"
 | `full` | about 310 KB | everything |
 | `sql` | about 245 KB | all but `search()`, `search_rank()` and the word index |
 | `lite` | about 210 KB | single-table queries over images, result handles, functions you register; no joins, CTEs, subqueries (except a `FROM (select …)` that only filters), `materialize` or Parquet |
+| `auto` (new) | about 130 KB, then modules | everything, downloaded as calls need it |
 
 Calling what a build leaves out is an error naming the build that has it,
 such as `search() is not in this build (sql): use the full build`. Bundlers
-copy all three files, since each is written as its own `new URL(...)`; pass
+copy all the files, since each is written as its own `new URL(...)`; pass
 `wasmUrl` instead to serve one from elsewhere.
+
+### `auto`: one build that grows
+
+`build: "auto"` starts with a base engine that loads images and answers
+facets: grouped counts and overall totals, filtered by `=` or `IN` on text,
+whole-number ranges and `AND`. Grouped sums stay in the base when sent with
+the other facets as an array, `db.query([...])`; alone they need `general`.
+The first call that needs more downloads a module into the
+running engine. Tables, open results and indexes stay as they are.
+
+| module | gzipped | downloaded by |
+|---|---|---|
+| `search` | about 50 KB | `search()`, `searchColumns`, the word index, suggestions |
+| `general` | about 145 KB | all other SQL, `prepare`, joins, `materialize`, Parquet |
+
+```js
+const db = Facetful.start({ build: "auto", prefetch: ["search"] });
+await db.loadUrl("plants", "plants.facetful");
+await db.query("select country, count(*) as n from t group by country"); // base only
+await db.query("select country, count(*) as n from t where search('solar', name) group by country"); // search
+```
+
+- **When to use it**: a page that opens with facets. One that needs `prepare`
+  or a table of rows straight away downloads `general` as well, about as much
+  as `full` in two steps. It is new and tested in Chromium only so far.
+- **`prefetch`** downloads modules in the background after the first
+  successful query: `["search"]`, `["general"]` or `true` for both. It shares
+  the connection, so on a page still loading data call
+  `db.prefetch(["search"])` yourself once that has arrived. It rejects if the
+  download fails; the next call that needs the module tries again.
+- **While a module downloads**, facet queries and `describe` still answer.
+  Other calls keep their order.
+- **If a download fails** or takes over 15 seconds (`moduleTimeoutMs`), the
+  call that needed it rejects and a later call retries. `loadUrl` and
+  `attach` with `searchColumns` open the table anyway and return
+  `searchIndexError`; `buildSearchIndex(columns)` retries.
+- **Hosting the files yourself**: pass `wasmUrl` for the base and
+  `moduleUrls: { search, general }`. The three must come from one version;
+  a module from another is refused.
 
 ## Loading while the engine starts: `start`
 

@@ -4,17 +4,20 @@
 // transferables, OPFS sync access handles and Blob.stream() exist only here.
 // Everything Node can check is checked in Node; this is for what it can't.
 //
-//   node js/facetful/browser-smoke.mjs        FACETFUL_BROWSER=/path/to/chrome to pick the binary
-import { spawn, execSync } from "node:child_process";
+//   node js/facetful/browser-smoke.mjs [build]   FACETFUL_BROWSER=/path/to/chrome to pick the binary
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
+import { findBrowser, browserArgs, browserEnv } from "./smoke-browser.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const build = process.argv[2] ?? "full";
 
 // ---- the page: every step through the public API, results into window.__smoke
 const PAGE = `<!doctype html><meta charset="utf-8"><title>facetful browser smoke</title>
@@ -52,7 +55,7 @@ window.__smoke = (async () => {
     if (!/HTTP 404/.test(startErr) || !/^engine failed to start: .*HTTP 404/.test(queuedErr)) throw new Error("a failed start: " + startErr + " / " + queuedErr);
     bad.close();
 
-    const db = await step("open", () => Facetful.open());
+    const db = await step("open", () => Facetful.open({ build: "${build}" }));
     const img = await (await fetch("/spikes/facet-spike/data-200000.facetful")).arrayBuffer();
     const imgCopy = img.slice(0);
     eq((await step("load", () => db.load("t", img))).rows, 200000, "load rows");
@@ -264,22 +267,13 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const url = `http://127.0.0.1:${server.address().port}/smoke.html`;
 
 // ---- the browser
-// the first candidate that really is a Chrome: `command -v` is not enough
-// (on GitHub's Ubuntu image `chromium-browser` is a snap stub that exits
-// without ever opening a port; the browser there is google-chrome)
-const candidates = [process.env.FACETFUL_BROWSER, process.env.CHROME_BIN, "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"].filter(Boolean);
-const isChrome = (b) => { try { return /Chrom/.test(execSync(`${b} --version`, { stdio: ["ignore", "pipe", "ignore"], timeout: 15000 }).toString()); } catch { return false; } };
-const browser = candidates.find(isChrome);
-if (!browser) { console.error(`browser smoke: no Chromium/Chrome found among ${candidates.join(", ")} (set FACETFUL_BROWSER)`); process.exit(1); }
+const browser = findBrowser();
 const profile = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "facetful-smoke-"));
 const port = 9300 + Math.floor(Math.random() * 500);
-const chrome = spawn(browser, [
-  "--headless=new", "--no-proxy-server", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
-  "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-crash-reporter", `--crash-dumps-dir=${profile}`,
-  // CI runners: no user namespaces for Chrome's sandbox, and a tiny /dev/shm
-  ...(process.env.CI || process.env.FACETFUL_NO_CHROME_SANDBOX ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
-  "about:blank",
-], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, HOME: profile, XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile } });
+const chrome = spawn(browser, [...browserArgs(profile), `--remote-debugging-port=${port}`, "about:blank"], {
+  stdio: ["ignore", "ignore", "pipe"],
+  env: browserEnv(profile),
+});
 let stderr = "";
 chrome.stderr.on("data", (d) => { stderr += d; });
 const cleanUp = () => { try { chrome.kill(); } catch {} try { rmSync(profile, { recursive: true, force: true }); } catch {} server.close(); };
@@ -325,5 +319,5 @@ for (const image of ["start", "start2"]) {
   if (!(when(image, false, "arrived") < when("start", true, "ended"))) fail(`start(): the ${image} image was asked for only after the wasm arrived\n${JSON.stringify(probes)}`);
 }
 if (!(when("open", false, "arrived") > when("open", true, "ended"))) fail(`open(): the image was asked for before the wasm arrived\n${JSON.stringify(probes)}`);
-console.log(`browser smoke: OK (${browser}; ${out.log.join(", ")})`);
+console.log(`browser smoke: OK (${build}, ${browser}; ${out.log.join(", ")})`);
 process.exit(0);

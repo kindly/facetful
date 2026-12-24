@@ -138,9 +138,14 @@ facetful inspect data.facetful
 ```
 cargo test --workspace          # engine, format, SQL, differential vs sqlite3 (if on PATH)
 ./scripts/size-check.sh         # wasm build + wasm-opt, enforces the size budgets (gzipped: full 500 KB, sql 350 KB, lite 300 KB)
+./scripts/build-modules.sh      # the auto build: base + search + general (docs/runtime-modules.sv)
 ./scripts/build-package.sh      # the release gate: budget + smokes + differentials + npm pack
 node js/facetful/node-smoke.mjs # JS boundary protocol, compile round-trip
 ```
+
+The scripts fetch the Binaryen version they need into `target/`
+(`scripts/toolchain.sh`). The auto build also needs its pinned nightly:
+`rustup toolchain install nightly-2026-12-05 --profile minimal -c rust-src`.
 
 Correctness rests on two differential suites: the same SQL run through
 facetful and SQLite must agree cell-for-cell, and a Parquet file pushed

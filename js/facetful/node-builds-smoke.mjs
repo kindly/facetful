@@ -1,4 +1,4 @@
-// The three builds a page can load, through the public API: Facetful.open
+// The builds a page can load, through the public API: Facetful.open
 // ({ build }) picks the file shipped next to index.js, and each build runs
 // what it has and refuses what it leaves out with an error naming a build
 // that has it. Run after build-package.sh has copied the wasm files here.
@@ -27,6 +27,7 @@ globalThis.Worker = class {
 };
 
 const { Facetful } = await import("./index.js");
+const hyparquetUrl = new URL("../../web/spike-bench/node_modules/hyparquet/src/index.js", import.meta.url).href;
 
 const fail = (m) => {
   throw new Error(m);
@@ -46,8 +47,8 @@ const join = "select count(*) as n from t join m on t.id = m.id";
 const cte = "with x as (select id from t where capacity > 290) select count(*) as n from x";
 const search = "select count(*) as n from t where search('country_3', country)";
 
-for (const build of ["lite", "sql", "full"]) {
-  const db = await Facetful.open({ build });
+for (const build of ["lite", "sql", "full", "auto"]) {
+  const db = await Facetful.open({ build, hyparquetUrl });
   if (db.build !== build) fail(`asked for ${build}, loaded ${db.build}`);
   await db.load("t", fs.readFileSync(spike).buffer);
   // what every build runs: single-table queries and result handles
@@ -84,9 +85,15 @@ for (const build of ["lite", "sql", "full"]) {
     if ((await count(db, cte)) !== want) fail(`${build}: the CTE counts wrong`);
   }
 
-  if (build === "full") {
+  if (build !== "lite") {
+    const pq = fs.readFileSync(new URL("types.parquet", spike));
+    const { rows } = await db.loadParquet("p", pq.buffer.slice(pq.byteOffset, pq.byteOffset + pq.byteLength));
+    if (rows !== 5) fail(`${build}: Parquet gave ${rows} rows`);
+  }
+
+  if (build === "full" || build === "auto") {
     await db.buildSearchIndex(["country"], { table: "t" });
-    if (!((await count(db, search)) > 0)) fail("full: search() found nothing");
+    if (!((await count(db, search)) > 0)) fail(`${build}: search() found nothing`);
   } else {
     await refuses(`${build}: search()`, db.query(search, { table: "t" }), `search() is not in this build (${build}): use the full build`);
     await refuses(`${build}: buildSearchIndex`, db.buildSearchIndex(["country"], { table: "t" }), `this facetful build (${build}) has no search index`);
@@ -96,5 +103,5 @@ for (const build of ["lite", "sql", "full"]) {
   console.log(`${build}: ok`);
 }
 
-await refuses("an unknown build", Facetful.open({ build: "medium" }), 'build: "full", "sql" or "lite"');
+await refuses("an unknown build", Facetful.open({ build: "medium" }), 'build: "full", "sql", "lite" or "auto"');
 console.log("builds smoke: OK");

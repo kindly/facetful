@@ -3,24 +3,27 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-./scripts/size-check.sh   # builds + wasm-opt (when available) + enforces budget
+./scripts/size-check.sh     # the single-file builds, within their budgets
+./scripts/build-modules.sh  # the "auto" build: base, search and general
 
 WASM=target/wasm32-unknown-unknown/release/facetful_wasm.wasm
-# an .opt from an earlier build must not shadow a fresh raw build (it did once:
-# the worker and browser smokes ran against a wasm without the new exports)
-[ "$WASM.opt" -nt "$WASM" ] && WASM="$WASM.opt"
-cp "$WASM" js/facetful/facetful_wasm.wasm
+cp "$WASM.opt" js/facetful/facetful_wasm.wasm
 # the lite and sql builds and the command's own, kept by size-check.sh
-# (already optimized when wasm-opt ran)
+# (already optimized)
 for b in lite sql cli; do
   cp target/wasm32-unknown-unknown/release/facetful_$b.wasm js/facetful/facetful_$b.wasm
+done
+for m in base search general; do
+  cp target/modules/facetful_$m.wasm js/facetful/facetful_$m.wasm
 done
 
 node js/facetful/node-smoke.mjs
 node js/facetful/node-parquet-diff.mjs
 node js/facetful/node-worker-smoke.mjs   # worker.js through its message protocol
 node js/facetful/browser-smoke.mjs       # the public API in headless Chromium: module worker, OPFS, Blob streaming
+node js/facetful/browser-smoke.mjs auto
 node js/facetful/node-builds-smoke.mjs   # lite and sql: what each runs, and what each refuses by name
+node js/facetful/modules-smoke.mjs       # the auto build against full and lite, in Node and headless Chromium
 
 # the command itself: a streamed conversion must reproduce the checked-in image,
 # and a query with a ready-made function must run without flags

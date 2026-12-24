@@ -26,6 +26,7 @@
     "index.d.ts",
     "core.js",
     "worker.js",
+    "modules.js",
     "parquet.js",
     "fzstd.js",
     "udfs.js",
@@ -35,6 +36,9 @@
     "facetful_wasm.wasm",
     "facetful_sql.wasm",
     "facetful_lite.wasm",
+    "facetful_base.wasm",
+    "facetful_search.wasm",
+    "facetful_general.wasm",
     "facetful_cli.wasm",
     "README.md",
     "LICENSE"

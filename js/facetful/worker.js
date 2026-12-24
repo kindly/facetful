@@ -6,6 +6,7 @@
 import { instantiate, transferables, QueryError } from "./core.js";
 import { parquetToColumns, zstdCompressors } from "./parquet.js";
 import { udfs as builtinUdfs } from "./udfs.js";
+import { moduleRouter } from "./modules.js";
 
 let engine = null;
 // The engine as `init` leaves it. Messages are handled as they come, so a
@@ -335,9 +336,9 @@ async function sha256hex(buffer) {
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// A custom worker entry can supply a different loader while using this same
-// message protocol, table registry and OPFS implementation.
-export async function handleMessage(e, { startEngine = instantiate, indexReady, loadGeneral } = {}) {
+// The second argument is how the auto build's router (modules.js) steps in:
+// its way to start the engine, and what a load or a query has to wait for.
+async function handleMessage(e, { startEngine = instantiate, indexReady, loadGeneral } = {}) {
   const { id, cmd } = e.data;
   const reply = (msg, transfer = []) => postMessage({ id, ...msg }, transfer);
   try {
@@ -643,4 +644,8 @@ export async function handleMessage(e, { startEngine = instantiate, indexReady, 
     });
   }
 }
-self.onmessage = handleMessage;
+let route;
+self.onmessage = (e) => {
+  if (e.data.cmd === "init") route ??= e.data.modules ? moduleRouter(e.data.modules, handleMessage) : handleMessage;
+  return (route ?? handleMessage)(e);
+};

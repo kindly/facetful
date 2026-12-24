@@ -6,9 +6,9 @@ export type ColumnKind = "int" | "float" | "bool" | "text" | "date" | "timestamp
 export type RuntimeModule = "search" | "general";
 
 export interface OpenOptions {
-  /** For the experimental split worker, fetch and compile these modules in
-   *  the background after the first successful query or prepare. True means
-   *  all available modules. Defaults to false. Ignored by single-file builds. */
+  /** With `build: "auto"`, fetch and compile these modules in the background
+   *  after the first successful query or prepare. True means both. Defaults
+   *  to false. The single-file builds ignore it. */
   prefetch?: boolean | readonly RuntimeModule[];
   /**
    * Which engine to load, gzipped size in brackets: "full" (about 310 KB)
@@ -17,10 +17,22 @@ export interface OpenOptions {
    * materialize and Parquet, and runs single-table queries over
    * images. Default "full". Calling what a build leaves out is an error
    * naming the build that has it.
+   *
+   * "auto" (new) does everything "full" does from a base of about 130 KB,
+   * enough for facets, counts and sums. The search module (about 50 KB) and
+   * the general module (about 145 KB: other SQL, `prepare`, joins, Parquet)
+   * download when a call first needs them.
    */
-  build?: "full" | "sql" | "lite";
-  /** URL of the engine wasm, instead of `build`'s file next to the package. */
+  build?: "full" | "sql" | "lite" | "auto";
+  /** URL of the engine wasm, instead of `build`'s file next to the package
+   *  (with "auto", the base). */
   wasmUrl?: string | URL;
+  /** With `build: "auto"`, URLs of the modules instead of the files next to
+   *  the package. They must come from the same version as the base. */
+  moduleUrls?: { search?: string | URL; general?: string | URL };
+  /** With `build: "auto"`, how long a module may take to download before the
+   *  call that needs it rejects, in ms (default 15000). A later call retries. */
+  moduleTimeoutMs?: number;
   /** URL of the worker module. Default: worker.js next to the package. */
   workerUrl?: string | URL;
   /**
@@ -183,11 +195,12 @@ export declare class Facetful {
   /** Resolves to this instance when the engine is up; rejects if it failed to start. */
   readonly ready: Promise<Facetful>;
 
-  /** The loaded engine. The experimental split worker reports "auto". */
+  /** The engine build loaded; undefined until `ready` resolves. */
   readonly build: "full" | "sql" | "lite" | "auto" | undefined;
 
-  /** Start prefetch immediately. Resolves after compilation, rejects on
-   *  failure. A later call retries. Single-file builds have nothing to fetch. */
+  /** With `build: "auto"`, fetch and compile modules now (default both).
+   *  Resolves when they are compiled, rejects on failure; a later call
+   *  retries. The single-file builds have nothing to fetch. */
   prefetch(modules?: boolean | readonly RuntimeModule[]): Promise<void>;
 
   /** Load a .facetful image from an ArrayBuffer (transferred). */
@@ -224,7 +237,7 @@ export declare class Facetful {
 
   /**
    * Resolves when the table's search index, from `loadUrl`, is in use.
-   * If the split worker could not download Search, loadUrl or attach
+   * If the auto build could not download Search, loadUrl or attach
    * returns searchIndexError and this rejects. Retry with buildSearchIndex.
    * Until then (`searchReady: false`: the download outran indexing),
    * `search()` scans the rows and matches words as typed, the last as a

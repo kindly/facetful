@@ -17,8 +17,7 @@
 # and CSV conversion only in the command's build:
 # full 309 KB gz, sql 244, lite 210 (2026-12-06).
 # Without that toolchain the build falls back to stable, larger (locally it
-# degrades gracefully; CI installs it).
-# Runs wasm-opt -O3 when available (CI installs it; locally it degrades gracefully).
+# degrades gracefully; CI installs it). wasm-opt -O3 runs on every build.
 # The full build runs last, so it is the artifact left for build-package.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -27,11 +26,7 @@ BUDGET_GZ=${BUDGET_GZ:-512000}           # 500 KB (raised from 300 KB on 2026-09
 LITE_BUDGET_GZ=${LITE_BUDGET_GZ:-307200} # 300 KB: the lite build keeps the old budget
 SQL_BUDGET_GZ=${SQL_BUDGET_GZ:-358400}   # 350 KB: lite with joins, CTEs, subqueries and writing images
 
-# rustup toolchain install $NIGHTLY --profile minimal -c rust-src
-NIGHTLY=${NIGHTLY:-nightly-2026-12-05}
-# CI installs it here, so the pin lives in one place and a failed install
-# fails the job instead of quietly shipping the stable build
-if [ -n "${CI:-}" ]; then rustup toolchain install "$NIGHTLY" --profile minimal -c rust-src; fi
+. scripts/toolchain.sh # NIGHTLY, and Binaryen on PATH
 if rustup component list --toolchain "$NIGHTLY" --installed 2>/dev/null | grep -q '^rust-src'; then
     # --config appends to the rustflags in .cargo/config.toml (simd128, inline threshold)
     BUILD=(cargo "+$NIGHTLY" build -Z build-std=std,panic_abort
@@ -49,18 +44,11 @@ check() { # <label> <budget> <cargo feature flags…>
     local label=$1 budget=$2
     shift 2
     "${BUILD[@]}" --release --target wasm32-unknown-unknown -p facetful-wasm "$@"
-    local out=$WASM
-    if command -v wasm-opt >/dev/null 2>&1; then
-        # -O3, not -Oz: size-first reoptimization would undo the speed the
-        # opt-level=3 build paid 15KB for. Feature flags must cover what rustc
-        # emits (bulk memory + trunc_sat since LLVM 20 defaults).
-        wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int \
-            "$WASM" -o "$WASM.opt"
-        out="$WASM.opt"
-    else
-        echo "note: wasm-opt not found — measuring unoptimized build (CI uses wasm-opt)"
-        rm -f "$WASM.opt" # a stale optimized build would otherwise be packed instead of this one
-    fi
+    # -O3, not -Oz: size-first reoptimization would undo the speed the
+    # opt-level=3 build paid 15KB for. Feature flags must cover what rustc
+    # emits (bulk memory + trunc_sat since LLVM 20 defaults).
+    local out=$WASM.opt
+    wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int "$WASM" -o "$out"
     local raw gz
     raw=$(stat -c%s "$out")
     gz=$(gzip -9 -c "$out" | wc -c)

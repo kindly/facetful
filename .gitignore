@@ -37,3 +37,6 @@ bench/baseline.tsv
 /.zshrc
 js/facetful/facetful_sql.wasm
 js/facetful/facetful_lite.wasm
+js/facetful/facetful_base.wasm
+js/facetful/facetful_search.wasm
+js/facetful/facetful_general.wasm

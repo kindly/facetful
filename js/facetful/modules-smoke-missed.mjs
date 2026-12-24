@@ -5,9 +5,7 @@ WebAssembly.instantiate = async (module, imports) => {
   const instance = await instantiate(module, imports);
   return { exports: { ...instance.exports, sql_needs_search: () => 0 } };
 };
-const entry = new URL("./worker.mjs", import.meta.url);
-entry.search = new URL(import.meta.url).search;
 const queued = [];
 self.onmessage = (event) => queued.push(event);
-await import(entry);
+await import("./worker.js");
 for (const event of queued) self.onmessage(event);

@@ -28,18 +28,31 @@ export class Facetful {
    * made meanwhile wait for the engine in the worker, except that
    * `loadUrl` and `attach` start their download straight away, so the
    * image arrives while the wasm is still being fetched and compiled.
-   * Split workers can prefetch expansions after the first successful
-   * query or prepare. Default off. Pass true for all or a list of names.
+   *
+   * `build: "auto"` starts with a small base engine and adds the search and
+   * general modules when a call needs them. With `prefetch` (true, or a list
+   * of names) they download in the background after the first successful
+   * query or prepare.
    */
-  static start({ build = "full", wasmUrl, workerUrl, hyparquetUrl, udfs = true, maxHandles, strictTables = false, prefetch = false } = {}) {
+  static start({
+    build = "full", wasmUrl, moduleUrls, moduleTimeoutMs, workerUrl, hyparquetUrl,
+    udfs = true, maxHandles, strictTables = false, prefetch = false,
+  } = {}) {
     const selection = prefetchSelection(prefetch);
-    // each build a literal `new URL(...)`, so bundlers copy all three and
-    // a page downloads only the one it asks for
+    // each file a literal `new URL(...)`, so bundlers copy them all and a
+    // page downloads only what it asks for
+    let modules;
+    if (build === "auto") {
+      wasmUrl ??= new URL("./facetful_base.wasm", import.meta.url);
+      const search = moduleUrls?.search ?? new URL("./facetful_search.wasm", import.meta.url);
+      const general = moduleUrls?.general ?? new URL("./facetful_general.wasm", import.meta.url);
+      modules = { urls: { search: String(search), general: String(general) }, timeoutMs: moduleTimeoutMs };
+    }
     if (!wasmUrl) {
       if (build === "full") wasmUrl = new URL("./facetful_wasm.wasm", import.meta.url);
       else if (build === "sql") wasmUrl = new URL("./facetful_sql.wasm", import.meta.url);
       else if (build === "lite") wasmUrl = new URL("./facetful_lite.wasm", import.meta.url);
-      else throw new Error(`build: "full", "sql" or "lite", not ${JSON.stringify(build)}`);
+      else throw new Error(`build: "full", "sql", "lite" or "auto", not ${JSON.stringify(build)}`);
     }
     // the no-argument form must stay a literal `new Worker(new URL(...))`
     // expression: bundlers (Vite, webpack) statically analyze exactly that
@@ -51,7 +64,7 @@ export class Facetful {
     /** undefined until `ready` */
     db.build = undefined;
     db.ready = db
-      ._call({ cmd: "init", wasmUrl: String(wasmUrl), hyparquetUrl, udfs, maxHandles, strictTables })
+      ._call({ cmd: "init", wasmUrl: String(wasmUrl), modules, hyparquetUrl, udfs, maxHandles, strictTables })
       .then(({ build: loaded }) => {
         db.build = loaded;
         if (loaded === "auto") db._afterFirstQuery = selection;
@@ -94,7 +107,7 @@ export class Facetful {
     });
   }
 
-  /** Fetch and compile split modules now. Only a query that needs one waits
+  /** With the auto build, fetch and compile its modules now. Only a query that needs one waits
    * for it. Unlike automatic prefetch, this promise reports download errors. */
   async prefetch(modules = true) {
     const selection = prefetchSelection(modules);
@@ -116,7 +129,7 @@ export class Facetful {
    * opens anyway (`searchReady: false`): the rest is indexed in the
    * background, search() scans meanwhile (words as typed, without the
    * index's corrections and word forms), and `searchReady()` resolves when
-   * the index is in use. If the split worker cannot download Search, the
+   * the index is in use. If the auto build cannot download Search, the
    * table opens with searchIndexError. Retry with buildSearchIndex().
    * `persist` (an OPFS path) writes the image there
    * as it arrives, for `loadOpfs` on a later visit; without OPFS it is
@@ -141,7 +154,7 @@ export class Facetful {
    * columns of both parts. With `searchColumns` (of this part) it is indexed
    * as it arrives, and the table's index and its become one over both, so
    * search() then takes the columns of both. `persist` writes it to OPFS
-   * as it arrives (`attachOpfs` on a later visit). The split worker can
+   * as it arrives (`attachOpfs` on a later visit). The auto build can
    * return searchIndexError as in loadUrl().
    */
   async attach(url, { table, searchColumns, persist, expectedBytes } = {}) {
@@ -163,7 +176,7 @@ export class Facetful {
     return { columns, elapsedMs };
   }
 
-  /** Resolves when indexing finishes. Rejects if the split worker could
+  /** Resolves when indexing finishes. Rejects if the auto build could
    * not download Search for the most recent indexing request. */
   async searchReady({ table } = {}) {
     await this._call({ cmd: "searchReady", table });

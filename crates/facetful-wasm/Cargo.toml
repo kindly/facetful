@@ -14,7 +14,9 @@ facetful-engine = { path = "../facetful-engine", default-features = false }
 [features]
 default = ["search", "write"]
 search = ["facetful-engine/search"]
-# Opt-in Lite split for the facet startup experiment.
+# The auto build (scripts/build-modules.sh) has both of these: a query entry
+# that answers facets without the general executor, and the dispatch points
+# its modules are cut at.
 facet-base = ["facetful-engine/facet-base"]
 runtime-modules = ["search", "facetful-engine/runtime-modules"]
 # joins, CTEs and subqueries, materialize and compileTable (Parquet):

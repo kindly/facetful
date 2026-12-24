@@ -5,6 +5,8 @@
 
 Proposal · 20 December 2026 · Baseline v0.9.0, commit `956546d`
 
+**Status, 24 December 2026.** Shipped in the package as an opt-in, `build: "auto"`, with Base, Search and General (General includes the relational work). The other builds and the default are unchanged. The option is called `prefetch` rather than `preload` and there is no `loadFeature`; the package README describes the API. Still open: Firefox, WebKit and phone measurements, then the default. The rest of this page is the proposal as written.
+
 **Decision requested.** Prototype one browser build with on-demand search. Measure the smallest safe facet engine before committing to the other two splits. Keep the current builds available during the trial. The Node command stays separate.
 
 **After the Fable 5.2 review.** Start with Full split into a SQL-capable core and Search. That core includes joins and general execution, so compare its size with today's 210 KB SQL build. This first experiment tests adding search to a live session. The longer-term target below is a **100 KB Brotli Base** with three optional modules. The prototype must earn each additional split through measurements.

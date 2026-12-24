@@ -1,4 +1,6 @@
-// Input is the unstripped linked module. Binaryen 130's flat declaration
+// Cut the linked engine into the auto build's three files. Run by
+// build-modules.sh in its target directory. linked.wasm is the unstripped
+// module and linked.wat its disassembly. Binaryen 130's flat declaration
 // names are also the names that wasm-split accepts in a split list.
 import { appendFileSync, readFileSync as read, writeFileSync as write } from "node:fs";
 import { execFileSync as run } from "node:child_process";
@@ -6,9 +8,8 @@ import { createHash } from "node:crypto";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import assert from "node:assert/strict";
 
-const name = process.argv[2];
-const input = name + ".linked";
-const wat = read(name + ".wat", "utf8");
+const input = "linked.wasm";
+const wat = read("linked.wat", "utf8");
 const calls = new Map(),
   exported = new Map(),
   indirect = new Set();
@@ -69,68 +70,52 @@ function optimize(file, output) {
 }
 
 function report(names) {
-  console.log("WASM bytes            raw      gzip    brotli");
+  console.log("WASM bytes              raw      gzip    brotli");
   for (const n of names) {
     const b = read(n + ".wasm");
     console.log(
-      n.padEnd(16),
+      n.padEnd(18),
       ...[b.length, gzipSync(b, { level: 9 }).length, brotliCompressSync(b).length].map((v) => String(v).padStart(8)),
     );
   }
 }
 
-if (name === "lite") {
-  optimize(input, "lite.wasm");
-  report(["lite"]);
-  process.exit(0);
-}
-
-// Each enabled expansion owns its entry points. Stop at another module's
+// Each expansion owns its entry points. Stop at another module's
 // gates while walking the graph, then keep common helpers in the primary.
-const combined = name === "combined";
-const primaryName = combined ? "auto" : name === "full" ? "core" : "base";
+const primaryName = "facetful_base";
 const parts = [];
 function part(label, symbols, boundaries) {
   const gates = new Set(boundaries.map(([fn]) => fn));
   for (const [symbol, fn] of exported) if (symbols.test(symbol)) gates.add(fn);
-  parts.push({ label, gates, boundaries, output: combined ? "auto-" + label : label });
+  parts.push({ label, gates, boundaries, output: "facetful_" + label });
 }
 
-if (name !== "base") {
-  const mask = one(/6search10group_maskNt/);
-  part("search", /^(table_.*search|load_index_|search_suggest_)/, [
-    [one(/6search5parse$/), /6search7spec_of$/],
-    [mask, /6filter16evaluate_pendingNt/],
-    ...(combined ? [[mask, /5batch14execute_familyNt/]] : []),
-    [one(/6search11eval_search$/), /4eval13eval_call_vec$/],
-    [one(/6search9eval_rank$/), /4eval13eval_call_vec$/],
-    [one(/3SrcE11start_indexB/), /9TableLoad.*3SrcE4takeB/],
-    [one(/3SrcE18begin_search_indexB/), /^load_finish$/],
-    [one(/3SrcE17search_index_stepB/), /^table_attach$/],
-    [one(/12search_indexNt\w+_11SearchIndex5merge$/), /^table_attach$/],
-  ]);
-}
-if (name !== "full") {
-  const boundaries = [
+const mask = one(/6search10group_maskNt/);
+part("search", /^(table_.*search|load_index_|search_suggest_)/, [
+  [one(/6search5parse$/), /6search7spec_of$/],
+  [mask, /6filter16evaluate_pendingNt/],
+  [mask, /5batch14execute_familyNt/],
+  [one(/6search11eval_search$/), /4eval13eval_call_vec$/],
+  [one(/6search9eval_rank$/), /4eval13eval_call_vec$/],
+  [one(/3SrcE11start_indexB/), /9TableLoad.*3SrcE4takeB/],
+  [one(/3SrcE18begin_search_indexB/), /^load_finish$/],
+  [one(/3SrcE17search_index_stepB/), /^table_attach$/],
+  [one(/12search_indexNt\w+_11SearchIndex5merge$/), /^table_attach$/],
+]);
+const evalVec = one(/4eval8eval_vec$/);
+part(
+  "general",
+  /^(prepared_|query_run|query_batch$|table_materialize$|compile_|image_open_table$|outcome_image$)/,
+  [
     [one(/6filter16evaluate_pendingNt.*3SrcEB/), /5batch14execute_familyNt/],
     [one(/6Binder11finish_call$/), /6Binder(4bind|9bind_call)$/],
     [one(/6binder10loosen_cmp$/), /6Binder4bind$/],
-  ];
-  if (combined) {
     // Filtered suggestions and expression/rank search need both modules.
-    const evalVec = one(/4eval8eval_vec$/);
-    boundaries.push(
-      [one(/4exec11filter_rowsNt/), /^table_search_suggest$/],
-      [evalVec, /6search11eval_search$/],
-      [evalVec, /6search9eval_rank/],
-    );
-  }
-  part(
-    "general",
-    /^(prepared_|query_run|query_batch$|table_materialize$|compile_|image_open_table$|outcome_image$)/,
-    boundaries,
-  );
-}
+    [one(/4exec11filter_rowsNt/), /^table_search_suggest$/],
+    [evalVec, /6search11eval_search$/],
+    [evalVec, /6search9eval_rank/],
+  ],
+);
 
 // The table also contains private Rust closures and their vtable shims.
 // Move only callbacks whose enclosing function runs exclusively in one
@@ -151,20 +136,18 @@ function callbacks(label, groups) {
   }
   write(part.output + "-callbacks.txt", selected.sort().join("\n") + "\n");
 }
-if (combined) {
-  callbacks("general", [
-    [/4exec4eval13eval_call_vecs/, 10],
-    [/4exec4eval16eval_dict_scalars/, 4],
-    [/4exec4eval12udf_call_vecs/, 2],
-    [/4exec3aggNt\w+_6AggAcc11finish_lanes/, 2],
-    [/4exec6output15gather_segmentsNt/, 2],
-  ]);
-  callbacks("search", [
-    [/12search_index.*12IndexBuilder(3new|6finish|9add_group)/, 6],
-    [/4exec6search9eval_ranks/, 6],
-    [/4exec6search(5parse|16has_phrase_word|10token_tag|8has_word|11eval_search|7suggest)/, 12],
-  ]);
-}
+callbacks("general", [
+  [/4exec4eval13eval_call_vecs/, 10],
+  [/4exec4eval16eval_dict_scalars/, 4],
+  [/4exec4eval12udf_call_vecs/, 2],
+  [/4exec3aggNt\w+_6AggAcc11finish_lanes/, 2],
+  [/4exec6output15gather_segmentsNt/, 2],
+]);
+callbacks("search", [
+  [/12search_index.*12IndexBuilder(3new|6finish|9add_group)/, 6],
+  [/4exec6search9eval_ranks/, 6],
+  [/4exec6search(5parse|16has_phrase_word|10token_tag|8has_word|11eval_search|7suggest)/, 12],
+]);
 
 const gates = new Set(parts.flatMap((p) => [...p.gates]));
 for (const fn of indirect) assert.ok(!gates.has(fn), fn);
@@ -218,7 +201,6 @@ run(
   ],
   { stdio: "inherit" },
 );
-if (name === "full") optimize(input, "full.wasm");
 optimize(primaryName + ".raw", primaryName + ".wasm");
 const moduleOf = (n) => new WebAssembly.Module(read(n + ".wasm"));
 const primary = moduleOf(primaryName);
@@ -263,5 +245,4 @@ for (const p of parts) {
   assert.ok(stubs.length);
   assert.equal(changed.size - count, stubs.length, "unexpected table patch");
 }
-const references = combined ? [] : [name === "base" ? "lite" : "full"];
-report([...references, primaryName, ...parts.map((p) => p.output)]);
+report([primaryName, ...parts.map((p) => p.output)]);
