@@ -163,7 +163,8 @@ await db.query("select country, count(*) as n from t where search('solar', name)
 
 - **When to use it**: a page that opens with facets. One that needs `prepare`
   or a table of rows straight away downloads `general` as well, about as much
-  as `full` in two steps. It is new, and tested in Chromium and Firefox but not yet Safari.
+  as `full` in two steps. It is new; its tests run in Chromium, Firefox and WebKit, and a
+  dashboard using it was tried in Safari on an iPhone.
 - **`prefetch`** downloads modules in the background after the first
   successful query: `["search"]`, `["general"]` or `true` for both. It shares
   the connection, so on a page still loading data call

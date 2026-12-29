@@ -5,7 +5,7 @@
 
 Proposal · 20 December 2026 · Baseline v0.9.0, commit `956546d`
 
-**Status, 24 December 2026.** Shipped in the package as an opt-in, `build: "auto"`, with Base, Search and General (General includes the relational work). The other builds and the default are unchanged. The option is called `prefetch` rather than `preload` and there is no `loadFeature`; the package README describes the API. Still open: Firefox, WebKit and phone measurements, then the default. The rest of this page is the proposal as written.
+**Status, 29 December 2026.** Shipped in 0.10.0 as an opt-in, `build: "auto"`, with Base, Search and General (General includes the relational work). The other builds and the default are unchanged. The option is called `prefetch` rather than `preload` and there is no `loadFeature`; the package README describes the API. CI runs the browser tests in Chromium, Firefox and WebKit, and a dashboard using it (gem-explorer) ran without errors in Safari on an iPhone. Still open: making it the default. The rest of this page is the proposal as written.
 
 **Decision requested.** Prototype one browser build with on-demand search. Measure the smallest safe facet engine before committing to the other two splits. Keep the current builds available during the trial. The Node command stays separate.
 
