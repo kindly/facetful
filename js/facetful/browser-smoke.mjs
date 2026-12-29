@@ -1,32 +1,29 @@
-// The browser gate: headless Chromium over the DevTools protocol, no
+// The browser gate: a headless browser (smoke-browser.mjs), no
 // dependencies. Serves the repo over localhost and drives the PUBLIC API
 // (index.js -> module worker -> wasm) the way a page does — module workers,
 // transferables, OPFS sync access handles and Blob.stream() exist only here.
 // Everything Node can check is checked in Node; this is for what it can't.
 //
-//   node js/facetful/browser-smoke.mjs [build]   FACETFUL_BROWSER=/path/to/chrome to pick the binary
-import { spawn } from "node:child_process";
+//   node js/facetful/browser-smoke.mjs [build]   FACETFUL_BROWSER=/path/to/browser to pick the binary
 import { createServer } from "node:http";
-import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
-import { findBrowser, browserArgs, browserEnv } from "./smoke-browser.mjs";
+import { openBrowser } from "./smoke-browser.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const build = process.argv[2] ?? "full";
 
-// ---- the page: every step through the public API, results into window.__smoke
+// ---- the page: every step through the public API, the result posted to /done
 const PAGE = `<!doctype html><meta charset="utf-8"><title>facetful browser smoke</title>
 <script type="module">
 import { Facetful } from "/js/facetful/index.js";
 const log = [];
-const step = async (name, f) => { const t0 = performance.now(); const v = await f(); log.push(name + " " + (performance.now() - t0).toFixed(0) + " ms"); return v; };
+const step = async (name, f) => { fetch("/step", { method: "POST", body: name }); const t0 = performance.now(); const v = await f(); log.push(name + " " + (performance.now() - t0).toFixed(0) + " ms"); return v; };
 const eq = (a, b, what) => { if (a !== b) throw new Error(what + ": " + JSON.stringify(a) + " != " + JSON.stringify(b)); };
-window.__smoke = (async () => {
+(async () => {
   try {
     // start(): the image downloads while the wasm is fetched and compiled.
     // The server holds the wasm back 500 ms and notes when each probe
@@ -212,7 +209,7 @@ window.__smoke = (async () => {
   } catch (e) {
     return { ok: false, error: String(e && e.stack || e), log };
   }
-})();
+})().then((r) => fetch("/done", { method: "POST", body: JSON.stringify(r) }));
 </script>`;
 
 // ---- packed images, made here by the command's build of the engine (the
@@ -233,7 +230,17 @@ const TYPES = { ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "a
 // requests with ?probe=<name>: when each arrived and when its response
 // ended, so the harness can tell which download waited for which
 const probes = [];
-const server = createServer((req, res) => {
+const done = Promise.withResolvers();
+let lastStep = "none";
+const server = createServer(async (req, res) => {
+  if (req.method === "POST") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    res.end();
+    if (req.url === "/step") lastStep = body;
+    if (req.url === "/done") done.resolve(JSON.parse(body));
+    return;
+  }
   const u = new URL(req.url, "http://x");
   const probe = u.searchParams.get("probe");
   if (probe) {
@@ -267,51 +274,12 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const url = `http://127.0.0.1:${server.address().port}/smoke.html`;
 
 // ---- the browser
-const browser = findBrowser();
-const profile = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "facetful-smoke-"));
-const port = 9300 + Math.floor(Math.random() * 500);
-const chrome = spawn(browser, [...browserArgs(profile), `--remote-debugging-port=${port}`, "about:blank"], {
-  stdio: ["ignore", "ignore", "pipe"],
-  env: browserEnv(profile),
-});
-let stderr = "";
-chrome.stderr.on("data", (d) => { stderr += d; });
-const cleanUp = () => { try { chrome.kill(); } catch {} try { rmSync(profile, { recursive: true, force: true }); } catch {} server.close(); };
-process.on("exit", cleanUp);
-const fail = (why) => { console.error(`browser smoke: FAIL — ${why}\n${stderr.split("\n").slice(-8).join("\n")}`); process.exit(1); };
-
-let targets = null;
-for (let i = 0; i < 80 && !targets; i++) {
-  try { targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json(); } catch { await sleep(250); }
-}
-if (!targets) fail(`${browser} did not open its DevTools port (exit ${chrome.exitCode})`);
-const page = targets.find((t) => t.type === "page");
-const ws = new WebSocket(page.webSocketDebuggerUrl);
-await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-let id = 0;
-const pending = new Map();
-const console_ = [];
-ws.onmessage = (ev) => {
-  const m = JSON.parse(ev.data);
-  if (m.id && pending.has(m.id)) { const { res, rej } = pending.get(m.id); pending.delete(m.id); m.error ? rej(new Error(JSON.stringify(m.error))) : res(m.result); }
-  else if (m.method === "Runtime.consoleAPICalled") console_.push(`[${m.params.type}] ${m.params.args.map((a) => a.value ?? a.description ?? "").join(" ")}`);
-  else if (m.method === "Runtime.exceptionThrown") console_.push(`[exception] ${m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text}`);
-};
-const send = (method, params = {}) => new Promise((res, rej) => { const i = ++id; pending.set(i, { res, rej }); ws.send(JSON.stringify({ id: i, method, params })); });
-const watchdog = setTimeout(() => fail(`timed out after 180 s\n${console_.join("\n")}`), 180_000);
-
-await send("Runtime.enable");
-await send("Page.enable");
-await send("Page.navigate", { url });
-// the module script sets window.__smoke once it runs; wait for it, then for its promise
-const r = await send("Runtime.evaluate", {
-  expression: "new Promise((done) => { const poll = () => window.__smoke ? done(window.__smoke) : setTimeout(poll, 50); poll(); })",
-  awaitPromise: true, returnByValue: true,
-});
+const browser = await openBrowser(url);
+const fail = (why) => { console.error(`browser smoke: FAIL (${build}, ${browser.engine}) — ${why}`); process.exit(1); };
+const watchdog = setTimeout(() => fail(`timed out after 180 s, last step: ${lastStep}\n${browser.stderr()}`), 180_000);
+const out = await Promise.race([done.promise, browser.exited]).catch((e) => fail(e.message));
 clearTimeout(watchdog);
-if (r.exceptionDetails) fail(r.exceptionDetails.exception?.description ?? "evaluate failed");
-const out = r.result.value;
-if (!out || !out.ok) fail(`${out?.error ?? "no result"}\n--- page console ---\n${console_.join("\n")}`);
+if (!out.ok) fail(`${out.error}\nlast step: ${lastStep}`);
 // start(): both images were asked for before the wasm had arrived; open():
 // the image only after it
 const when = (probe, wasm, at) => probes.find((p) => p.probe === probe && p.path.endsWith(".wasm") === wasm && p.at === at)?.t;
@@ -319,5 +287,6 @@ for (const image of ["start", "start2"]) {
   if (!(when(image, false, "arrived") < when("start", true, "ended"))) fail(`start(): the ${image} image was asked for only after the wasm arrived\n${JSON.stringify(probes)}`);
 }
 if (!(when("open", false, "arrived") > when("open", true, "ended"))) fail(`open(): the image was asked for before the wasm arrived\n${JSON.stringify(probes)}`);
-console.log(`browser smoke: OK (${build}, ${browser}; ${out.log.join(", ")})`);
+console.log(`browser smoke: OK (${build}, ${browser.engine}; ${out.log.join(", ")})`);
+await browser.close();
 process.exit(0);

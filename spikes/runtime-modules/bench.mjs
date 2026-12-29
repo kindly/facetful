@@ -1,14 +1,12 @@
-// Serve the benchmark over a simulated network and run it in Chromium.
+// Serve the benchmark over a simulated network and run it in a browser
+// (Chrome, or the one FACETFUL_BROWSER names).
 //   node spikes/runtime-modules/bench.mjs [--gem]
 // Run after build-package.sh: it measures the wasm files in js/facetful.
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { network } from "./network.mjs";
-import { findBrowser, browserArgs, browserEnv } from "../../js/facetful/smoke-browser.mjs";
+import { openBrowser } from "../../js/facetful/smoke-browser.mjs";
 
 const gem = process.argv.includes("--gem");
 const serve = network(gem);
@@ -41,22 +39,15 @@ const server = createServer(async (req, res) => {
 });
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
-const profile = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "facetful-bench-"));
 const origin = "http://127.0.0.1:" + server.address().port;
-const browser = spawn(findBrowser(), [...browserArgs(profile), origin], { stdio: "ignore", env: browserEnv(profile) });
-browser.on("error", result.reject);
-browser.on("exit", (code) => result.reject(Error("Chromium exited " + code)));
+const browser = await openBrowser(origin);
 const timeout = setTimeout(() => result.reject(Error("benchmark timed out")), 600000);
 try {
-  const { data, error } = await result.promise;
+  const { data, error } = await Promise.race([result.promise, browser.exited]);
   if (error) throw Error(error);
   console.log(JSON.stringify(data, null, 1));
 } finally {
   clearTimeout(timeout);
-  if (browser.exitCode === null) {
-    browser.kill();
-    await once(browser, "exit");
-  }
+  await browser.close();
   server.close();
-  rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
 }

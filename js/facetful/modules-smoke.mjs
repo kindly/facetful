@@ -1,16 +1,13 @@
 // The auto build's gate: a local server that counts the module downloads, and
 // holds or fails chosen ones, with the same checks (modules-smoke-page.mjs)
-// run in Node worker threads and in headless Chromium. Run after
-// build-package.sh has copied the wasm files here.
+// run in Node worker threads and in a headless browser (smoke-browser.mjs).
+// Run after build-package.sh has copied the wasm files here.
 import { createServer } from "node:http";
 import { Worker } from "node:worker_threads";
-import { readFileSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { check } from "./modules-smoke-page.mjs";
-import { findBrowser, browserArgs, browserEnv } from "./smoke-browser.mjs";
+import { openBrowser } from "./smoke-browser.mjs";
 
 globalThis.Worker = class extends Worker {
   constructor(url) {
@@ -93,12 +90,10 @@ const server = createServer(async (req, res) => {
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const origin = "http://127.0.0.1:" + server.address().port;
-const profile = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "facetful-modules-"));
 let browser;
 const timeout = setTimeout(
   () => {
-    console.error("modules smoke: timed out");
-    browser?.kill();
+    console.error(`modules smoke: timed out\n${browser?.stderr() ?? ""}`);
     process.exit(1);
   },
   180000,
@@ -107,19 +102,13 @@ try {
   console.log("Node", await check(origin));
   counts.clear();
   gates.clear();
-  browser = spawn(findBrowser(), [...browserArgs(profile), origin], { stdio: "ignore", env: browserEnv(profile) });
-  browser.on("error", result.reject);
-  browser.on("exit", (code) => result.reject(Error("Chromium exited " + code)));
-  const { data, error } = await result.promise;
+  browser = await openBrowser(origin);
+  const { data, error } = await Promise.race([result.promise, browser.exited]);
   if (error) throw Error(error);
-  console.log("Chromium", data);
+  console.log(browser.engine, data);
   console.log("modules smoke: OK");
 } finally {
   clearTimeout(timeout);
-  if (browser?.pid && browser.exitCode === null) {
-    browser.kill();
-    await once(browser, "exit");
-  }
+  await browser?.close();
   server.close();
-  rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
 }

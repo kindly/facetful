@@ -40,3 +40,23 @@ jobs:
         run: npm install --prefix web/spike-bench
       - name: release gate (budget + smokes + browser + differential + pack)
         run: ./scripts/build-package.sh
+      # the same browser tests in the other engines, on the files just built.
+      # WebKit is the engine Safari uses, not Safari itself.
+      - name: Firefox
+        run: |
+          node js/facetful/browser-smoke.mjs full
+          node js/facetful/browser-smoke.mjs auto
+          node js/facetful/modules-smoke.mjs
+        env:
+          FACETFUL_BROWSER: firefox
+      - name: install WebKit
+        run: |
+          npm install --no-save --no-package-lock playwright@1.66.1
+          npx playwright install --with-deps webkit
+      - name: WebKit
+        run: |
+          node js/facetful/browser-smoke.mjs full
+          node js/facetful/browser-smoke.mjs auto
+          node js/facetful/modules-smoke.mjs
+        env:
+          FACETFUL_BROWSER: playwright:webkit
