@@ -227,9 +227,9 @@ fn dictionary_entries_used_only_by_null_rows_are_not_values() {
     let id = udf::register("picky", &[Ty::Text], Ty::Text, true, false, 0).unwrap();
     udf::set_host(Box::new(Picky(id)));
     assert_eq!(q(&mut t, "select picky(name) as p, count(*) as n from t group by p order by p"), [
-        ["Null", "Int(2)"],
         ["Text(\"A\")", "Int(1)"],
         ["Text(\"B\")", "Int(1)"],
+        ["Null", "Int(2)"],
     ]);
     udf::unregister("picky");
 }

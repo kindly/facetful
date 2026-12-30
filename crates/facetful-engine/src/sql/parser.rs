@@ -42,6 +42,15 @@ const BP_CONCAT: u8 = 50;
 const BP_ADD: u8 = 60;
 const BP_MUL: u8 = 70;
 const BP_UNARY: u8 = 80;
+const BP_CAST: u8 = 90;
+
+/// Words that start a clause this parser does not have. As a bare alias one of
+/// them would change what the query means (`from t anti join d`), so there
+/// they are refused instead.
+const NOT_ALIASES: &[&str] = &[
+    "full", "right", "cross", "natural", "semi", "anti", "asof", "positional", "union", "except", "intersect",
+    "qualify", "window", "tablesample", "sample", "pivot", "unpivot", "fetch", "lateral",
+];
 
 impl Parser {
     #[cfg_attr(feature = "small", optimize(size))]
@@ -113,95 +122,38 @@ impl Parser {
                 }
             }
         }
-        self.expect(Tok::Select, "to start the query")?;
-        let distinct = self.peek() == &Tok::Distinct;
-        let distinct_span = self.peek_span();
-        if distinct {
-            self.next();
-        }
-        let mut select = vec![self.select_item()?];
-        while self.eat(&Tok::Comma) {
+        // DuckDB's FROM-first form: `from t [select …] [where …]`
+        let from_first = if self.peek() == &Tok::From { Some(self.from_clause()?) } else { None };
+        let mut distinct = false;
+        let mut distinct_span = self.peek_span();
+        let mut select = Vec::new();
+        if from_first.is_some() && self.peek() != &Tok::Select {
+            select.push(SelectItem { expr: Expr::Star(distinct_span), alias: None, exclude: Vec::new() });
+        } else {
+            self.expect(Tok::Select, "to start the query")?;
+            distinct = self.peek() == &Tok::Distinct;
+            distinct_span = self.peek_span();
+            if distinct {
+                self.next();
+            }
             select.push(self.select_item()?);
+            while self.eat(&Tok::Comma) && !self.list_ends() {
+                select.push(self.select_item()?);
+            }
         }
-        // SQLite's `select 1`, `select date('now')`: no FROM, one row
-        let no_from = matches!(self.peek(), Tok::Eof | Tok::Where | Tok::Order | Tok::Limit | Tok::RParen);
+        // `select 1`: no FROM, one row
+        let no_from = from_first.is_none() && matches!(self.peek(), Tok::Eof | Tok::Where | Tok::Order | Tok::Limit | Tok::RParen);
         if no_from {
             if let Some(item) = select.iter().find(|i| matches!(i.expr, Expr::Star(_))) {
                 return Err(Diagnostic::new("'*' needs a table: add from …", item.expr.span()));
             }
         }
-        let (from, from_span, from_alias, from_subquery, joins) = if no_from {
+        let (from, from_span, from_alias, from_subquery, joins) = if let Some(f) = from_first {
+            f
+        } else if no_from {
             (String::new(), self.peek_span(), None, None, Vec::new())
         } else {
-            self.expect(Tok::From, "after the select list")
-                .map_err(|d| d.with_hint("multiple select expressions are separated by ','"))?;
-            // FROM name, or FROM (subquery) [AS] alias
-            let (from, from_span, from_subquery) = if let Tok::LParen = self.peek() {
-                let open = self.next().span;
-                let sub = Box::new(self.query()?);
-                let close = self.expect(Tok::RParen, "to close the subquery")?;
-                let alias = if self.eat(&Tok::As) {
-                    Some(self.ident("after 'as'")?.0)
-                } else if let Tok::Ident(_) | Tok::QuotedIdent(_) = self.peek() {
-                    Some(self.ident("as the subquery alias")?.0)
-                } else {
-                    None
-                };
-                (alias.unwrap_or_default(), Span::new(open.start, close.end), Some(sub))
-            } else {
-                let (f, s) = self.table_name()?;
-                (f, s, None)
-            };
-            let from_alias = self.table_alias()?;
-            let mut joins = Vec::new();
-            loop {
-                let start = self.peek_span().start;
-                let kind = match self.peek() {
-                    Tok::Join => JoinKind::Inner,
-                    Tok::Inner => {
-                        self.next();
-                        JoinKind::Inner
-                    }
-                    Tok::Left => {
-                        self.next();
-                        self.eat(&Tok::Outer);
-                        JoinKind::Left
-                    }
-                    _ => break,
-                };
-                self.expect(Tok::Join, "after the join kind")?;
-                let source = if let Tok::LParen = self.peek() {
-                    let open = self.next().span;
-                    let sub = Box::new(self.query()?);
-                    let close = self.expect(Tok::RParen, "to close the joined subquery")?;
-                    JoinSource::Subquery(sub, Span::new(open.start, close.end))
-                } else {
-                    JoinSource::Table(self.ident("as the joined table name")?.0)
-                };
-                let alias = self.table_alias()?;
-                let on = if self.eat(&Tok::Using) {
-                    self.expect(Tok::LParen, "after 'using'")?;
-                    let mut cols = Vec::new();
-                    loop {
-                        let (name, sp) = self.ident("as a column name in using (…)")?;
-                        cols.push((Expr::Column(name.clone(), sp), Expr::Column(name, sp)));
-                        if !self.eat(&Tok::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(Tok::RParen, "to close using (…)")?;
-                    cols
-                } else {
-                    self.expect(Tok::On, "after the joined table (on a.k = b.k, or using (k))")?;
-                    let cond = self.expr(0)?;
-                    let mut pairs = Vec::new();
-                    flatten_equalities(cond, &mut pairs)?;
-                    pairs
-                };
-                let end = self.toks[self.pos.saturating_sub(1)].span.end;
-                joins.push(Join { kind, source, alias, on, span: Span::new(start, end) });
-            }
-            (from, from_span, from_alias, from_subquery, joins)
+            self.from_clause()?
         };
 
         let filter = if self.eat(&Tok::Where) { Some(self.expr(0)?) } else { None };
@@ -209,11 +161,32 @@ impl Parser {
         let mut group_by = Vec::new();
         if self.eat(&Tok::Group) {
             self.expect(Tok::By, "after 'group'")?;
-            group_by.push(self.expr(0)?);
-            while self.eat(&Tok::Comma) {
+            let by_all = matches!(self.peek(), Tok::Ident(w) if w == "all");
+            if by_all {
+                // GROUP BY ALL: every select item without an aggregate (or
+                // that is one constant, which makes no groups), by
+                // position (which reads an alias as its item)
+                self.next();
+                let star = select.iter().any(|s| matches!(s.expr, Expr::Star(_)));
+                let aggregated = select.iter().any(|s| has_aggregate(&s.expr));
+                for (i, s) in select.iter().enumerate().filter(|(_, s)| !has_aggregate(&s.expr) && !(aggregated && is_constant(&s.expr))) {
+                    let sp = s.expr.span();
+                    group_by.push(if star { s.expr.clone() } else { Expr::Number((i + 1) as f64, false, sp) });
+                }
+            } else {
                 group_by.push(self.expr(0)?);
             }
+            let from_all = group_by.len();
+            while self.eat(&Tok::Comma) && !self.list_ends() {
+                group_by.push(self.expr(0)?);
+            }
+            // (GROUP BY ALL of a star is the star)
+            let written = if by_all { from_all } else { 0 };
+            if let Some(Expr::Star(sp)) = group_by[written..].iter().find(|g| matches!(g, Expr::Star(_))) {
+                return Err(Diagnostic::new("group by '*' is not supported: group by all", *sp));
+            }
         }
+        let having = if self.eat(&Tok::Having) { Some(self.expr(0)?) } else { None };
         // SELECT DISTINCT: one row per distinct select list, which is GROUP
         // BY the select list; with aggregates and no GROUP BY there is one
         // row already
@@ -232,28 +205,40 @@ impl Parser {
         let mut order_by = Vec::new();
         if self.eat(&Tok::Order) {
             self.expect(Tok::By, "after 'order'")?;
+            let all = matches!(self.peek(), Tok::Ident(w) if w == "all");
             loop {
-                let expr = self.expr(0)?;
+                let expr = if all {
+                    Expr::Number(1.0, false, self.next().span)
+                } else {
+                    self.expr(0)?
+                };
                 let dir = if self.eat(&Tok::Desc) {
                     SortDir::Desc
                 } else {
                     self.eat(&Tok::Asc);
                     SortDir::Asc
                 };
-                // NULLS FIRST / LAST: NULLs sort as the smallest value, so
-                // only ASC NULLS LAST and DESC NULLS FIRST change the order
-                let mut nulls_flipped = false;
+                let mut nulls_first = false;
                 if matches!(self.peek(), Tok::Ident(w) if w == "nulls") {
                     self.next();
                     let (w, sp) = self.ident("after 'nulls'")?;
-                    let first = match w.as_str() {
+                    nulls_first = match w.as_str() {
                         "first" => true,
                         "last" => false,
                         _ => return Err(Diagnostic::new("expected 'first' or 'last' after 'nulls'", sp)),
                     };
-                    nulls_flipped = first == (dir == SortDir::Desc);
                 }
-                order_by.push(OrderItem { expr, dir, nulls_flipped });
+                if all {
+                    // ORDER BY ALL: every select item, left to right
+                    if let Some(s) = select.iter().find(|s| matches!(s.expr, Expr::Star(_))) {
+                        return Err(Diagnostic::new("order by all with '*' is not supported", s.expr.span()));
+                    }
+                    for i in 1..=select.len() {
+                        order_by.push(OrderItem { expr: Expr::Number(i as f64, false, expr.span()), dir, nulls_first });
+                    }
+                    break;
+                }
+                order_by.push(OrderItem { expr, dir, nulls_first });
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
@@ -264,9 +249,9 @@ impl Parser {
         let mut offset = None;
         if self.eat(&Tok::Limit) {
             limit = Some(self.integer("after 'limit'")?);
-            if self.eat(&Tok::Offset) {
-                offset = Some(self.integer("after 'offset'")?);
-            }
+        }
+        if self.eat(&Tok::Offset) {
+            offset = Some(self.integer("after 'offset'")?);
         }
 
         let end = self.toks[self.pos.saturating_sub(1)].span.end;
@@ -281,6 +266,7 @@ impl Parser {
             span: Span::new(start, end),
             filter,
             group_by,
+            having,
             order_by,
             limit,
             offset,
@@ -289,18 +275,130 @@ impl Parser {
         })
     }
 
+    /// `FROM name | (subquery) [AS] alias`, then its joins.
+    #[cfg_attr(feature = "small", optimize(size))]
+    #[allow(clippy::type_complexity)]
+    fn from_clause(&mut self) -> Result<(String, Span, Option<String>, Option<Box<Query>>, Vec<Join>), Diagnostic> {
+        self.expect(Tok::From, "after the select list")
+            .map_err(|d| d.with_hint("multiple select expressions are separated by ','"))?;
+        // FROM name, or FROM (subquery) [AS] alias
+        let (from, from_span, from_subquery) = if let Tok::LParen = self.peek() {
+            let open = self.next().span;
+            let sub = Box::new(self.query()?);
+            let close = self.expect(Tok::RParen, "to close the subquery")?;
+            let alias = if self.eat(&Tok::As) {
+                Some(self.ident("after 'as'")?.0)
+            } else {
+                self.bare_alias()?
+            };
+            (alias.unwrap_or_default(), Span::new(open.start, close.end), Some(sub))
+        } else {
+            let (f, s) = self.table_name()?;
+            (f, s, None)
+        };
+        let from_alias = self.table_alias()?;
+        let mut joins = Vec::new();
+        loop {
+            let start = self.peek_span().start;
+            let kind = match self.peek() {
+                Tok::Join => JoinKind::Inner,
+                Tok::Inner => {
+                    self.next();
+                    JoinKind::Inner
+                }
+                Tok::Left => {
+                    self.next();
+                    self.eat(&Tok::Outer);
+                    JoinKind::Left
+                }
+                _ => break,
+            };
+            self.expect(Tok::Join, "after the join kind")?;
+            let source = if let Tok::LParen = self.peek() {
+                let open = self.next().span;
+                let sub = Box::new(self.query()?);
+                let close = self.expect(Tok::RParen, "to close the joined subquery")?;
+                JoinSource::Subquery(sub, Span::new(open.start, close.end))
+            } else {
+                JoinSource::Table(self.ident("as the joined table name")?.0)
+            };
+            let alias = self.table_alias()?;
+            let on = if self.eat(&Tok::Using) {
+                self.expect(Tok::LParen, "after 'using'")?;
+                let mut cols = Vec::new();
+                loop {
+                    let (name, sp) = self.ident("as a column name in using (…)")?;
+                    cols.push((Expr::Column(name.clone(), sp), Expr::Column(name, sp)));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Tok::RParen, "to close using (…)")?;
+                cols
+            } else {
+                self.expect(Tok::On, "after the joined table (on a.k = b.k, or using (k))")?;
+                let cond = self.expr(0)?;
+                let mut pairs = Vec::new();
+                flatten_equalities(cond, &mut pairs)?;
+                pairs
+            };
+            let end = self.toks[self.pos.saturating_sub(1)].span.end;
+            joins.push(Join { kind, source, alias, on, span: Span::new(start, end) });
+        }
+        Ok((from, from_span, from_alias, from_subquery, joins))
+    }
+
+    /// A trailing comma ended the list: what follows starts another clause.
+    #[cfg_attr(feature = "small", optimize(size))]
+    fn list_ends(&self) -> bool {
+        matches!(
+            self.peek(),
+            Tok::Eof | Tok::From | Tok::Where | Tok::Group | Tok::Having | Tok::Order | Tok::Limit | Tok::Offset | Tok::RParen
+        )
+    }
+
+    /// A name written without AS right after an expression or a table.
+    #[cfg_attr(feature = "small", optimize(size))]
+    fn bare_alias(&mut self) -> Result<Option<String>, Diagnostic> {
+        match self.peek() {
+            Tok::Ident(w) if NOT_ALIASES.contains(&w.as_str()) => {
+                Err(Diagnostic::new(format!("'{w}' is not supported here"), self.peek_span())
+                    .with_hint("for a column or table of that name write as \"…\""))
+            }
+            Tok::Ident(_) | Tok::QuotedIdent(_) => Ok(Some(self.ident("as an alias")?.0)),
+            _ => Ok(None),
+        }
+    }
+
     #[cfg_attr(feature = "small", optimize(size))]
     fn select_item(&mut self) -> Result<SelectItem, Diagnostic> {
+        let star_first = self.peek() == &Tok::Star;
         let expr = self.expr(0)?;
+        let mut exclude = Vec::new();
+        if star_first && matches!(self.peek(), Tok::Ident(w) if w == "exclude") {
+            // `* exclude (a, b)` / `* exclude a`
+            self.next();
+            if self.eat(&Tok::LParen) {
+                loop {
+                    exclude.push(self.ident("as a column to exclude")?);
+                    if !self.eat(&Tok::Comma) || self.peek() == &Tok::RParen {
+                        break;
+                    }
+                }
+                self.expect(Tok::RParen, "to close exclude (…)")?;
+            } else {
+                exclude.push(self.ident("as the column to exclude")?);
+            }
+        } else if star_first && matches!(self.peek(), Tok::Ident(w) if w == "replace" || w == "rename") {
+            return Err(Diagnostic::new("'* replace' and '* rename' are not supported", self.peek_span()));
+        }
         let alias = if self.eat(&Tok::As) {
             Some(self.ident("after 'as'")?.0)
-        } else if let Tok::Ident(_) | Tok::QuotedIdent(_) = self.peek() {
-            // bare alias: `select sum(x) total from t`
-            Some(self.ident("as an alias")?.0)
         } else {
-            None
+            // bare alias: `select sum(x) total from t`
+            self.bare_alias()?
         };
-        Ok(SelectItem { expr, alias })
+        Ok(SelectItem { expr, alias, exclude })
     }
 
     #[cfg_attr(feature = "small", optimize(size))]
@@ -314,10 +412,7 @@ impl Parser {
         if self.eat(&Tok::As) {
             return Ok(Some(self.ident("after 'as'")?.0));
         }
-        if let Tok::Ident(_) | Tok::QuotedIdent(_) = self.peek() {
-            return Ok(Some(self.ident("as an alias")?.0));
-        }
-        Ok(None)
+        self.bare_alias()
     }
 
     #[cfg_attr(feature = "small", optimize(size))]
@@ -343,7 +438,7 @@ impl Parser {
         match *self.peek() {
             Tok::Number(n, false) if n >= 0.0 && n.fract() == 0.0 => {
                 self.next();
-                Ok(n as u64)
+                Ok((n as u64).min(i32::MAX as u64)) // more than there can be rows
             }
             _ => Err(Diagnostic::new(
                 format!("expected a whole number {ctx}, found {}", describe(self.peek())),
@@ -366,15 +461,16 @@ impl Parser {
                 }
                 Tok::Concat if BP_CONCAT >= min_bp => (BP_CONCAT, false),
                 Tok::Plus | Tok::Minus if BP_ADD >= min_bp => (BP_ADD, false),
-                Tok::Star | Tok::Slash | Tok::Percent if BP_MUL >= min_bp => (BP_MUL, false),
+                Tok::Star | Tok::Slash | Tok::SlashSlash | Tok::Percent if BP_MUL >= min_bp => (BP_MUL, false),
                 // idiom sugar operates at comparison precedence
-                Tok::In | Tok::Is | Tok::Between | Tok::Like if BP_CMP >= min_bp => (BP_CMP, false),
+                Tok::ColonColon if BP_CAST >= min_bp => (BP_CAST, false),
+                Tok::In | Tok::Is | Tok::Between | Tok::Like | Tok::Ilike if BP_CMP >= min_bp => (BP_CMP, false),
                 // GLOB is a word only here, so it stays a usable name
                 Tok::Ident(w) if w == "glob" && BP_CMP >= min_bp => (BP_CMP, false),
                 Tok::Not if BP_CMP >= min_bp => {
                     // `x NOT IN …`, `x NOT LIKE …`, `x NOT BETWEEN …`, `x NOT GLOB …`
                     match &self.toks.get(self.pos + 1).map(|t| t.tok.clone()) {
-                        Some(Tok::In) | Some(Tok::Like) | Some(Tok::Between) => (BP_CMP, true),
+                        Some(Tok::In | Tok::Like | Tok::Ilike | Tok::Between) => (BP_CMP, true),
                         Some(Tok::Ident(w)) if w == "glob" => (BP_CMP, true),
                         _ => break,
                     }
@@ -408,12 +504,14 @@ impl Parser {
             Tok::Concat => {
                 let rhs = self.expr(BP_CONCAT + 1)?;
                 let span = lhs.span().to(rhs.span());
-                Ok(Expr::call("concat", vec![lhs, rhs], span))
+                Ok(Expr::call("||", vec![lhs, rhs], span))
             }
             Tok::Plus => self.binary(BinOp::Add, lhs, bp),
             Tok::Minus => self.binary(BinOp::Sub, lhs, bp),
             Tok::Star => self.binary(BinOp::Mul, lhs, bp),
             Tok::Slash => self.binary(BinOp::Div, lhs, bp),
+            Tok::SlashSlash => self.binary(BinOp::IntDiv, lhs, bp),
+            Tok::ColonColon => self.cast_to(lhs, "cast"),
             Tok::Percent => self.binary(BinOp::Mod, lhs, bp),
 
             // ---- sugar: all desugars to Call, spans cover the whole idiom ----
@@ -436,7 +534,7 @@ impl Parser {
                 let mut args = vec![lhs];
                 loop {
                     args.push(self.expr(0)?);
-                    if !self.eat(&Tok::Comma) {
+                    if !self.eat(&Tok::Comma) || self.peek() == &Tok::RParen {
                         break;
                     }
                 }
@@ -477,17 +575,18 @@ impl Parser {
                 }
                 Ok(wrap_not(Expr::call("in", args, span)))
             }
-            Tok::Like => {
+            like @ (Tok::Like | Tok::Ilike) => {
+                let name = if like == Tok::Like { "like" } else { "ilike" };
                 let pat = self.expr(BP_CMP + 1)?;
                 // `x like p escape e`: the binder folds e into the pattern
                 if matches!(self.peek(), Tok::Ident(w) if w == "escape") {
                     self.next();
                     let esc = self.expr(BP_CMP + 1)?;
                     let span = lhs.span().to(esc.span());
-                    return Ok(wrap_not(Expr::call("like", vec![lhs, pat, esc], span)));
+                    return Ok(wrap_not(Expr::call(name, vec![lhs, pat, esc], span)));
                 }
                 let span = lhs.span().to(pat.span());
-                Ok(wrap_not(Expr::call("like", vec![lhs, pat], span)))
+                Ok(wrap_not(Expr::call(name, vec![lhs, pat], span)))
             }
             Tok::Ident(w) if w == "glob" => {
                 let pat = self.expr(BP_CMP + 1)?;
@@ -505,12 +604,39 @@ impl Parser {
             }
             Tok::Is => {
                 let neg = self.eat(&Tok::Not);
+                let not = |e: Expr, span: Span| Expr::Unary { op: UnOp::Not, expr: Box::new(e), span };
+                // IS [NOT] DISTINCT FROM: `<>` / `=` with NULL a value like others
+                if self.eat(&Tok::Distinct) {
+                    self.expect(Tok::From, "after 'is distinct'")?;
+                    let rhs = self.expr(BP_CMP + 1)?;
+                    let span = lhs.span().to(rhs.span());
+                    let null = |e: &Expr| Expr::call("isnull", vec![e.clone()], span);
+                    let bin = |op, a: Expr, b: Expr| Expr::Binary { op, lhs: Box::new(a), rhs: Box::new(b), span };
+                    let e = Expr::call(
+                        "case",
+                        vec![
+                            bin(BinOp::Or, null(&lhs), null(&rhs)),
+                            not(bin(BinOp::And, null(&lhs), null(&rhs)), span),
+                            bin(BinOp::Ne, lhs, rhs),
+                        ],
+                        span,
+                    );
+                    return Ok(if neg { not(e, span) } else { e });
+                }
+                // IS [NOT] TRUE / FALSE: never NULL
+                if let Tok::True | Tok::False = self.peek() {
+                    let t = self.next();
+                    let span = lhs.span().to(t.span);
+                    let x = if t.tok == Tok::True { lhs } else { not(lhs, span) };
+                    let e = Expr::call("coalesce", vec![x, Expr::Bool(false, t.span)], span);
+                    return Ok(if neg { not(e, span) } else { e });
+                }
                 let null_span = self.expect(Tok::Null, "after 'is'").map_err(|d| {
-                    d.with_hint("only 'is null' / 'is not null' are supported")
+                    d.with_hint("write is [not] null, is [not] true, is [not] false or is [not] distinct from")
                 })?;
                 let span = lhs.span().to(null_span);
                 let e = Expr::call("isnull", vec![lhs], span);
-                Ok(if neg { Expr::Unary { op: UnOp::Not, expr: Box::new(e), span } } else { e })
+                Ok(if neg { not(e, span) } else { e })
             }
             other => unreachable!("infix dispatched on unexpected token {other:?}"),
         }
@@ -530,6 +656,8 @@ impl Parser {
             Tok::Number(n, f) => Ok(Expr::Number(n, f, t.span)),
             Tok::Str(s) => Ok(Expr::Str(s, t.span)),
             Tok::Null => Ok(Expr::Null(t.span)),
+            Tok::True => Ok(Expr::Bool(true, t.span)),
+            Tok::False => Ok(Expr::Bool(false, t.span)),
             Tok::Star => Ok(Expr::Star(t.span)),
             Tok::Minus => {
                 let e = self.expr(BP_UNARY)?;
@@ -562,9 +690,10 @@ impl Parser {
             Tok::Between if self.peek() == &Tok::LParen => self.call("between".into(), t.span),
             Tok::In if self.peek() == &Tok::LParen => self.call("in".into(), t.span),
             Tok::Like if self.peek() == &Tok::LParen => self.call("like".into(), t.span),
+            Tok::Ilike if self.peek() == &Tok::LParen => self.call("ilike".into(), t.span),
             Tok::Case if self.peek() == &Tok::LParen => self.call("case".into(), t.span),
             Tok::Case => self.case_expr(t.span),
-            Tok::Cast => self.cast_expr(t.span),
+            Tok::Cast => self.cast_expr(t.span, "cast"),
             // EXISTS (select … where inner.k = outer.k …): keys from the correlation
             Tok::Exists => {
                 let open = self.expect(Tok::LParen, "after 'exists'")?;
@@ -578,8 +707,29 @@ impl Parser {
                     exists: true,
                 })
             }
+            Tok::Left if self.peek() == &Tok::LParen => self.call("left".into(), t.span),
             Tok::Ident(name) => {
+                // DATE '2020-01-31', TIMESTAMP '…'
+                if matches!(name.as_str(), "date" | "timestamp") {
+                    if let Tok::Str(_) = self.peek() {
+                        let s = self.next();
+                        let Tok::Str(text) = s.tok else { unreachable!() };
+                        return Ok(Expr::call(&name, vec![Expr::Str(text, s.span)], t.span.to(s.span)));
+                    }
+                }
                 if self.peek() == &Tok::LParen {
+                    if name == "try_cast" {
+                        return self.cast_expr(t.span, "try_cast");
+                    }
+                    if name == "extract" {
+                        // extract(year from d) is date_part('year', d)
+                        self.next();
+                        let (part, sp) = self.ident("as the part to extract")?;
+                        self.expect(Tok::From, "after the part in extract(part from date)")?;
+                        let x = self.expr(0)?;
+                        let end = self.expect(Tok::RParen, "to close extract(")?;
+                        return Ok(Expr::call("date_part", vec![Expr::Str(part, sp), x], t.span.to(end)));
+                    }
                     self.call(name, t.span)
                 } else if self.eat(&Tok::Dot) {
                     // `alias.column`: kept as one dotted name; resolved
@@ -592,7 +742,8 @@ impl Parser {
             }
             Tok::QuotedIdent(name) => Ok(Expr::Column(name, t.span)),
             Tok::Param(_) => Err(Diagnostic::new("this parameter has no value", t.span)
-                .with_hint("pass parameters with the query: params: { name: value } or [first, second, …]")),
+                .with_hint("pass parameters with the query: params: { name: value } or [first, second, …]")
+                .users()),
             other => Err(Diagnostic::new(
                 format!("expected an expression, found {}", describe(&other)),
                 t.span,
@@ -624,7 +775,30 @@ impl Parser {
                 }
             }
         }
-        let close = self.expect(Tok::RParen, &format!("to close the arguments of {name}("))?;
+        let mut close = self.expect(Tok::RParen, &format!("to close the arguments of {name}("))?;
+        // agg(x) FILTER (WHERE c) is agg(CASE WHEN c THEN x END)
+        if matches!(self.peek(), Tok::Ident(w) if w == "filter")
+            && self.toks.get(self.pos + 1).is_some_and(|t| t.tok == Tok::LParen)
+        {
+            let at = self.next().span;
+            self.next();
+            self.expect(Tok::Where, "to start the filter (where …)")?;
+            let cond = self.expr(0)?;
+            close = self.expect(Tok::RParen, "to close filter (where …)")?;
+            if !is_aggregate_name(&name) || args.is_empty() {
+                return Err(Diagnostic::new("filter (where …) goes after an aggregate function", at));
+            }
+            let x = match args.remove(0) {
+                Expr::Star(sp) => Expr::Number(1.0, false, sp),
+                x => x,
+            };
+            args.insert(0, Expr::call("case", vec![cond, x], name_span.to(close)));
+        }
+        if matches!(self.peek(), Tok::Ident(w) if w == "over")
+            && self.toks.get(self.pos + 1).is_some_and(|t| t.tok == Tok::LParen)
+        {
+            return Err(Diagnostic::new("window functions are not supported", self.peek_span()));
+        }
         Ok(Expr::call(&name, args, name_span.to(close)))
     }
 
@@ -633,10 +807,18 @@ impl Parser {
     #[cfg_attr(feature = "small", optimize(size))]
     fn case_expr(&mut self, start: Span) -> Result<Expr, Diagnostic> {
         let mut args = Vec::new();
-        self.expect(Tok::When, "after 'case'")
-            .map_err(|d| d.with_hint("only the searched form is supported: case when <cond> then <value> … end"))?;
+        // CASE x WHEN v THEN …: each condition is x = v
+        let subject = if self.peek() == &Tok::When { None } else { Some(self.expr(0)?) };
+        self.expect(Tok::When, "after 'case'")?;
         loop {
-            args.push(self.expr(0)?);
+            let c = self.expr(0)?;
+            args.push(match &subject {
+                Some(x) => {
+                    let span = c.span();
+                    Expr::Binary { op: BinOp::Eq, lhs: Box::new(x.clone()), rhs: Box::new(c), span }
+                }
+                None => c,
+            });
             self.expect(Tok::Then, "after the 'when' condition")?;
             args.push(self.expr(0)?);
             if !self.eat(&Tok::When) {
@@ -650,29 +832,55 @@ impl Parser {
         Ok(Expr::call("case", args, start.to(end)))
     }
 
-    /// CAST(x AS type) -> int(x) / float(x) / text(x)
+    /// CAST(x AS type) / TRY_CAST(x AS type)
     #[cfg_attr(feature = "small", optimize(size))]
-    fn cast_expr(&mut self, start: Span) -> Result<Expr, Diagnostic> {
+    fn cast_expr(&mut self, start: Span, name: &str) -> Result<Expr, Diagnostic> {
         self.expect(Tok::LParen, "after 'cast'")?;
         let inner = self.expr(0)?;
         self.expect(Tok::As, "before the target type in cast(… as …)")?;
-        let (ty, ty_span) = self.ident("as the cast target type")?;
-        let fname = match ty.as_str() {
-            "int" | "integer" | "bigint" | "smallint" => "int",
-            "float" | "double" | "real" => "float",
-            // SQLite: a whole number stays an integer
-            "numeric" | "decimal" => "numeric",
-            "text" | "varchar" | "string" | "char" => "text",
+        let mut e = self.cast_to(inner, name)?;
+        let end = self.expect(Tok::RParen, "to close the cast")?;
+        if let Expr::Call { span, .. } = &mut e {
+            *span = start.to(end);
+        }
+        Ok(e)
+    }
+
+    /// The type after AS or `::` -> cast(x, 'type'), which the binder reads.
+    #[cfg_attr(feature = "small", optimize(size))]
+    fn cast_to(&mut self, inner: Expr, name: &str) -> Result<Expr, Diagnostic> {
+        let (ty, sp) = self.ident("as the cast target type")?;
+        let ty = match ty.as_str() {
+            "int" | "integer" | "int4" | "signed" => "integer",
+            "bigint" | "int8" | "long" | "int64" => "bigint",
+            "smallint" | "int2" | "short" => "smallint",
+            "tinyint" | "int1" => "tinyint",
+            "double" | "float8" => {
+                if matches!(self.peek(), Tok::Ident(w) if w == "precision") {
+                    self.next();
+                }
+                "double"
+            }
+            "text" | "varchar" | "string" | "char" | "bpchar" => "varchar",
+            "bool" | "boolean" => "boolean",
+            "date" => "date",
+            "timestamp" | "datetime" => "timestamp",
             other => {
-                return Err(Diagnostic::new(
-                    format!("unknown cast target type '{other}'"),
-                    ty_span,
-                )
-                .with_hint("supported: int, float, text (and their common aliases)"))
+                return Err(Diagnostic::new(format!("cannot cast to '{other}'"), sp).with_hint(match other {
+                    "float" | "real" | "float4" => "float is a 32-bit type in DuckDB: use double",
+                    "numeric" | "decimal" => "use double, or round(x, digits)",
+                    _ => "supported: bigint, integer, smallint, tinyint, double, varchar, boolean, date, timestamp",
+                }))
             }
         };
-        let end = self.expect(Tok::RParen, "to close the cast")?;
-        Ok(Expr::call(fname, vec![inner], start.to(end)))
+        if let Tok::LParen = self.peek() {
+            return Err(Diagnostic::new(format!("{ty} takes no size here"), self.peek_span()));
+        }
+        if self.peek() == &Tok::With {
+            return Err(Diagnostic::new("timestamps with a time zone are not supported", self.peek_span()));
+        }
+        let span = inner.span().to(sp);
+        Ok(Expr::call(name, vec![inner, Expr::Str(ty.into(), sp)], span))
     }
 }
 
@@ -691,6 +899,8 @@ fn describe(t: &Tok) -> String {
         Tok::Dot => "'.'".into(),
         Tok::Star => "'*'".into(),
         Tok::Slash => "'/'".into(),
+        Tok::SlashSlash => "'//'".into(),
+        Tok::ColonColon => "'::'".into(),
         Tok::Percent => "'%'".into(),
         Tok::Plus => "'+'".into(),
         Tok::Minus => "'-'".into(),
@@ -731,13 +941,28 @@ fn flatten_equalities(e: Expr, out: &mut Vec<(Expr, Expr)>) -> Result<(), Diagno
     }
 }
 
+#[cfg_attr(feature = "small", optimize(size))]
+fn is_aggregate_name(name: &str) -> bool {
+    super::binder::FUNCS.iter().any(|f| f.name == name && f.kind == super::binder::FuncKind::Aggregate)
+}
+
 /// An aggregate call anywhere in the expression (not inside a subquery).
+#[cfg_attr(feature = "small", optimize(size))]
+fn is_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Call { args, .. } => args.iter().all(is_constant),
+        Expr::Unary { expr, .. } => is_constant(expr),
+        Expr::Binary { lhs, rhs, .. } => is_constant(lhs) && is_constant(rhs),
+        Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::Null(..) => true,
+        _ => false,
+    }
+}
+
 #[cfg_attr(feature = "small", optimize(size))]
 fn has_aggregate(e: &Expr) -> bool {
     match e {
         Expr::Call { name, args, .. } => {
-            super::binder::FUNCS.iter().any(|f| f.name == name && f.kind == super::binder::FuncKind::Aggregate)
-                || args.iter().any(has_aggregate)
+            is_aggregate_name(name) || args.iter().any(has_aggregate)
         }
         Expr::Unary { expr, .. } => has_aggregate(expr),
         Expr::Binary { lhs, rhs, .. } => has_aggregate(lhs) || has_aggregate(rhs),

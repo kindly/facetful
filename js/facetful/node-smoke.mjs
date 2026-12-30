@@ -170,7 +170,7 @@ try {
   let strict = false;
   try { engine.query(handle, unknown); } catch (e) { strict = e instanceof QueryError && /unknown table 'plants'/.test(e.message); }
   if (!strict) throw new Error("strict table names: an unknown FROM name must be a QueryError");
-  for (const sql of ["select count(*) from data", "select count(*) from DATA", "with c as (select country from data) select count(*) from c"]) {
+  for (const sql of ["select count(*) from data", "select count(*) from DATA", "select 200000", "with c as (select country from data) select count(*) from c"]) {
     if (engine.query(handle, sql).columns[0].values[0] !== 200000) throw new Error(`strict: ${sql} must read the table`);
   }
   engine.setStrictTables(false);
@@ -265,21 +265,21 @@ try {
   for (const u of udfs) engine.registerFunction(u.name, u.signature, u.fn);
   const one = (sql) => { const r = engine.query(handle, sql + " from t limit 1"); const c = r.columns[0]; return c.kind === "text" ? text(c, 0) : c.values[0]; };
   const checks = [
-    ["select json_extract('{\"a\":{\"b\":[10,20]}}', '$.a.b[1]')", "20"],
-    ["select json_type('[1, 2]')", "array"],
-    ["select json_type('{\"a\": {\"b\": 1.5}}', '$.a.b')", "real"],
-    ["select json_type('{\"a\": [true]}', '$.a[0]')", "true"],
+    ["select json_extract_string('{\"a\":{\"b\":[10,20]}}', '$.a.b[1]')", "20"],
+    ["select json_type('[1, 2]')", "ARRAY"],
+    ["select json_type('{\"a\": {\"b\": 1.5}}', '$.a.b')", "DOUBLE"],
+    ["select json_type('{\"a\": [true]}', '$.a[0]')", "BOOLEAN"],
     ["select json_type('{\"a\": 1}', '$.b')", undefined],
-    ["select json_type(' 3 ')", "integer"],
-    ["select json_type('3.0')", "real"],
-    ["select json_type('\"x\"')", "text"],
-    ["select json_type(id)", "integer"],
-    ["select json_type(capacity * 1.0)", "real"],
+    ["select json_type(' 3 ')", "UBIGINT"],
+    ["select json_type('3.0')", "DOUBLE"],
+    ["select json_type('\"x\"')", "VARCHAR"],
+    ["select json_type(id)", "UBIGINT"],
+    ["select json_type(capacity * 1.0)", "DOUBLE"],
     ["select json_type(nullif(country, country))", undefined],
     ["select to_tz(timestamp('2024-07-01 12:00:00'), 'America/New_York')", "2024-07-01 08:00:00"],
     ["select date_trunc('quarter', timestamp('2024-08-15 10:30:00'))", Date.UTC(2024, 6, 1)],
     ["select date_add(date('2024-01-31'), 1, 'month')", Date.UTC(2024, 1, 29) / 86400000],
-    ["select weekday(date('2024-09-19'))", 3],
+    ["select weekday(date('2024-09-19'))", 4],
     ["select quarter(date('2024-11-02'))", 4],
     ["select country_name('de')", "Germany"],
     ["select format_number(1234567.89, 'en-US:compact')", "1.2M"],
@@ -296,10 +296,12 @@ try {
     ["select regexp('Coal Creek', '^coal')", 0],
     ["select regexp_extract('Unit 12 of 30', '\\d+')", "12"],
     ["select regexp_extract('Unit 12 of 30', 'of (\\d+)', 1)", "30"],
-    ["select regexp_extract('2024-07-01', '(?<y>\\d{4})-(?<m>\\d\\d)', 'm')", "07"],
-    ["select regexp_extract('none', '\\d+')", undefined],
-    ["select regexp_replace('a1b22c', '\\d+', '#')", "a#b#c"],
-    ["select regexp_replace('2024-07-01', '(?<y>\\d{4})-(\\d\\d)-(\\d\\d)', '$3/$2/$<y>')", "01/07/2024"],
+    ["select regexp_extract('2024-07-01', '(\\d{4})-(\\d\\d)', 2)", "07"],
+    ["select regexp_extract('none', '\\d+')", ""],
+    ["select regexp_replace('a1b22c', '\\d+', '#')", "a#b22c"],
+    ["select regexp_replace('a1b22c', '\\d+', '#', 'g')", "a#b#c"],
+    ["select regexp_matches('Coal Creek', '^coal', 'i')", 1],
+    ["select regexp_replace('2024-07-01', '(\\d{4})-(\\d\\d)-(\\d\\d)', '\\3/\\2/\\1')", "01/07/2024"],
   ];
   for (const [sql, want] of checks) {
     const got = one(sql);
@@ -307,7 +309,18 @@ try {
     const isNull = !((r.columns[0].validity[0]) & 1);
     if (want === undefined ? !isNull : got !== want) throw new Error(`${sql}: got ${isNull ? "NULL" : JSON.stringify(got)}, want ${JSON.stringify(want)}`);
   }
-  // json_type over text that is no JSON fails the query, as in SQLite
+  // a pattern that is a column is read row by row
+  {
+    const r = engine.query(handle, "select count(*) from t where not regexp_matches(country, '^' || country || '$')");
+    if (r.columns[0].values[0] !== 0) throw new Error("regexp_matches must read each row's pattern");
+  }
+  // a pattern DuckDB refuses, or reads another way, is DuckDB's to answer
+  for (const sql of ["select regexp_extract('a', '(?<y>a)', 'y')", "select regexp_matches('a', '(?=a)')"]) {
+    let handed = false;
+    try { one(sql); } catch (e) { handed = e.unsupported === true; }
+    if (!handed) throw new Error(`${sql} must be left to DuckDB`);
+  }
+  // json_type over text that is no JSON fails the query
   {
     let failed = false;
     try { engine.query(handle, "select json_type(country) from t limit 1"); } catch (e) { failed = /malformed JSON/.test(e.message); }

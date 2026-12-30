@@ -1,7 +1,7 @@
 # facetful
 
-A tiny columnar SQL engine for browser faceting. Rust compiled to 210–310 KB gz
-of WebAssembly (or 130 KB up front with the new `auto` build, below), nothing else to load in the browser,
+A tiny columnar SQL engine for browser faceting. Rust compiled to 235–340 KB gz
+of WebAssembly (or 148 KB up front with the new `auto` build, below), nothing else to load in the browser,
 running in a dedicated worker.
 
 Built for one job and fast at it: **exploring 100K–5M row datasets in the
@@ -13,8 +13,9 @@ browser** — facet counts, pivots, top-k, filters — at interaction speed.
   183K×52 dataset: facet queries 1–4 ms.
 - **Parquet when you need it.** `openParquet` converts in the browser on the
   first visit and caches the compiled image in OPFS for later visits.
-- **SELECT-only SQL**, SQLite-flavored semantics, verified cell-for-cell
-  against SQLite by a differential test suite. Friendly errors with carets and
+- **SELECT-only SQL** in DuckDB's dialect, verified cell-for-cell against
+  DuckDB by a differential test suite. What it does not run it refuses, or
+  passes to a small DuckDB if the page asks for one. Friendly errors with carets and
   did-you-mean hints.
 - **Larger-than-memory**: tables can live in OPFS and load column segments
   lazily through a byte-budgeted LRU cache.
@@ -130,10 +131,10 @@ db.build; // "lite"
 
 | build | gzipped | has |
 |---|---|---|
-| `full` | about 310 KB | everything |
-| `sql` | about 245 KB | all but `search()`, `search_rank()` and the word index |
-| `lite` | about 210 KB | single-table queries over images, result handles, functions you register; no joins, CTEs, subqueries (except a `FROM (select …)` that only filters), `materialize` or Parquet |
-| `auto` (new) | about 130 KB, then modules | everything, downloaded as calls need it |
+| `full` | about 340 KB | everything |
+| `sql` | about 275 KB | all but `search()`, `search_rank()` and the word index |
+| `lite` | about 235 KB | single-table queries over images, result handles, functions you register; no joins, CTEs, subqueries (except a `FROM (select …)` that only filters), `materialize` or Parquet |
+| `auto` (new) | about 148 KB, then modules | everything, downloaded as calls need it |
 
 Calling what a build leaves out is an error naming the build that has it,
 such as `search() is not in this build (sql): use the full build`. Bundlers
@@ -152,7 +153,7 @@ running engine. Tables, open results and indexes stay as they are.
 | module | gzipped | downloaded by |
 |---|---|---|
 | `search` | about 50 KB | `search()`, `searchColumns`, the word index, suggestions |
-| `general` | about 145 KB | all other SQL, `prepare`, joins, `materialize`, Parquet |
+| `general` | about 151 KB | all other SQL, `prepare`, joins, `materialize`, Parquet |
 
 ```js
 const db = Facetful.start({ build: "auto", prefetch: ["search"] });
@@ -453,9 +454,9 @@ await db.registerFunction("mw_to_gw", { params: ["float"], returns: "float", per
 **Ready-made functions**, registered by default (`Facetful.open({ udfs: false })`
 opts out; the list is importable from `facetful/udfs`): `regexp(s, pattern[, flags])`,
 `regexp_extract(s, pattern[, group])`, `regexp_replace(s, pattern, replacement)`,
-`json_extract(doc, '$.a.b[0]')`, `json_type(x[, path])`, `to_tz(ts, 'Europe/London')`
+`json_extract_string(doc, '$.a.b[0]')`, `json_type(x[, path])`, `to_tz(ts, 'Europe/London')`
 (Intl's time-zone tables — hundreds of KB the wasm never has to carry),
-`date_trunc('month', ts)`, `date_add(d, 1, 'month')`, `weekday`, `quarter`,
+`date_add(d, 1, 'month')`,
 `country_name('DE')`, `format_number(x, 'en-US:compact')`, `unaccent('Zürich')`,
 `url_host(url)`, `geo_distance(lat1, lon1, lat2, lon2)` (metres, haversine). Each is a few lines of ordinary JavaScript over what the
 browser already ships; they're as much a set of patterns as a library.
@@ -499,75 +500,62 @@ Everything else becomes text: lists, structs and maps as JSON, JSON columns
 as written, UUIDs in their usual form, fixed-length binary and geometry as
 hex. Integers beyond 2^53 and decimals beyond 15 digits lose precision.
 
-## SQL dialect, briefly
+## SQL dialect
 
-SELECT-only, SQLite semantics (3-valued logic, null-skipping aggregates,
-truncating integer division, NULL-first ascending sorts). Idioms: `IN`,
-`BETWEEN`, `IS [NOT] NULL`, `[NOT] LIKE` (case-insensitive for every
-alphabet, as with SQLite's ICU build: `'%SÃO%'` finds "São"; accents are not
-folded, so `'%sao%'` does not; `ILIKE` is accepted as the same operator),
-`CASE WHEN`, `CAST`, `COUNT(DISTINCT x)`, `||`, `select *`,
-`JOIN`/`WITH`/subqueries and user-defined functions as above. Aggregates: count, sum, avg, min, max,
-count(distinct), median, stddev, group_concat. Scalars: math (abs, round,
-floor, ceil, sqrt, pow, exp, ln, sign), text (lower, upper, length, substr,
-trim/ltrim/rtrim, replace, instr, concat), null handling (coalesce, ifnull,
-nullif), temporal (year, month, day, hour, minute, second, date, timestamp,
-strftime). `GROUP BY` and `ORDER BY` accept select aliases or 1-based
-positions. Numbers may use exponents (`1e6`). Quote column names with spaces:
-`"Capacity (MW)"`.
+SELECT-only, in DuckDB's dialect. The rule is that facetful gives DuckDB's
+answer or refuses; the differential tests and
+[DuckDB's own test files](../../tests/duckdb-suite) hold it to that. (It may also
+answer a few things DuckDB would call an error.)
 
-## SQL written for SQLite
+- **DuckDB's shorthands**: a comma after the last item of a list, `FROM t`
+  with no `SELECT`, `GROUP BY ALL`, `ORDER BY ALL`, `SELECT * EXCLUDE (…)`, a select alias used in `WHERE`, `GROUP BY`, `HAVING` or a
+  later item, `x::int`, `1_000_000`, `FILTER (WHERE …)`.
+- **Semantics**: `/` divides as floats and `//` as whole numbers; division by
+  zero is NULL; NULLs sort last both ways; `LIKE` minds case and `ILIKE` does
+  not; `rowid` starts at 0; a bad `CAST` is an error and `TRY_CAST` gives NULL;
+  `"double quotes"` are names and `'single quotes'` text.
+- **Aggregates**: count, count(distinct), sum, avg, min, max, median, stddev,
+  string_agg / group_concat.
+- **Joins, CTEs, subqueries and user-defined functions** as above.
+- **Parameters**: `:name`, `@name`, `$name`, `?`, `?NNN`, passed as `params`.
+  Each becomes the literal written in its place.
 
-Queries written for SQLite run as they are. All of it is settled when the
-statement binds, so it costs nothing per row and filters keep their cached
-masks:
+Known differences: decimals are held as doubles, so `0.1 + 0.2 = 0.3` is false
+here and true in DuckDB (a decimal turned into text is refused); an unnamed
+column is `count` where DuckDB says `count_star()`; whole numbers past 2^53 are
+rounded on their way to JavaScript; and timestamps are held to the millisecond.
+
+## Going up to DuckDB
 
 ```js
-await db.query("select * from t where country = :c and capacity > :min order by rowid limit 101", {
-  params: { c: "Kenya", min: "50" }, // a value from a URL is text, and that's fine
-});
+const db = Facetful.start({ duckdb: true });
+await db.loadUrl("plants", "plants.facetful");
+const r = await db.query(`
+  select country, name, capacity from plants
+  qualify row_number() over (partition by country order by capacity desc) <= 3`);
+r.engine; // "duckdb"
+r.reason; // "window functions are not supported"
+r.copied; // { plants: ["name", "country", "capacity"] }
 ```
 
-- **Parameters**: `:name`, `@name`, `$name`, `?`, `?NNN`, passed as `params`
-  to `query`, `prepare` and `materialize`. Each becomes the literal written in
-  its place.
-- **Text compared with numbers** works as SQLite's column affinity does:
-  `capacity > '50'` compares with 50; `year = 2020` on a text column compares
-  with `'2020'`; text that is no number sorts after every number, so
-  `capacity = 'abc'` is false and `capacity < 'abc'` true (NULL stays NULL).
-  The same goes for `IN` lists and `BETWEEN`. A date or timestamp column
-  compares with `'2020-01-31'` / `'2020-01-31 10:00'`, and a bool with 0 and 1.
-- **`rowid`** (also `_rowid_`, `oid`), when no column has the name: the row's
-  position in its table, from 1.
-- **`LIKE … ESCAPE '\'`**, **`GLOB`** (case-sensitive, `*` `?` `[a-z]`
-  `[^…]`), `char(92)`, `typeof(x)`, `CAST(x AS NUMERIC)`.
-- **`ORDER BY x NULLS FIRST | LAST`**.
-- **SQLite's spellings**: `[name]` and `` `name` `` as well as `"name"`; a
-  trailing `;`; `select 1` or `select date('now')` with no `FROM` (one row);
-  and a constant beside aggregates (`select 'all', count(*) from t`). A
-  `"double-quoted"` name is always a name: SQLite's fallback to a string
-  (which its docs call a misfeature) is not here, so a misspelt name is an
-  error with a hint.
-- **`SELECT DISTINCT`** (it is `GROUP BY` the select list, so it runs on the
-  grouping fast paths), and **a select alias in `WHERE`**
-  (`select country as value … where value is not null`), read as its
-  expression; a column of the same name wins, as in SQLite.
-- **A date or timestamp cast to text** is ISO, as SQLite stores it:
-  `2024-03-05`, `2024-03-05 10:11:12`.
-- **Dates as text**: `date(x)`, `timestamp(x)` and `strftime(fmt, x)` read
-  `YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS[.fff]]` with a `T` or a space, and a `Z`
-  or `±HH:MM` offset; `'now'` is the page's clock, read once per statement.
-- **`select … from (select … from t where …)`**: a subquery that only filters
-  (its own columns or `*`, no grouping, LIMIT or joins) is merged into the
-  outer query instead of being materialized, so a facet over a filtered table
-  shares the table's masks. This works in the lite build too.
+Without the option that query rejects, and `error.unsupported` says DuckDB
+could run it. With it, the first such query downloads a small DuckDB (3.2 MB
+brotli) into a worker of its own. DuckDB plans the query, facetful's worker
+sends it the columns the plan reads, and later queries send only what is not
+there yet. The data is not downloaded again. Facets stay with facetful.
 
-Not there: `DISTINCT` together with `GROUP BY`; `json_*` functions other
-than the ready-made `json_extract` and `json_type`, and `json_each` (a table
-function); `PRAGMA`, `sqlite_master` and `EXPLAIN`. Get a table's columns
-with `db.describe()` instead.
+- `duckdb: { confirm }` is asked before the download: `({ sql, reason }) => false`
+  leaves the query refused.
+- `query(sql, { engine: "duckdb" })`, or `"facetful"`, holds it to one.
+- `materialize` goes up too, so a window query's answer can become a facetful
+  table.
+- `openDuckDB("db", buffer)` opens a `.duckdb` file as it is. Its tables join
+  to facetful's, and `materialize("plants", "from big_table")` brings one over.
 
-Table names ignore case, as in SQLite: `from GIP` reads the table loaded as
+Not there yet: `prepare` stays with facetful, DuckDB has none of `search()` or
+your registered functions, and each copied column is held in memory twice.
+
+Table names ignore case: `from GIP` reads the table loaded as
 `gip`. A `FROM` name that is no CTE and no loaded table reads the query's own
 table, whatever it is called, so `from t` always works. With
 `Facetful.open({ strictTables: true })` such a name is an error instead,

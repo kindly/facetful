@@ -124,10 +124,20 @@ thread_local! {
     static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+/// How the failure of a registered function starts.
+pub const FAILED: &str = "user-defined function failed";
+
 /// A failing function body noted mid-scan; the driver turns it into the
 /// query's error once the scan returns.
 #[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn note_error(e: String) {
+    raise(format!("{FAILED}: {e}"));
+}
+
+/// A value the query cannot continue with (a failed cast, an overflow),
+/// noted mid-scan the same way.
+#[cfg_attr(feature = "small", optimize(size))]
+pub(crate) fn raise(e: String) {
     LAST_ERROR.with(|s| {
         let mut s = s.borrow_mut();
         if s.is_none() {

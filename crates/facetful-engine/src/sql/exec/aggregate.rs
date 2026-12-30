@@ -33,6 +33,7 @@ impl Aggregate {
         let q = sh.q;
         let mut calls = Vec::new();
         q.select.iter().for_each(|s| collect_aggs(&s.expr, &mut calls));
+        q.having.iter().for_each(|h| collect_aggs(h, &mut calls));
         q.order_by.iter().for_each(|(e, _)| collect_aggs(e, &mut calls));
         let arg_dict_len = |call: &Bound| -> Option<usize> {
             let Bound::Call { args, .. } = call else { return None };
@@ -440,16 +441,23 @@ impl Aggregate {
             }
         }
         // one row per output group: nothing lines up with the index
-        let mut gctx = GroupCtx { cols: gcols, rows: n_groups, search: sh.search.clone() };
+        let mut gctx = GroupCtx { cols: gcols, rows: n_groups, search: sh.search.clone(), raise: Raise::All };
         let rewrite = |b: &Bound| substitute_grouped(b, &q.group_by, &self.calls, base, key_base);
         let (offset, limit) = sh.window();
-        let identity = q.order_by.is_empty() && offset == 0 && limit >= n_groups;
+        // the groups HAVING keeps, in discovery order
+        let kept: Option<Vec<u32>> = q.having.as_ref().map(|h| {
+            let m = eval_vec(&rewrite(h), &gctx);
+            (0..n_groups as u32).filter(|&g| m.bool3_at(g as usize) == Some(true)).collect()
+        });
+        let identity = kept.is_none() && q.order_by.is_empty() && offset == 0 && limit >= n_groups;
 
         // ORDER BY over every group; numeric/dict keys pack to u64 and sort as
         // integers, anything else compares through cmp_sql. Ties keep group
         // discovery order.
         let mut refs_opt: Option<Vec<(u32, u32)>> = if identity {
             None
+        } else if let (true, Some(kept)) = (q.order_by.is_empty(), &kept) {
+            Some(kept.iter().skip(offset).take(limit).map(|&g| (0, g)).collect())
         } else if q.order_by.is_empty() {
             let start = offset.min(n_groups);
             let end = start.saturating_add(limit).min(n_groups);
@@ -469,17 +477,18 @@ impl Aggregate {
                     break;
                 }
             }
-            let mut perm: Vec<u32> = (0..n_groups as u32).collect();
+            let mut perm: Vec<u32> = kept.unwrap_or_else(|| (0..n_groups as u32).collect());
             if packable && nk == 1 {
                 let (_, dir) = &q.order_by[0];
                 let desc = *dir == SortDir::Desc;
                 let rk = ranks[0].as_deref();
                 // gid as the tiebreak: ties keep discovery order and the
                 // sort can be unstable
-                let mut keyed: Vec<(u8, u64, u32)> = (0..n_groups)
-                    .map(|g| {
-                        let (v, k) = encode_order(&ord_vvs[0], g, sh.ord_tys[0], desc, rk);
-                        (v, k, g as u32)
+                let mut keyed: Vec<(u8, u64, u32)> = perm
+                    .iter()
+                    .map(|&g| {
+                        let (v, k) = encode_order(&ord_vvs[0], g as usize, sh.ord_tys[0], desc, rk);
+                        (v, k, g)
                     })
                     .collect();
                 sort_keyed3(&mut keyed);

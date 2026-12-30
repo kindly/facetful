@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/toolchain.sh
 
-BASE_BUDGET_GZ=${BASE_BUDGET_GZ:-143360} # 140 KB: what every page pays
+BASE_BUDGET_GZ=${BASE_BUDGET_GZ:-153600} # 150 KB (from 140, for the DuckDB dialect): what every page pays
 
 export CARGO_TARGET_DIR="$PWD/target/modules"
 CARGO_PROFILE_RELEASE_STRIP=none cargo "+$NIGHTLY" build -Z build-std=std,panic_abort \

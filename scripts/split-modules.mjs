@@ -137,7 +137,7 @@ function callbacks(label, groups) {
   write(part.output + "-callbacks.txt", selected.sort().join("\n") + "\n");
 }
 callbacks("general", [
-  [/4exec4eval13eval_call_vecs/, 10],
+  [/4exec4eval13eval_call_vecs/, 12],
   [/4exec4eval16eval_dict_scalars/, 4],
   [/4exec4eval12udf_call_vecs/, 2],
   [/4exec3aggNt\w+_6AggAcc11finish_lanes/, 2],

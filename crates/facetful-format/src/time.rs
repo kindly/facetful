@@ -59,7 +59,9 @@ pub fn parse_date(s: &str) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    Some(days_from_civil(y, m as u32, d as u32))
+    let days = days_from_civil(y, m as u32, d as u32);
+    // the 31st of April comes out in May
+    (d <= 28 || civil_from_days(days).2 == d as u32).then_some(days)
 }
 
 /// "YYYY-MM-DD[ T]HH:MM[:SS[.fff]]" (or a bare date) -> ms since epoch, UTC.
@@ -134,6 +136,9 @@ mod tests {
         assert_eq!(parse_date("2020-01-15"), Some(18276));
         assert_eq!(parse_date("2020-13-01"), None);
         assert_eq!(parse_date("2020-1-15"), None);
+        assert_eq!(parse_date("2021-02-29"), None);
+        assert_eq!(parse_date("2020-04-31"), None);
+        assert!(parse_date("2020-02-29").is_some());
         assert_eq!(parse_timestamp("2020-01-15 10:30"), Some(18276 * MS_PER_DAY + 37_800_000));
         assert_eq!(parse_timestamp("2020-01-15T10:30:05"), Some(18276 * MS_PER_DAY + 37_805_000));
         assert_eq!(

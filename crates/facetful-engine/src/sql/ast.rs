@@ -17,6 +17,7 @@ pub enum Expr {
     /// `*` in `count(*)` / `select *`
     Star(Span),
     Null(Span),
+    Bool(bool, Span),
     /// `(a, b)`: a row value — valid only as the left side of IN, or as an
     /// element of an IN list (where it desugars at parse time)
     Row(Vec<Expr>, Span),
@@ -43,6 +44,8 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    /// `//`: whole-number division; the binder turns it into an Int `Div`
+    IntDiv,
     Mod,
     Eq,
     Ne,
@@ -63,6 +66,7 @@ impl Expr {
             | Expr::Column(_, s)
             | Expr::Star(s)
             | Expr::Null(s)
+            | Expr::Bool(_, s)
             | Expr::Row(_, s)
             | Expr::Set(_, s) => *s,
             Expr::Call { span, .. }
@@ -82,6 +86,8 @@ impl Expr {
 pub struct SelectItem {
     pub expr: Expr,
     pub alias: Option<String>,
+    /// `* exclude (a, b)`: names the star leaves out
+    pub exclude: Vec<(String, Span)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,9 +100,9 @@ pub enum SortDir {
 pub struct OrderItem {
     pub expr: Expr,
     pub dir: SortDir,
-    /// NULLS FIRST under DESC, NULLS LAST under ASC: the binder sorts on
-    /// whether the value is NULL first (NULLs are otherwise the smallest)
-    pub nulls_flipped: bool,
+    /// NULLS FIRST: the binder sorts on whether the value is NULL first
+    /// (NULLs are otherwise last, ascending and descending, as in DuckDB)
+    pub nulls_first: bool,
 }
 
 /// `WITH name AS (query)`: a named derived table, materialized once and
@@ -154,6 +160,8 @@ pub struct Query {
     pub span: Span,
     pub filter: Option<Expr>,
     pub group_by: Vec<Expr>,
+    /// a condition on the groups: aggregates and GROUP BY expressions
+    pub having: Option<Expr>,
     pub order_by: Vec<OrderItem>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
@@ -163,4 +171,10 @@ pub struct Query {
     /// no FROM (`select 1`): no columns in scope, and one row — the
     /// table's first, read for nothing but its existence
     pub no_from: bool,
+}
+
+impl BinOp {
+    pub fn is_cmp(self) -> bool {
+        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+    }
 }

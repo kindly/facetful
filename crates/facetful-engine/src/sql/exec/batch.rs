@@ -95,7 +95,7 @@ pub(in crate::sql) fn try_family<S: ReadAt>(table: &mut Table<S>, qs: &[BoundQue
 }
 
 fn classify<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery, allow_totals: bool) -> Option<Shape> {
-    if !q.is_aggregate || q.group_by.len() > 1 {
+    if !q.is_aggregate || q.group_by.len() > 1 || q.having.is_some() {
         return None;
     }
     // an unfiltered totals query shares nothing with the family and the
@@ -232,7 +232,7 @@ impl Acc {
                 .iter()
                 .map(|i| match i {
                     Item::SumFloat(_) => vec![0f64; lanes],
-                    Item::MinFloat(_) => vec![f64::INFINITY; lanes],
+                    Item::MinFloat(_) => vec![f64::NAN; lanes], // which min() drops for any number
                     Item::MaxFloat(_) => vec![f64::NEG_INFINITY; lanes],
                     _ => Vec::new(),
                 })
@@ -453,7 +453,11 @@ pub(super) fn execute_family<S: ReadAt>(
                         let Lane::I64(vals, v) = lane_for(*c) else { unreachable!() };
                         let (out, nn) = (&mut acc.ints[si], &mut acc.contrib[si]);
                         match it {
-                            Item::SumInt(_) => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] += vals[row]; nn[l] += 1 }),
+                            Item::SumInt(_) => {
+                                let mut over = false;
+                                sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); super::agg::add(&mut out[l], vals[row], &mut over); nn[l] += 1 });
+                                if over { crate::udf::raise(super::agg::SUM_OVERFLOW.into()); }
+                            }
                             Item::MinInt(_) => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].min(vals[row]); nn[l] += 1 }),
                             _ => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].max(vals[row]); nn[l] += 1 }),
                         }
@@ -464,7 +468,7 @@ pub(super) fn execute_family<S: ReadAt>(
                         match it {
                             Item::SumFloat(_) => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] += vals[row]; nn[l] += 1 }),
                             Item::MinFloat(_) => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].min(vals[row]); nn[l] += 1 }),
-                            _ => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); out[l] = out[l].max(vals[row]); nn[l] += 1 }),
+                            _ => sel.visit(|row: usize| if v[row / 8] >> (row % 8) & 1 != 0 { let l = lane_of(row); let x = vals[row]; out[l] = if x.is_nan() || x > out[l] { x } else { out[l] }; nn[l] += 1 }),
                         }
                     }
                 }

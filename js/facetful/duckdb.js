@@ -1,0 +1,152 @@
+// The tier above facetful: DuckDB in a worker of its own, for SQL facetful
+// passes on. index.js imports this file the first time a page needs it.
+//
+// facetful's tables stay the one source. For each query DuckDB plans it over
+// empty tables of the same shapes and says which columns it reads; those not
+// there yet are copied from facetful's worker, and the SQL runs as written.
+
+export class DuckDBTier {
+  /** `options`: a function returning the worker, its URL, or
+   *  { worker: either, wasmUrl, confirm }. `confirm({ sql, reason, started })`
+   *  may resolve to false to leave a query refused (3 MB is much on a phone). */
+  constructor(db, options) {
+    const o = typeof options === "object" && !(options instanceof URL) ? options : { worker: options };
+    this._db = db;
+    this._make = o.worker === true || o.worker === undefined ? () => new Worker(new URL("../facetful-duckdb/worker.js", import.meta.url), { type: "module" })
+      : typeof o.worker === "function" ? o.worker
+      : () => new Worker(o.worker, { type: "module" });
+    this._wasmUrl = o.wasmUrl && String(new URL(o.wasmUrl, globalThis.location?.href));
+    this._confirm = o.confirm;
+    this._pending = new Map();
+    this._nextId = 1;
+    this._copies = new Map(); // table name -> { version, columns: Set }
+    this._files = new Map(); // .duckdb files: name -> [{ schema, name, columns }]
+    this._queue = Promise.resolve();
+    this.started = false;
+  }
+
+  /** Load DuckDB now rather than on the first query that needs it. */
+  start() {
+    this._starting ??= new Promise((resolve, reject) => {
+      this._worker = this._make();
+      this._worker.onmessage = ({ data: { id, ...msg } }) => {
+        const p = this._pending.get(id);
+        this._pending.delete(id);
+        if (msg.error) p?.reject(Object.assign(new Error(msg.error), { isQueryError: msg.isQueryError }));
+        else p?.resolve(msg);
+      };
+      this._worker.onerror = (e) => {
+        const err = new Error(`the DuckDB worker failed: ${e.message ?? "it did not load"}`);
+        for (const p of this._pending.values()) p.reject(err);
+        this._pending.clear();
+        reject(err);
+      };
+      this._send({ cmd: "init", wasmUrl: this._wasmUrl }).then(({ startMs }) => {
+        this.started = true;
+        this.startMs = startMs;
+        resolve();
+      }, reject);
+    }).catch((e) => {
+      this._starting = null; // a later query can try again
+      this._worker?.terminate();
+      throw e;
+    });
+    return this._starting;
+  }
+
+  _send(msg, transfer = []) {
+    const id = this._nextId++;
+    return new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      this._worker.postMessage({ id, ...msg }, transfer);
+    });
+  }
+
+  // Copy, then read what was copied: one query at a time.
+  _next(f) {
+    const p = this._queue.then(f);
+    this._queue = p.catch(() => {});
+    return p;
+  }
+
+  /** Run `sql` (its parameters bound). `refusal`: facetful's error, when it
+   *  is why the query is here. Resolves to a result as facetful's worker
+   *  gives one, with `engine`, `reason` and `copied`. */
+  run(sql, { table, refusal } = {}) {
+    return this._next(async () => {
+      const t0 = performance.now();
+      const reason = refusal && refusal.message.split("\n")[0].replace(/^error: /, "");
+      if (this._confirm && !this.started && !(await this._confirm({ sql, reason, started: this.started }))) throw refusal ?? new Error("DuckDB was declined");
+      await this.start();
+      try {
+        const copied = await this._copy(sql, table);
+        const { result } = await this._send({ cmd: "query", sql });
+        const elapsedMs = performance.now() - t0;
+        return { ...result, stats: null, elapsedMs, engine: "duckdb", ...(reason && { reason }), ...(copied && { copied }) };
+      } catch (e) {
+        // the dialect is DuckDB's, so its message is the one to act on
+        if (e.isQueryError && reason) e.message += `\n(facetful: ${reason})`;
+        throw e;
+      }
+    });
+  }
+
+  async _copy(sql, table) {
+    const { tables: names } = await this._send({ cmd: "tables", sql });
+    if (!names.length) return null;
+    const { schemas } = await this._db._call({ cmd: "schemas", names, table });
+    if (!schemas.length) return null;
+    const { read } = await this._send({ cmd: "columns", sql, schemas });
+    const copied = {};
+    for (const s of schemas) {
+      const held = this._copies.get(s.name);
+      // the same table: with more columns (attach), or as it was
+      const have = held?.handle === s.handle ? held.columns : new Set();
+      const want = new Set([...have, ...(read[s.name] ?? [])]);
+      // only its rows are counted: the smallest column stands for them
+      if (!want.size) want.add(s.columns.reduce((a, b) => (b.bytes < a.bytes ? b : a)).name);
+      if (want.size === have.size && held.version === s.version) continue;
+      // in the table's own order, for a star
+      const columns = s.columns.map((c) => c.name).filter((n) => want.has(n));
+      const { result } = await this._db._call({ cmd: "exportColumns", handle: s.handle, columns });
+      const buffers = result.columns.flatMap((c) => [c.validity, c.values, c.offsets, c.bytes, c.codes, c.dict?.offsets, c.dict?.bytes].filter(Boolean).map((v) => v.buffer));
+      await this._send({ cmd: "createTable", name: s.name, rows: result.rowCount, columns: result.columns, schema: s.columns }, buffers);
+      this._copies.set(s.name, { handle: s.handle, version: s.version, columns: want });
+      copied[s.name] = columns.filter((c) => !have.has(c));
+    }
+    return Object.keys(copied).length ? copied : null;
+  }
+
+  openFile(name, buffer) {
+    return this._next(async () => {
+      await this.start();
+      const { tables } = await this._send({ cmd: "openFile", name, buffer }, [buffer]);
+      this._files.set(name, tables);
+      await this._names();
+      return { name, tables };
+    });
+  }
+
+  closeFile(name) {
+    return this._next(async () => {
+      await this._send({ cmd: "closeFile", name });
+      this._files.delete(name);
+      await this._names();
+    });
+  }
+
+  // facetful must not take a name in a file for its own queried table
+  _names() {
+    return this._db._call({ cmd: "onlyDuckDB", names: [...this._files.values()].flat().map((t) => t.name) });
+  }
+
+  /** What is there: the engine, the columns copied so far, its memory. */
+  async status() {
+    const copies = Object.fromEntries([...this._copies].map(([t, c]) => [t, [...c.columns]]));
+    return { started: this.started, startMs: this.startMs, copies, files: [...this._files.keys()], wasmBytes: this.started ? (await this._send({ cmd: "memory" })).wasmBytes : 0 };
+  }
+
+  close() {
+    this._worker?.terminate();
+  }
+}

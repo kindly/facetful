@@ -28,6 +28,7 @@ fn shape(e: &Expr) -> String {
             format!("in_subquery(({}) from {})", a.join(","), query.from)
         }
         Expr::Set(set, _) => format!("{set:?}"),
+        Expr::Bool(b, _) => b.to_string(),
     }
 }
 
@@ -61,9 +62,9 @@ fn idioms_desugar_to_function_calls() {
     same("name not like 'x%'", "not like(name, 'x%')");
     same("capacity is null", "isnull(capacity)");
     same("capacity is not null", "not isnull(capacity)");
-    same("a || b || c", "concat(concat(a, b), c)");
-    same("cast(x as int)", "int(x)");
-    same("cast(x as varchar)", "text(x)");
+    assert_eq!(shape(&parse_expr("a || b || c").unwrap()), "||(||(a,b),c)");
+    assert_eq!(shape(&parse_expr("cast(x as int)").unwrap()), "cast(x,'integer')");
+    same("cast(x as varchar)", "x::text");
     same(
         "case when x = 1 then 'one' when x = 2 then 'two' else 'many' end",
         "case(x = 1, 'one', x = 2, 'two', 'many')",
@@ -158,7 +159,7 @@ fn error_missing_from() {
 #[test]
 fn error_is_without_null() {
     let m = err("select * from t where x is 5");
-    assert!(m.contains("only 'is null' / 'is not null'"), "{m}");
+    assert!(m.contains("is [not] distinct from"), "{m}");
 }
 
 #[test]
@@ -187,4 +188,27 @@ fn exponent_number_literals() {
     // a bare `e` after digits is not an exponent — it stays a separate token
     let q = parse_query("select 1 e from t").unwrap();
     assert_eq!(q.select[0].alias.as_deref(), Some("e"));
+}
+
+#[test]
+fn duckdb_spellings() {
+    same("a::int", "cast(a as integer)");
+    same("a::varchar::double", "cast(cast(a as text) as double)");
+    same("extract(year from d)", "date_part('year', d)");
+    same("a == 1", "a = 1");
+    same("a in (1, 2,)", "a in (1, 2)");
+    same("sum(a) filter (where b > 1)", "sum(case when b > 1 then a end)");
+    same("a /* a comment /* in a comment */ */ + 1", "a + 1");
+    let whole = |sql: &str| parse_query(sql).unwrap_or_else(|d| panic!("{}", d.render(sql)));
+    // trailing commas, FROM first, no select list, GROUP BY ALL, HAVING
+    assert_eq!(whole("select a, b, from t").select.len(), 2);
+    assert_eq!(whole("select a, count(*), from t group by a,").group_by.len(), 1);
+    assert_eq!(whole("from t").select.len(), 1);
+    assert_eq!(whole("from t select a, b where a > 1").select.len(), 2);
+    assert!(whole("select a, count(*) as n from t group by all having n > 1").having.is_some());
+    assert_eq!(whole("select * exclude (a, b,) from t").select[0].exclude.len(), 2);
+    // a join kind it does not have is never taken for an alias
+    for sql in ["select 1 from t anti join d on t.a = d.a", "select 1 from t full join d on t.a = d.a", "select a from t union select 1 from t"] {
+        assert!(err(sql).contains("DuckDB may run this"), "{sql}");
+    }
 }

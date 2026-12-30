@@ -104,7 +104,7 @@ pub fn has_aggregate(b: &Bound) -> bool {
     !aggs.is_empty()
 }
 
-/// The lane key `rowid` reads: the row's position in the table, from 1,
+/// The lane key `rowid` reads: the row's position in the table, from 0,
 /// computed as the group loads (no column has an index this high).
 pub(super) const ROWID_LANE: usize = usize::MAX;
 
@@ -349,7 +349,7 @@ fn load_columns<S: ReadAt>(
         if c == ROWID_LANE {
             let start: usize = (0..g).map(|i| table.group_rows(i)).sum();
             let n = table.group_rows(g).min(cap) as i64;
-            let ids: Vec<i64> = (0..n).map(|i| start as i64 + i + 1).collect();
+            let ids: Vec<i64> = (0..n).map(|i| start as i64 + i).collect();
             cols.insert(c, (GroupCol::I64(Rc::new(ids)), None));
             continue;
         }
@@ -457,7 +457,7 @@ impl<'q> Shared<'q> {
             .filter(|(_, d)| d.is_none())
             .map(|((e, _), _)| e)
             .collect();
-        let grp: Vec<&Bound> = q.group_by.iter().collect();
+        let grp: Vec<&Bound> = q.group_by.iter().chain(&q.having).collect();
         let proj_needed = cols_of(&[sel.as_slice(), grp.as_slice(), ord.as_slice()].concat());
         let ord_needed = cols_of(&ord);
         let topk_ord_needed = cols_of(&ord_non_text);
@@ -695,8 +695,11 @@ fn execute_general<S: ReadAt>(table: &mut Table<S>, q: &BoundQuery) -> Result<Qu
         sh.load(table, g, &mut cols, which, cap)?;
         // the context's rows are this group's from its first: search()
         // and search_rank() read the index's row lists for them
-        let ctx = GroupCtx { cols, rows: eval_rows, search: sh.search.in_group(g, keep.as_deref()) };
-        let flow = strategy.scan_group(table, &sh, g, &ctx, keep.as_deref())?;
+        let keep = keep.map(Rc::new);
+        let kept = keep.as_deref().map(|k| k.as_slice());
+        let raise = keep.clone().map_or(Raise::All, Raise::Kept);
+        let ctx = GroupCtx { cols, rows: eval_rows, search: sh.search.in_group(g, kept), raise };
+        let flow = strategy.scan_group(table, &sh, g, &ctx, kept)?;
         if let Flow::Stop = flow {
             break;
         }

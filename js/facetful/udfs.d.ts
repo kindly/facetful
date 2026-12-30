@@ -8,7 +8,8 @@ export interface ReadyMadeUdf {
 
 /**
  * The ready-made functions Facetful.open() registers by default: regexp,
- * json_extract, json_type, to_tz, date_trunc, date_add, weekday, quarter, country_name,
+ * regexp_matches, regexp_extract, regexp_replace, json_extract_string,
+ * json_type, to_tz, date_add, country_name,
  * format_number, unaccent, url_host, geo_distance.
  */
 export const udfs: ReadyMadeUdf[];

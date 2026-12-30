@@ -54,7 +54,7 @@ impl KeySet {
     /// Text; `ty` the members' type (Null when both are empty).
     #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(ty: Ty, mut nums: Vec<f64>, mut texts: Vec<Vec<u8>>, has_null: bool) -> KeySet {
-        let mut bits: Vec<u64> = nums.iter().map(|x| x.to_bits()).collect();
+        let mut bits: Vec<u64> = nums.iter().map(|x| (x + 0.0).to_bits()).collect(); // -0.0 is 0.0
         crate::format::sort::sort(&mut bits);
         bits.dedup();
         crate::format::sort::sort(&mut texts);
@@ -78,7 +78,7 @@ impl KeySet {
             None => Some((x, x)),
             Some((lo, hi)) => Some((lo.min(x), hi.max(x))),
         });
-        let exact = |x: f64| x.fract() == 0.0 && x.abs() < 9e15 && x.to_bits() != (-0.0f64).to_bits();
+        let exact = |x: f64| x.fract() == 0.0 && x.abs() < 9e15;
         let dense = match range {
             Some((lo, hi)) if nums.iter().all(|&x| exact(x)) => {
                 let (lo, hi) = (lo as i64, hi as i64);
@@ -150,9 +150,9 @@ impl KeySet {
     #[cfg_attr(feature = "small", optimize(size))]
     pub fn contains_f64(&self, x: f64) -> bool {
         match &self.dense {
-            // the dense members are exact integers other than -0.0
-            Some(_) => x.fract() == 0.0 && x.abs() < 9e15 && x.to_bits() != (-0.0f64).to_bits() && self.contains_i64(x as i64),
-            None => self.nums.contains(&x.to_bits()),
+            // the dense members are exact integers
+            Some(_) => x.fract() == 0.0 && x.abs() < 9e15 && self.contains_i64(x as i64),
+            None => self.nums.contains(&(x + 0.0).to_bits()),
         }
     }
     #[inline]

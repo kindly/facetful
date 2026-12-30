@@ -24,7 +24,7 @@ pub fn bind_params(src: &str, values: &[(&str, &str)]) -> Result<String, Diagnos
     for t in &toks {
         if let lexer::Tok::Param(name) = &t.tok {
             let Some((_, lit)) = values.iter().find(|(n, _)| n == name) else {
-                return Err(Diagnostic::new(format!("no value for the parameter '{}'", &src[t.span.start..t.span.end]), t.span));
+                return Err(Diagnostic::new(format!("no value for the parameter '{}'", &src[t.span.start..t.span.end]), t.span).users());
             };
             // one literal and nothing else: a value never becomes SQL
             let lit_toks = lexer::lex(lit).map(|v| v.into_iter().map(|t| t.tok).collect::<Vec<_>>());
@@ -201,17 +201,13 @@ pub fn run_batch_with<S: ReadAt>(
     crate::udf::take_error();
     match exec::execute_batch(table, &refs) {
         Ok(results) => {
-            let udf_err = crate::udf::take_error();
-            for ((i, _, sp), r) in bound.iter().zip(results) {
-                if let Some(r) = r {
-                    out[*i] = Some(match &udf_err {
-                        Some(e) => Err(Diagnostic::new(format!("user-defined function failed: {e}"), *sp)),
-                        None => Ok(r),
-                    });
-                }
-            }
-            if udf_err.is_some() {
+            // one of them failed mid-scan: each runs alone, and that one says so
+            if crate::udf::take_error().is_some() {
                 table.masks().clear();
+            } else {
+                for ((i, ..), r) in bound.iter().zip(results) {
+                    out[*i] = r.map(Ok);
+                }
             }
         }
         Err(e) => {
@@ -276,7 +272,7 @@ pub fn execute_sql_with<S: ReadAt>(
     cat: &mut dyn Catalog<S>,
 ) -> Result<(binder::BoundQuery, exec::QueryResult), Diagnostic> {
     let q = parse_query(src)?;
-    exec_query(table, &q, src, &[], cat)
+    exec_query(table, &q, src, &[], cat).map_err(|d| other_reading(d, &q, false))
 }
 
 /// Names in scope: each CTE and the cache key of its derived table.
@@ -333,7 +329,7 @@ fn exec_query<S: ReadAt>(
         // nothing evaluated with it may stay cached
         if let Some(e) = crate::udf::take_error() {
             t.masks().clear();
-            return Err(Diagnostic::new(format!("user-defined function failed: {e}"), q.span));
+            return Err(raised(e, q.span));
         }
         Ok((bound, r))
     };
@@ -454,12 +450,12 @@ fn prepare_kind<S: ReadAt>(
             let set = exec::RowSet::build(table, &bound, seed.map(|s| s.1)).map_err(exec_err)?;
             if let Some(e) = crate::udf::take_error() {
                 table.masks().clear();
-                return Err(Diagnostic::new(format!("user-defined function failed: {e}"), parsed.span));
+                return Err(raised(e, parsed.span));
             }
             return Ok(PreparedKind::Rows { query, bound, set });
         }
     }
-    let (_, r) = exec_query(table, parsed, src, &[], cat)?;
+    let (_, r) = exec_query(table, parsed, src, &[], cat).map_err(|d| other_reading(d, parsed, false))?;
     Ok(PreparedKind::Kept(r))
 }
 
@@ -521,7 +517,7 @@ impl Prepared {
                 crate::udf::take_error();
                 let r = set.page(table, bound, &which, start, end).map_err(|e| format!("execution error: {e}"))?;
                 match crate::udf::take_error() {
-                    Some(e) => Err(format!("user-defined function failed: {e}")),
+                    Some(e) => Err(e),
                     None => Ok(r),
                 }
             }
@@ -575,7 +571,8 @@ fn resolve_name<S: ReadAt>(name: &str, scope: &Scope, cat: &mut dyn Catalog<S>) 
     if let Some((_, k)) = scope.iter().rev().find(|(n, _)| n == name) {
         return Some(Target::Derived(k.clone()));
     }
-    if cat.is_self(name) {
+    // no FROM at all reads the table's first row
+    if name.is_empty() || cat.is_self(name) {
         return Some(Target::Base);
     }
     if cat.table(name).is_some() {
@@ -588,6 +585,7 @@ fn resolve_name<S: ReadAt>(name: &str, scope: &Scope, cat: &mut dyn Catalog<S>) 
 fn unknown_table(name: &str, span: span::Span) -> Diagnostic {
     Diagnostic::new(format!("unknown table '{name}'"), span)
         .with_hint("FROM and JOIN read CTEs of this query and tables loaded under a name")
+        .users()
 }
 
 #[cfg(feature = "write")]
@@ -630,7 +628,13 @@ fn resolve_joins<S: ReadAt>(
     // top-level `select *` carries everything — `count(*)` does not
     let mut referenced: Vec<String> = Vec::new();
     let star = q.select.iter().any(|s| matches!(s.expr, ast::Expr::Star(_)));
-    for e in q.select.iter().map(|s| &s.expr).chain(q.filter.iter()).chain(q.group_by.iter()).chain(q.order_by.iter().map(|o| &o.expr)) {
+    // USING has one column for the two; ON keeps both, and one is not carried
+    // (`__in…`: an IN or EXISTS, as a join)
+    let using = |j: &ast::Join| j.alias.as_deref().is_some_and(|a| a.starts_with("__in")) || j.on.iter().all(|(a, b)| matches!((a, b), (ast::Expr::Column(a, _), ast::Expr::Column(b, _)) if a == b));
+    if let (true, Some(j)) = (star, q.joins.iter().find(|j| !using(j))) {
+        return Err(Diagnostic::new("'*' over JOIN … ON is not supported", j.span).with_hint("name the columns, or join with USING (key)"));
+    }
+    for e in q.select.iter().map(|s| &s.expr).chain(q.filter.iter()).chain(q.group_by.iter()).chain(q.having.iter()).chain(q.order_by.iter().map(|o| &o.expr)) {
         collect_names(e, &mut referenced);
     }
 
@@ -802,7 +806,7 @@ fn resolve_joins<S: ReadAt>(
     if let Some(f) = &mut rq.filter {
         fix(f)?;
     }
-    for g in &mut rq.group_by {
+    for g in rq.group_by.iter_mut().chain(rq.having.iter_mut()) {
         fix(g)?;
     }
     for o in &mut rq.order_by {
@@ -1124,7 +1128,7 @@ fn expand_in_expr<S: ReadAt>(
                 let (pairs, rest) = correlate(query, outer, span)?;
                 if pairs.is_empty() {
                     // uncorrelated: the subquery is a constant
-                    let (_, mut r) = exec_query(table, query, src, scope, cat)?;
+                    let (_, mut r) = exec_query(table, query, src, scope, cat).map_err(|d| other_reading(d, query, true))?;
                     r.ensure_rows();
                     let any = r.n_rows() > 0;
                     let truth = any != negated;
@@ -1137,7 +1141,7 @@ fn expand_in_expr<S: ReadAt>(
                     return Ok(());
                 }
                 rewritten_inner = (**query).clone();
-                rewritten_inner.select = pairs.iter().map(|(_, i)| ast::SelectItem { expr: i.clone(), alias: None }).collect();
+                rewritten_inner.select = pairs.iter().map(|(_, i)| ast::SelectItem { expr: i.clone(), alias: None, exclude: Vec::new() }).collect();
                 rewritten_inner.filter = rest;
                 *cols = pairs.into_iter().map(|(o, _)| o).collect();
                 &rewritten_inner
@@ -1314,7 +1318,7 @@ fn strip_own_alias(q: &ast::Query) -> Option<ast::Query> {
         collect_names(e, &mut names);
         names.iter().any(|n| split_qualified(n).0 == Some(own))
     }
-    let exprs = || q.select.iter().map(|s| &s.expr).chain(q.filter.iter()).chain(q.group_by.iter()).chain(q.order_by.iter().map(|o| &o.expr));
+    let exprs = || q.select.iter().map(|s| &s.expr).chain(q.filter.iter()).chain(q.group_by.iter()).chain(q.having.iter()).chain(q.order_by.iter().map(|o| &o.expr));
     if !exprs().any(|e| qualified(e, &own)) {
         return None;
     }
@@ -1341,7 +1345,7 @@ fn strip_own_alias(q: &ast::Query) -> Option<ast::Query> {
     for s in &mut rq.select {
         strip(&mut s.expr, &own);
     }
-    rq.filter.iter_mut().chain(rq.group_by.iter_mut()).chain(rq.order_by.iter_mut().map(|o| &mut o.expr)).for_each(|e| strip(e, &own));
+    rq.filter.iter_mut().chain(rq.group_by.iter_mut()).chain(rq.having.iter_mut()).chain(rq.order_by.iter_mut().map(|o| &mut o.expr)).for_each(|e| strip(e, &own));
     Some(rq)
 }
 
@@ -1361,7 +1365,8 @@ fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
     let stripped = strip_own_alias(sub);
     let sub = stripped.as_ref().unwrap_or(sub);
     if !sub.with.is_empty() || !sub.joins.is_empty() || sub.from_subquery.is_some() || !sub.group_by.is_empty()
-        || sub.limit.is_some() || sub.offset.is_some() || !q.joins.is_empty()
+        || sub.having.is_some() || sub.limit.is_some() || sub.offset.is_some() || !q.joins.is_empty()
+        || sub.select.iter().chain(&q.select).any(|s| !s.exclude.is_empty())
     {
         return None;
     }
@@ -1385,7 +1390,7 @@ fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
     let outer_alias = (!q.from.is_empty()).then(|| q.from.clone());
     let own: Vec<&str> = q.select.iter().filter_map(|s| s.alias.as_deref()).collect();
     let mut outer_names = Vec::new();
-    for e in q.select.iter().map(|s| &s.expr).chain(q.filter.iter()).chain(q.group_by.iter()).chain(q.order_by.iter().map(|o| &o.expr)) {
+    for e in q.select.iter().map(|s| &s.expr).chain(q.filter.iter()).chain(q.group_by.iter()).chain(q.having.iter()).chain(q.order_by.iter().map(|o| &o.expr)) {
         collect_names(e, &mut outer_names);
     }
     for n in &outer_names {
@@ -1579,7 +1584,7 @@ fn derive<S: ReadAt>(
     if table.derived_get(&key).is_some() {
         return Ok(key);
     }
-    let (bound, result) = exec_query(table, q, src, scope, cat)?;
+    let (bound, result) = exec_query(table, q, src, scope, cat).map_err(|d| other_reading(d, q, true))?;
     let image = crate::materialize::compile_result(&bound, result, 65_536)?;
     table
         .derived_insert(&key, image)
@@ -1588,3 +1593,29 @@ fn derive<S: ReadAt>(
 }
 
 pub use span::Diagnostic;
+
+/// A failure noted mid-scan (`udf::raise`). DuckDB may still answer: it
+/// carries a sum past 64 bits, reads more spellings of a number, and does not
+/// look at a value the query has no use for.
+#[cold]
+fn raised(e: String, span: span::Span) -> Diagnostic {
+    // a function of the page's own, which DuckDB does not have
+    let pages = e.starts_with(crate::udf::FAILED) && !e.contains('\u{1}');
+    let d = Diagnostic::new(e.replace('\u{1}', ""), span);
+    if pages { d.users() } else { d }
+}
+
+/// A name that is no column of `q`'s table may be more than that to DuckDB:
+/// the row of a table as a struct (`select t from t`), or in a subquery a
+/// column of the query around it.
+#[cold]
+#[cfg_attr(feature = "small", optimize(size))]
+fn other_reading(mut d: Diagnostic, q: &ast::Query, nested: bool) -> Diagnostic {
+    if let Some(n) = d.message.strip_prefix("unknown column '").and_then(|n| n.strip_suffix('\'')) {
+        d.unsupported |= nested
+            || n == q.from
+            || q.from_alias.as_deref() == Some(n)
+            || q.joins.iter().any(|j| j.alias.as_deref() == Some(n) || matches!(&j.source, ast::JoinSource::Table(t) if t == n));
+    }
+    d
+}

@@ -1,0 +1,103 @@
+// The DuckDB binding driven directly (no workers), and the same queries
+// through both engines over one image: node js/facetful-duckdb/node-smoke.mjs
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { instantiate } from "../facetful/core.js";
+import { DuckDB, DuckDBError } from "./worker.js";
+
+const root = new URL("../../", import.meta.url);
+const facetful = await instantiate(readFileSync(new URL("js/facetful/facetful_wasm.wasm", root)));
+const { handle } = facetful.openTable(readFileSync(new URL("spikes/facet-spike/data-200000.facetful", root)));
+let t0 = performance.now();
+const duckdb = await DuckDB.start();
+duckdb.exec("select 1");
+console.log(`DuckDB up in ${(performance.now() - t0).toFixed(0)} ms`);
+
+const dec = new TextDecoder();
+const cell = (c, i) =>
+  !((c.validity[i >> 3] >> (i & 7)) & 1) ? null
+  : c.codes ? dec.decode(c.dict.bytes.subarray(c.dict.offsets[c.codes[i]], c.dict.offsets[c.codes[i] + 1]))
+  : c.kind === "text" ? dec.decode(c.bytes.subarray(c.offsets[i], c.offsets[i + 1]))
+  : c.kind === "bool" ? !!c.values[i] : c.values[i];
+const rows = (r) => Array.from({ length: r.rowCount }, (_, i) => r.columns.map((c) => cell(c, i)));
+
+// which columns a query reads, said by DuckDB's planner
+const columns = facetful.schema(handle);
+const schemas = [{ name: "t", version: "1", columns }];
+const all = columns.map((c) => c.name);
+const reads = (sql) => duckdb.columns(sql, schemas).t;
+for (const [sql, want] of [
+  ["select country, row_number() over (order by capacity) from t", ["capacity", "country"]],
+  ["select count(*) from t", []],
+  ["select * from t", all],
+  ["from t limit 1", all],
+  ["select * exclude (owner) from t", all.filter((c) => c !== "owner")],
+  ["select columns('c.*') from t", all.filter((c) => c.startsWith("c"))],
+  ["select t from t limit 1", all],
+  ["with a as (select * from t) select max(id) from a", ["id"]],
+  ["select x.id from t x where x.fuel = 'a' and exists (from t y where y.id = x.id and y.year > '1')", ["fuel", "id", "year"]],
+  ["select 'country' as owner, \"ID\" from t -- capacity", ["id"]],
+  ["select count(*) from t natural join (select 1 as id)", ["id"]],
+]) assert.deepEqual([...reads(sql)].sort(), [...want].sort(), sql);
+assert.throws(() => reads("select nope from t"), DuckDBError);
+
+t0 = performance.now();
+const copy = facetful.query(handle, `select ${all.map((c) => `"${c}"`).join(", ")} from t`, { dictText: true });
+const t1 = performance.now();
+duckdb.createTable("t", copy.rowCount, copy.columns);
+console.log(`8 columns x 200,000 rows: out ${(t1 - t0).toFixed(0)} ms, in ${(performance.now() - t1).toFixed(0)} ms`);
+
+// the copy is the table: every cell, in order, and rowid too
+assert.deepEqual(rows(duckdb.query("select rowid, * from t")), rows(facetful.query(handle, "select rowid, * from t")));
+
+let n = 0;
+for (const sql of [
+  "select country, count(*) as n, sum(capacity) as mw from t group by country order by n desc, country limit 10",
+  "select fuel, status, avg(capacity) as a, median(capacity) as m, from t group by all having a > 1 order by all",
+  "select id, capacity from t order by capacity desc nulls first, id limit 9",
+  "select capacity > 100 as big, count(*) filter (where fuel ilike '%_1') as n from t group by all order by all",
+  "select substr(owner, -3) as o, count(distinct country) as c from t group by o order by c desc, o limit 20",
+  "select owner, capacity / 0, id // 7, id % 7, round(capacity, -1) from t where id < 40 order by id",
+]) {
+  assert.deepEqual(rows(duckdb.query(sql)), rows(facetful.query(handle, sql)), sql);
+  n++;
+}
+console.log(`${n} queries, the same in both`);
+
+// what DuckDB has and facetful does not, and how its types leave
+const r = duckdb.query(`select 1::hugeint as h, 1.5::decimal(9, 2) as d, [1, 2] as l, {'a': 1} as s, interval 1 day as i, time '10:00' as t,
+  timestamp '1969-12-31 23:59:59.9995' as ts, timestamptz '2020-01-01 00:00:00+00' as tz, date '2020-01-01' as dd, true as b, null as n, sum(9007199254740993) as big, 'a'::enum('a') as e`);
+assert.deepEqual(rows(r)[0], [1, 1.5, "[1, 2]", "{'a': 1}", "1 day", "10:00:00", -1, 1577836800000, 18262, true, null, 9007199254740992, "a"]);
+assert.deepEqual(r.columns.filter((c) => c.inexact).map((c) => c.name), ["big"]);
+assert.equal(duckdb.query("select 1 where false").rowCount, 0);
+assert.equal(duckdb.query("select * from (values ('a', 1), ('b', 2)) v(k, n) union all select 'c', 3").rowCount, 3);
+assert.equal(duckdb.query("pivot t on fuel using count(*) group by status").rowCount, duckdb.query("select count(distinct status) from t").columns[0].values[0]);
+
+// only queries: the copy stays what facetful holds
+for (const sql of ["delete from t", "drop table t", "create table x as select 1", "update t set id = 0", "select 1; select 2", "attach 'x' as y", "copy t to '/x.csv'", "set threads = 1"]) {
+  assert.throws(() => duckdb.query(sql), DuckDBError, sql);
+}
+assert.equal(duckdb.query("select count(*) from t").columns[0].values[0], 200000);
+
+// a copy of some columns: every name binds, and one that is not there is
+// never NULL
+duckdb.createTable("part", copy.rowCount, copy.columns.filter((c) => c.name === "id"), columns);
+assert.equal(duckdb.query("select max(id) from (select id, owner, capacity from part)").columns[0].values[0], 199999);
+assert.equal(duckdb.query("with a as (from part) select count(*) from a").columns[0].values[0], 200000);
+assert.equal(duckdb.query("select max(rowid) from part").columns[0].values[0], 199999);
+for (const sql of ["select owner from part limit 1", "select count(capacity) from part", "from part limit 1", "select part from part limit 1", "select id from part where fuel is null"]) {
+  assert.throws(() => duckdb.query(sql), /not copied/, sql);
+}
+
+// empty tables, empty dictionaries, NULL in every kind
+const none = { validity: new Uint8Array([0]) };
+duckdb.createTable("e", 0, [{ name: "a", kind: "text", validity: new Uint8Array(0), codes: new Uint16Array(0), dict: { offsets: new Uint32Array([0]), bytes: new Uint8Array(0) } }]);
+assert.equal(duckdb.query("from e").rowCount, 0);
+duckdb.createTable('we"ird', 2, [
+  { name: 'a "b"', kind: "text", ...none, codes: new Uint16Array(2), dict: { offsets: new Uint32Array([0]), bytes: new Uint8Array(0) } },
+  { name: "f", kind: "float", ...none, values: new Float64Array(2) },
+  { name: "d", kind: "date", ...none, values: new Float64Array(2) },
+  { name: "b", kind: "bool", validity: new Uint8Array([2]), values: new Uint8Array([0, 1]) },
+]);
+assert.deepEqual(rows(duckdb.query('select * from "we""ird"')), [[null, null, null, null], [null, null, null, true]]);
+console.log("DuckDB binding: OK");

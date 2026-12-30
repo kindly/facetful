@@ -46,7 +46,7 @@ const D_KIND = 0, D_LEN = 1, D_FLAGS = 2, D_DATA = 3, D_AUX = 4, D_VALID = 5, D_
 /** One parameter value as the SQL literal written in its place. */
 function sqlLiteral(name, v) {
   if (v === null || v === undefined) return "null";
-  if (typeof v === "boolean") return v ? "1" : "0";
+  if (typeof v === "boolean") return String(v);
   if (typeof v === "bigint") return v < 0n ? `(${v})` : String(v);
   if (typeof v === "number") {
     if (!Number.isFinite(v)) throw new Error(`params: '${name}' is ${v}, which SQL has no literal for`);
@@ -176,7 +176,8 @@ export class Engine {
       }
       return 0;
     } catch (e) {
-      const msg = this.enc.encode(`${entry ? entry.name : "udf"}(): ${e && e.message ? e.message : e}`);
+      // \u0001: the query is past the function, not wrong (sql/mod.rs `raised`)
+      const msg = this.enc.encode(`${e?.unsupported ? "\u0001" : ""}${entry ? entry.name : "udf"}(): ${e && e.message ? e.message : e}`);
       const p = u32(this.w.alloc(msg.byteLength));
       new Uint8Array(this.mem(), p, msg.byteLength).set(msg);
       new Uint32Array(this.mem(), outPtr, D_WORDS)[D_ERR] = p;
@@ -467,6 +468,12 @@ export class Engine {
     } finally {
       this.w.dealloc(p, n);
     }
+  }
+
+  /** The table's columns, { name, kind, bytes }, with the kinds results have. */
+  schema(tableHandle) {
+    const kind = (k) => (k.startsWith("utf8") ? "text" : k.replace(/\d+$/, ""));
+    return this.describe(tableHandle).columns.map((c) => ({ name: c.name, kind: kind(c.kind), bytes: c.bytes }));
   }
 
   cacheStats(tableHandle) {
@@ -777,7 +784,8 @@ export class Engine {
       try {
         out.push(this._readOutcome(handles[i]));
       } catch (e) {
-        if (!failed) failed = new QueryError(`statement ${i}: ${e.message}`);
+        failed = new QueryError(`statement ${i}: ${e.message}`);
+        failed.unsupported = !!e.unsupported;
         for (let j = i + 1; j < n; j++) this.w.outcome_free(handles[j]); // free the rest, then fail
         break;
       }
@@ -847,7 +855,7 @@ export class Engine {
   /** A string's UTF-8 bytes in wasm memory: [pointer, length] (dealloc after). */
   /** `sql` with its parameters replaced by `params` as SQL literals:
    *  an object for named ones (`:name`, `@name`, `$name`), an array for
-   *  `?` / `?NNN` (from 1). Values: string, number, bigint, boolean (1/0),
+   *  `?` / `?NNN` (from 1). Values: string, number, bigint, boolean,
    *  null, Date (ISO text). Unchanged when `params` is null. */
   bind(sql, params) {
     if (params == null) return sql;
@@ -937,7 +945,17 @@ export class Engine {
   }
 }
 
-export class QueryError extends Error {}
+const UNSUPPORTED = "note: DuckDB may run this\n"; // sql/span.rs
+
+/** What the engine says of a query it did not run. `unsupported`: the SQL is
+ *  past facetful, not wrong as far as it can tell, and DuckDB may run it. */
+export class QueryError extends Error {
+  constructor(message) {
+    const unsupported = message.endsWith(UNSUPPORTED);
+    super(unsupported ? message.slice(0, -UNSUPPORTED.length) : message);
+    this.unsupported = unsupported;
+  }
+}
 
 /** Transferable list for a query payload (zero-copy postMessage). */
 export function transferables(result) {

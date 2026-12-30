@@ -194,10 +194,10 @@ pub(super) fn conjuncts_of<S: ReadAt>(table: &Table<S>, filter: Option<&Bound>) 
             collect_columns(&expr, &mut cols);
             crate::sort_small(&mut cols);
             cols.dedup();
-            // contains-LIKE over a plain text column: narrowable through a
+            // contains-ILIKE over a plain text column: narrowable through a
             // cached superset (dict columns are already ~free per row)
             let like = match &expr {
-                Bound::Call { func, args, .. } if func.name == "like" => match (&args[0], &args[1]) {
+                Bound::Call { func, args, .. } if func.name == "ilike" => match (&args[0], &args[1]) {
                     (Bound::Column { index, .. }, Bound::Str(p))
                         if !table.catalog().schema.columns[*index].is_dict() =>
                     {
@@ -211,7 +211,7 @@ pub(super) fn conjuncts_of<S: ReadAt>(table: &Table<S>, filter: Option<&Bound>) 
                 },
                 _ => None,
             };
-            // LIKE is case-insensitive, so `%Coal%` and `%coal%` are one
+            // ILIKE is case-insensitive, so `%Coal%` and `%coal%` are one
             // mask: key those on the folded needle rather than the literal
             let key = match &like {
                 Some(lk) => format!("like:{}:{}", lk.col, lk.needle),
@@ -663,7 +663,7 @@ fn evaluate_pending<S: ReadAt>(
         full_cols.dedup();
         load_columns(table, g, dicts, cols, &full_cols, usize::MAX)?;
         for c in full {
-            let fctx = GroupCtx { cols: core::mem::take(cols), rows, search: search.in_group(g, None) };
+            let fctx = GroupCtx { cols: core::mem::take(cols), rows, search: search.in_group(g, None), raise: Raise::No };
             let v = eval_vec(&c.expr, &fctx);
             *cols = fctx.cols;
             let m: Vec<u8> = match v.data {

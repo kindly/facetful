@@ -1,5 +1,4 @@
-//! SQLite compatibility for SQL written for SQLite: parameters,
-//! affinity at comparisons, rowid, LIKE … ESCAPE, GLOB, typeof, NULLS
+//! The dialect, which is DuckDB's: parameters, literals beside other types, rowid, LIKE … ESCAPE, GLOB, typeof, NULLS
 //! FIRST/LAST, dates written as text and 'now', and the flattening of a
 //! filtering FROM subquery into the outer query.
 
@@ -104,11 +103,11 @@ fn parameters_become_literals() {
 }
 
 #[test]
-fn rowid_is_the_position_from_one() {
-    assert_eq!(col("select rowid from t where region = 'asia'"), ["4", "9"]);
-    assert_eq!(col("select rowid from t where rowid > 5 order by rowid desc limit 2"), ["10", "9"]);
-    assert_eq!(col("select rowid, year from t where rowid = 6"), ["6,2000"]);
-    assert_eq!(col("select _rowid_ from t where oid between 5 and 6"), ["5", "6"]);
+fn rowid_is_the_position() {
+    assert_eq!(col("select rowid from t where region = 'asia'"), ["3", "8"]);
+    assert_eq!(col("select rowid from t where rowid > 5 order by rowid desc limit 2"), ["9", "8"]);
+    assert_eq!(col("select rowid, year from t where rowid = 5"), ["5,2000"]);
+    assert_eq!(col("select rowid + 1 from t where rowid between 5 and 6"), ["6", "7"]);
 }
 
 #[test]
@@ -116,19 +115,16 @@ fn literals_take_the_type_they_are_compared_with() {
     assert_eq!(n("year = '2001'"), "2");
     assert_eq!(n("'2001' = year"), "2");
     assert_eq!(n("capacity > '5'"), "5");
-    assert_eq!(n("year in ('2000', 2001, 'x')"), "4");
-    assert_eq!(n("region = 1"), "0");
-    assert_eq!(n("capacity between '3' and 'x'"), "7");
-    // text that is no number sorts after every number; NULL stays NULL
-    assert_eq!(n("capacity = 'x'"), "0");
-    assert_eq!(n("not (capacity = 'x')"), "9");
-    assert_eq!(n("capacity < 'x'"), "9");
-    assert_eq!(n("'x' > capacity"), "9");
-    assert_eq!(n("capacity in ('x', 'y')"), "0");
-    assert_eq!(n("capacity not in ('x')"), "9");
-    assert_eq!(n("year like '200%'"), "10");
-    assert_eq!(n("capacity in ('7', cast('7' as numeric))"), "1");
-    assert_eq!(col("select cast('12.7' as integer), cast('3' as numeric), cast('3.5' as numeric), char(72, 105) from t limit 1"), ["12,3,3.5,Hi"]);
+    assert_eq!(n("year in ('2000', 2001)"), "4");
+    assert_eq!(n("capacity between '3' and '9.5'"), "6");
+    // text that is no number, or a number beside text: DuckDB's to judge
+    for w in ["capacity = 'x'", "'x' > capacity", "year in ('x')", "region = 1", "year like '200%'"] {
+        let sql = format!("select count(*) from t where {w}");
+        assert!(run_query(&mut table(), &sql).is_err_and(|d| d.unsupported), "{w}");
+    }
+    assert_eq!(n("year::text like '200%'"), "10");
+    assert_eq!(n("capacity in ('7', '7'::double)"), "1");
+    assert_eq!(col("select cast('12.7' as integer), cast('3' as double), '3.5'::double, chr(72) from t limit 1"), ["13,3.0,3.5,H"]);
 }
 
 #[test]
@@ -141,15 +137,15 @@ fn like_escape_and_glob() {
     assert_eq!(n("region glob 'e*'"), "5");
     assert_eq!(n("region glob 'E*'"), "0");
     assert_eq!(n("region glob '[ae]*'"), "7");
-    assert_eq!(n("region glob '[^ae]*'"), "3");
+    assert_eq!(n("region glob '[!ae]*'"), "3");
     assert_eq!(n("region not glob '?s*'"), "5");
 }
 
 #[test]
 fn typeof_and_null_order() {
-    assert_eq!(col("select typeof(year), typeof(capacity), typeof(region), typeof(null) from t where rowid = 1"), ["integer,real,text,null"]);
-    assert_eq!(col("select typeof(capacity) from t where capacity is null"), ["null"]);
-    assert_eq!(col("select capacity from t order by capacity limit 1"), ["NULL"]);
+    assert_eq!(col("select typeof(year), typeof(capacity), typeof(region), typeof(null) from t where rowid = 1"), ["BIGINT,DOUBLE,VARCHAR,\"NULL\""]);
+    assert_eq!(col("select typeof(capacity) from t where capacity is null"), ["DOUBLE"]);
+    assert_eq!(col("select capacity from t order by capacity limit 1 offset 9"), ["NULL"]);
     assert_eq!(col("select capacity from t order by capacity nulls last limit 1 offset 9"), ["NULL"]);
     assert_eq!(col("select capacity from t order by capacity asc nulls first limit 1"), ["NULL"]);
     assert_eq!(col("select capacity from t order by capacity desc nulls first limit 1"), ["NULL"]);
@@ -164,7 +160,7 @@ fn typeof_and_null_order() {
 
 #[test]
 fn dates_written_as_text() {
-    let r = q("select date('2021-03-04 10:11:12'), strftime('%Y-%m %H', '2021-03-04T10:11:12+02:00'), date('now') is not null, date('nonsense') from t limit 1");
+    let r = q("select date('2021-03-04 10:11:12'), strftime('%Y-%m %H', '2021-03-04T10:11:12+02:00'), date('now') is not null, try_cast('nonsense' as date) from t limit 1");
     assert_eq!(r[0][1], "2021-03 08");
     assert_eq!(r[0][2], "true");
     assert_eq!(r[0][3], "NULL");
@@ -197,13 +193,11 @@ fn a_subquery_that_is_more_than_a_filter_still_materializes() {
     assert!(!t.derived_keys().is_empty());
 }
 
-/// SQLite's spellings: [bracket] and `backtick` names, "double""quotes",
-/// a trailing `;` and a select without FROM. A "double-quoted" name is always
-/// a name: SQLite's fallback to a string is not here.
+/// Quoted names, a trailing `;` and a select without FROM. A "double-quoted"
+/// name is always a name.
 #[test]
-fn sqlite_spellings() {
-    assert_eq!(n("[region] = 'eu'"), "5");
-    assert_eq!(col("select [region], `year` from [t] where `capacity` > 9;"), ["eu,2004"]);
+fn spellings() {
+    assert_eq!(col("select \"region\", \"year\" from \"t\" where \"capacity\" > 9;"), ["eu,2004"]);
     assert_eq!(col("select count(*) from t;;  "), ["10"]);
     let sql = "select 1; select 2";
     let Err(d) = run_query(&mut table(), sql) else { panic!("two statements ran") };
@@ -217,7 +211,7 @@ fn sqlite_spellings() {
     }
     assert_eq!(n("\"region\" = 'us'"), "3");
     // a misspelt name is an error, however it is quoted
-    for sql in ["select count(*) from t where [regoin] = 'eu'", "select `regoin` from t", "select \"regoin\" from t"] {
+    for sql in ["select count(*) from t where \"regoin\" = 'eu'", "select regoin from t", "select \"regoin\" from t"] {
         let Err(d) = run_query(&mut table(), sql) else { panic!("{sql} ran") };
         assert!(d.render(sql).contains("did you mean 'region'"), "{}", d.render(sql));
     }
@@ -229,7 +223,7 @@ fn sqlite_spellings() {
     assert!(r.rows.is_empty() && t.derived_keys().is_empty());
 }
 
-/// A constant beside aggregates is the same in every group (SQLite allows it).
+/// A constant beside aggregates is the same in every group (DuckDB has it so too).
 #[test]
 fn constants_beside_aggregates() {
     assert_eq!(col("select 'all' as k, count(*), 1 + 1 from t"), ["all,10,2"]);
@@ -241,7 +235,7 @@ fn constants_beside_aggregates() {
 fn select_distinct() {
     assert_eq!(col("select distinct region from t order by region"), ["asia", "eu", "us"]);
     assert_eq!(col("select distinct region, year > 2002 as late from t where region <> 'us' order by region, late"), ["asia,true", "eu,false", "eu,true"]);
-    assert_eq!(col("select distinct typeof(capacity) as ty from t order by ty"), ["null", "real"]);
+    assert_eq!(col("select distinct typeof(capacity) as ty from t order by ty"), ["DOUBLE"]);
     // counting them groups inside a subquery: a derived table (not lite)
     #[cfg(feature = "write")]
     assert_eq!(col("select count(*) from (select distinct region, year from t)"), ["6"]);
@@ -253,7 +247,7 @@ fn select_distinct() {
     assert!(d.render(sql).contains("DISTINCT together with GROUP BY"));
 }
 
-/// A select alias in WHERE is its expression, as in SQLite; a column of the
+/// A select alias in WHERE is its expression, as in DuckDB; a column of the
 /// same name wins.
 #[test]
 fn aliases_in_where() {
@@ -273,7 +267,7 @@ fn aliases_in_where() {
     assert!(d.render(sql).contains("not allowed in WHERE"), "{}", d.render(sql));
 }
 
-/// SQLite matches column names whatever their case, quoted or not, and the
+/// Column names match whatever their case, quoted or not, and the
 /// output takes the table's spelling (`select type` reads column `Type`).
 #[test]
 fn column_names_ignore_case() {
@@ -291,7 +285,7 @@ fn column_names_ignore_case() {
         }).collect::<Vec<_>>().join(",")).collect();
         (r.columns, rows)
     };
-    let (names, rows) = run("select type, TYPE, \"country/AREA\", sum([capacity (mw)]) as mw from t where TYPE = 'coal' group by tYpE, \"COUNTRY/area\" order by MW desc");
+    let (names, rows) = run("select type, TYPE, \"country/AREA\", sum(\"capacity (mw)\") as mw from t where TYPE = 'coal' group by tYpE, \"COUNTRY/area\" order by MW desc");
     assert_eq!(names, ["Type", "Type", "Country/area", "mw"]);
     assert_eq!(rows, ["coal,coal,India,10", "coal,coal,Chile,4"]);
     // two columns that differ only in case: each exact spelling reads its own,
@@ -300,4 +294,42 @@ fn column_names_ignore_case() {
     assert!(run_query(&mut Table::open(img.clone()).unwrap(), "select \"Kind\" from t").is_err());
     // a select alias wins over a column of another case
     assert_eq!(run("select Type as country from t order by country limit 1").1, ["coal"]);
+}
+
+/// What DuckDB adds for people writing SQL by hand.
+#[test]
+fn niceties() {
+    assert_eq!(col("select region, count(*) as n, from t group by all having n > 2 order by all,".trim_end_matches(',')), ["eu,5", "us,3"]);
+    assert_eq!(col("from t select region, year, where year = 2003"), ["asia,2003", "asia,2003"]);
+    assert_eq!(q("from t").len(), 10);
+    assert_eq!(q("select * exclude (capacity), from t limit 1")[0], ["eu", "2000"]);
+    assert_eq!(col("select year + 1 as y, y * 2 as z, z + 1 as w from t limit 1"), ["2001,4002,4003"]);
+    assert_eq!(col("select region, sum(year) filter (where capacity > 8) as s from t group by region order by region"), ["asia,2003", "eu,2004", "us,NULL"]);
+    assert_eq!(col("select count(*) from t where capacity is distinct from 2"), ["9"]);
+}
+
+/// What it cannot do as DuckDB would, it does not do: the message says who may.
+#[test]
+fn refusals() {
+    for sql in [
+        "select region, row_number() over (order by year) from t",
+        "select median(greatest(year, 2.5)) from t",
+        "select 9223372036854775807",
+        "select 0x1F",
+        // DuckDB fails on these too, but not where it need not look
+        "select sqrt(capacity - 5) from t",
+        "select region::int from t",
+        "select year + 'a' from t",
+        "select list(year) from t",
+        "select count(*) from t union all select 1",
+    ] {
+        let Err(d) = run_query(&mut table(), sql) else { panic!("{sql} ran") };
+        assert!(d.unsupported, "{}", d.render(sql));
+        assert!(d.render(sql).ends_with("note: DuckDB may run this\n"), "{}", d.render(sql));
+    }
+    // an error in the query, or in its data, is one in DuckDB too
+    for sql in ["select nope from t", "select * from t where region = 'eu", "select region, year from t group by region"] {
+        let Err(d) = run_query(&mut table(), sql) else { panic!("{sql} ran") };
+        assert!(!d.unsupported, "{}", d.render(sql));
+    }
 }

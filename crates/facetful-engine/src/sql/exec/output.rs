@@ -357,7 +357,7 @@ pub(super) fn dict_ranks(dict: &[VStr]) -> Vec<u32> {
 
 #[inline]
 pub(super) fn encode_f64_bits(x: f64) -> u64 {
-    let b = x.to_bits();
+    let b = (x + 0.0).to_bits(); // -0.0 sorts, and groups, as 0.0
     if b >> 63 == 1 { !b } else { b | (1u64 << 63) }
 }
 
@@ -368,38 +368,49 @@ pub(super) fn encode_i64_bits(x: i64) -> u64 {
 
 #[inline]
 pub(super) fn encode_order_val(v: &Val, ty: Ty, desc: bool) -> (u8, u64) {
-    let (ok, k) = match (v, ty) {
-        (Val::Null, _) => (0u8, 0u64),
-        (Val::Float(f), _) => (1, encode_f64_bits(*f)),
-        (Val::Int(i), Ty::Float) => (1, encode_f64_bits(*i as f64)),
-        (Val::Int(i), _) => (1, encode_i64_bits(*i)),
-        _ => (0, 0),
+    let k = match (v, ty) {
+        (Val::Float(f), _) => encode_f64_bits(*f),
+        (Val::Int(i), Ty::Float) => encode_f64_bits(*i as f64),
+        (Val::Int(i), _) => encode_i64_bits(*i),
+        _ => return (1, 0),
     };
-    if desc { (1 - ok, !k) } else { (ok, k) }
+    (0, if desc { !k } else { k })
 }
 
 /// Order-preserving (validity, bits) key for one numeric or ranked-dict ORDER
-/// BY lane value, so sorting is an integer compare. Validity first so NULLs
-/// sort first ascending (and last after a DESC flip), matching `cmp_sql`.
+/// BY lane value, so sorting is an integer compare. Validity first, so NULLs
+/// sort last whichever the direction (as DuckDB does), matching `cmp_key`.
 pub(super) fn encode_order(vv: &VV, i: usize, ty: Ty, desc: bool, rank: Option<&[u32]>) -> (u8, u64) {
-    let (v, k) = if !vv.is_valid(i) {
-        (0u8, 0u64)
-    } else if let (Some(rk), Data::Codes { codes, dict }) = (rank, &vv.data) {
+    if !vv.is_valid(i) {
+        return (1, 0);
+    }
+    let k = if let (Some(rk), Data::Codes { codes, dict }) = (rank, &vv.data) {
         let c = codes[i] as usize;
-        if c < dict.len() { (1, rk[c] as u64) } else { (0, 0) }
+        if c >= dict.len() {
+            return (1, 0);
+        }
+        rk[c] as u64
     } else if ty == Ty::Float {
-        (1, encode_f64_bits(vv.f64_at(i)))
+        encode_f64_bits(vv.f64_at(i))
     } else {
-        (1, encode_i64_bits(vv.i64_at(i)))
+        encode_i64_bits(vv.i64_at(i))
     };
-    if desc { (1 - v, !k) } else { (v, k) }
+    (0, if desc { !k } else { k })
+}
+
+/// Compare two ORDER BY values: NULLs last whichever the direction.
+pub(super) fn cmp_key(a: &Val, b: &Val, desc: bool) -> core::cmp::Ordering {
+    match (a.is_null(), b.is_null()) {
+        (false, false) if desc => b.cmp_sql(a),
+        (false, false) => a.cmp_sql(b),
+        (x, y) => x.cmp(&y),
+    }
 }
 
 /// Compare two ORDER BY key tuples under the query's directions.
 pub(super) fn cmp_keys(a: &[Val], b: &[Val], order_by: &[(Bound, SortDir)]) -> core::cmp::Ordering {
     for (i, (_, dir)) in order_by.iter().enumerate() {
-        let ord = a[i].cmp_sql(&b[i]);
-        let ord = if *dir == SortDir::Desc { ord.reverse() } else { ord };
+        let ord = cmp_key(&a[i], &b[i], *dir == SortDir::Desc);
         if ord != core::cmp::Ordering::Equal {
             return ord;
         }

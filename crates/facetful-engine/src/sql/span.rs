@@ -20,21 +20,34 @@ impl Span {
     }
 }
 
+/// The last line of an `unsupported` diagnostic; js/facetful/core.js looks for it.
+pub const UNSUPPORTED: &str = "note: DuckDB may run this\n";
+
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
     pub message: String,
     pub span: Span,
     pub hint: Option<String>,
+    /// SQL this engine does not run, which DuckDB may (the page can hand the
+    /// statement on); false when the statement itself is wrong, such as a
+    /// name that is no column
+    pub unsupported: bool,
 }
 
 impl Diagnostic {
     #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(message: impl Into<String>, span: Span) -> Self {
-        Self { message: message.into(), span, hint: None }
+        Self { message: message.into(), span, hint: None, unsupported: true }
     }
     #[cfg_attr(feature = "small", optimize(size))]
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+
+    /// The statement is wrong whatever runs it.
+    pub fn users(mut self) -> Self {
+        self.unsupported = false;
         self
     }
 
@@ -61,6 +74,9 @@ impl Diagnostic {
         ));
         if let Some(h) = &self.hint {
             out.push_str(&format!("hint: {h}\n"));
+        }
+        if self.unsupported {
+            out.push_str(UNSUPPORTED);
         }
         out
     }

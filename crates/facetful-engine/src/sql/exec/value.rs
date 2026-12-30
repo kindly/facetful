@@ -35,9 +35,10 @@ impl Val {
             (Null, _) => Less,
             (_, Null) => Greater,
             (Bool(a), Bool(b)) => a.cmp(b),
+            (Int(a), Int(b)) => a.cmp(b),
             (Text(a), Text(b)) => a.cmp(b),
             (a, b) => match (a.as_f64(), b.as_f64()) {
-                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(x), Some(y)) => (x + 0.0).total_cmp(&(y + 0.0)), // -0.0 is 0.0
                 _ => Equal,
             },
         }
@@ -71,7 +72,7 @@ impl core::hash::Hash for Val {
             }
             Val::Float(f) => {
                 2u8.hash(h);
-                f.to_bits().hash(h);
+                (f + 0.0).to_bits().hash(h);
             }
             Val::Text(s) => (3u8, s).hash(h),
         }

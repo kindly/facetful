@@ -40,3 +40,5 @@ js/facetful/facetful_lite.wasm
 js/facetful/facetful_base.wasm
 js/facetful/facetful_search.wasm
 js/facetful/facetful_general.wasm
+js/facetful-duckdb/duckdb.wasm
+js/facetful-duckdb/duckdb.mjs

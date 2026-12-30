@@ -3,11 +3,11 @@
 use super::*;
 
 pub(super) const TEMPORAL_FNS: &[&str] =
-    &["year", "month", "day", "hour", "minute", "second", "date", "timestamp", "strftime"];
+    &["year", "month", "day", "quarter", "dayofweek", "weekday", "date_trunc", "hour", "minute", "second", "date", "timestamp", "strftime"];
 
 /// The argument whose bound type disambiguates days-vs-ms for a temporal call.
 pub(super) fn temporal_arg_index(name: &str) -> usize {
-    if name == "strftime" { 1 } else { 0 }
+    if matches!(name, "strftime" | "date_trunc") { 1 } else { 0 }
 }
 
 use facetful_format::time;
@@ -40,6 +40,25 @@ pub(super) fn temporal_fn(name: &str, aty: Ty, args: &[Val]) -> Val {
                 _ => d as i64,
             })
         }
+        "quarter" => days_of(x).map_or(Val::Null, |d| Val::Int((time::civil_from_days(d).1 as i64 - 1) / 3 + 1)),
+        // day 0 was a Thursday; 0 = Sunday
+        "dayofweek" | "weekday" => days_of(x).map_or(Val::Null, |d| Val::Int((d + 4).rem_euclid(7))),
+        "date_trunc" => {
+            let (Val::Text(unit), Some(ms)) = (&args[0], ms_of(x)) else { return Val::Null };
+            let days = ms.div_euclid(time::MS_PER_DAY);
+            let (y, m, _) = time::civil_from_days(days);
+            let start = match unit.as_str() {
+                "year" => time::days_from_civil(y, 1, 1),
+                "quarter" => time::days_from_civil(y, (m - 1) / 3 * 3 + 1, 1),
+                "month" => time::days_from_civil(y, m, 1),
+                "week" => days - (days + 3).rem_euclid(7), // Monday
+                "day" => days,
+                "hour" => return Val::Int(ms - ms.rem_euclid(3_600_000)),
+                "minute" => return Val::Int(ms - ms.rem_euclid(60_000)),
+                _ => return Val::Int(ms - ms.rem_euclid(1000)),
+            };
+            Val::Int(start * time::MS_PER_DAY)
+        }
         "hour" | "minute" | "second" => {
             let Some(ms) = ms_of(x) else { return Val::Null };
             let t = ms.rem_euclid(time::MS_PER_DAY) / 1000;
@@ -50,11 +69,11 @@ pub(super) fn temporal_fn(name: &str, aty: Ty, args: &[Val]) -> Val {
             })
         }
         "date" => match x {
-            Val::Text(s) => crate::sql::binder::parse_when(s).map(|ms| Val::Int(ms.div_euclid(time::MS_PER_DAY))).unwrap_or(Val::Null),
+            Val::Text(s) => super::eval::text_when(s).map_or(Val::Null, |ms| Val::Int(ms.div_euclid(time::MS_PER_DAY))),
             _ => days_of(x).map(Val::Int).unwrap_or(Val::Null),
         },
         "timestamp" => match x {
-            Val::Text(s) => crate::sql::binder::parse_when(s).map(Val::Int).unwrap_or(Val::Null),
+            Val::Text(s) => super::eval::text_when(s).map_or(Val::Null, Val::Int),
             _ => ms_of(x).map(Val::Int).unwrap_or(Val::Null),
         },
         "strftime" => {
@@ -77,7 +96,23 @@ pub(super) fn temporal_fn(name: &str, aty: Ty, args: &[Val]) -> Val {
                     Some('H') => out.push_str(&format!("{:02}", t / 3600)),
                     Some('M') => out.push_str(&format!("{:02}", t / 60 % 60)),
                     Some('S') => out.push_str(&format!("{:02}", t % 60)),
-                    Some('s') => out.push_str(&(ms.div_euclid(1000)).to_string()),
+                    Some('y') => out.push_str(&format!("{:02}", y.rem_euclid(100))),
+                    Some('j') => out.push_str(&format!("{:03}", days - time::days_from_civil(y, 1, 1) + 1)),
+                    Some(c @ ('b' | 'B')) => {
+                        const MONTHS: [&str; 12] = [
+                            "January", "February", "March", "April", "May", "June", "July", "August", "September",
+                            "October", "November", "December",
+                        ];
+                        let m = MONTHS[m as usize - 1];
+                        out.push_str(if c == 'b' { &m[..3] } else { m });
+                    }
+                    // casting to text: the milliseconds, when there are any
+                    Some('\u{1}') => {
+                        let f = ms.rem_euclid(1000);
+                        if f != 0 {
+                            out.push_str(format!(".{f:03}").trim_end_matches('0'));
+                        }
+                    }
                     Some('%') => out.push('%'),
                     Some(other) => {
                         out.push('%');
@@ -92,6 +127,23 @@ pub(super) fn temporal_fn(name: &str, aty: Ty, args: &[Val]) -> Val {
     }
 }
 
+/// One character to one character, as DuckDB maps case ("ß" up is "ẞ", and a
+/// ligature stays itself).
+fn upper(c: char) -> char {
+    let mut u = c.to_uppercase();
+    match (u.next(), u.next()) {
+        (Some(x), None) => x,
+        _ if c == 'ß' => 'ẞ',
+        // ᾳ to ᾼ and its kin: Greek with an iota below
+        _ if matches!(c as u32, 0x1f80..=0x1f87 | 0x1f90..=0x1f97 | 0x1fa0..=0x1fa7) => char::from_u32(c as u32 + 8).unwrap_or(c),
+        _ if matches!(c as u32, 0x1fb3 | 0x1fc3 | 0x1ff3) => char::from_u32(c as u32 + 9).unwrap_or(c),
+        _ => c,
+    }
+}
+fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
 /// scalar function on materialized values — cold path + grouped-context eval
 pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
     match name {
@@ -102,7 +154,7 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
         }
         "trim" | "ltrim" | "rtrim" => match (&args[0], args.get(1)) {
             (Val::Text(s), sel) => {
-                // SQLite semantics: default trims spaces only; 2-arg form trims
+                // default trims spaces only; 2-arg form trims
                 // any character present in the second argument
                 let set: Vec<char> = match sel {
                     None => vec![' '],
@@ -120,7 +172,7 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
         },
         "replace" => match (&args[0], &args[1], &args[2]) {
             (Val::Text(s), Val::Text(from), Val::Text(to)) => {
-                // empty needle: SQLite returns the input unchanged
+                // empty needle: returns the input unchanged
                 if from.is_empty() { Val::Text(s.clone()) } else { Val::text(s.replace(&**from, to)) }
             }
             _ => Val::Null,
@@ -147,15 +199,19 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
                 "sqrt" => a.sqrt(),
                 "exp" => a.exp(),
                 "ln" => {
-                    if a <= 0.0 { return Val::Null } else { a.ln() }
+                    if a <= 0.0 { return Val::Null } else { a.ln() } // the binder makes it an error
                 }
                 _ => match b {
                     Some(b) => a.powf(b),
                     None => return Val::Null,
                 },
             };
-            // out-of-domain (sqrt(-1), pow(-1, .5)) is NULL, matching SQLite
-            if r.is_nan() { Val::Null } else { Val::Float(r) }
+            // sqrt(-1) is an error (the binder checks it); pow(-1, .5) is NaN
+            match r.is_nan() {
+                true if name == "sqrt" => Val::Null,
+                true => Val::Float(f64::NAN),
+                false => Val::Float(r),
+            }
         }
         "in" => {
             let needle = &args[0];
@@ -188,10 +244,16 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
             }
             _ => Val::Null,
         },
-        "like" => match (&args[0], &args[1]) {
-            (Val::Text(s), Val::Text(p)) => Val::Bool(like_match(p, s)),
-            _ => Val::Null,
-        },
+        "greatest" | "least" => {
+            let mut best = Val::Null;
+            for v in args.iter().filter(|v| !v.is_null()) {
+                let better = if name == "least" { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater };
+                if best.is_null() || v.cmp_sql(&best) == better {
+                    best = v.clone();
+                }
+            }
+            best
+        }
         "if" | "case" => {
             let mut i = 0;
             while i + 1 < args.len() {
@@ -202,22 +264,21 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
             }
             if args.len() % 2 == 1 { args.last().unwrap().clone() } else { Val::Null }
         }
-        "concat" => {
+        // the binder made every argument text
+        "concat" | "||" => {
             let mut out = String::new();
             for v in args {
                 match v {
-                    Val::Null => return Val::Null,
                     Val::Text(s) => out.push_str(s),
-                    Val::Int(i) => out.push_str(&i.to_string()),
-                    Val::Float(f) => out.push_str(&f.to_string()),
-                    Val::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                    _ if name == "||" => return Val::Null,
+                    _ => {}
                 }
             }
             Val::text(out)
         }
         "lower" | "upper" => match &args[0] {
             Val::Text(s) => {
-                Val::text(if name == "lower" { s.to_lowercase() } else { s.to_uppercase() })
+                Val::text(s.chars().map(if name == "lower" { lower } else { upper }).collect::<String>())
             }
             _ => Val::Null,
         },
@@ -227,18 +288,13 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
         },
         "substr" => match &args[0] {
             Val::Text(s) => {
-                let start = match args.get(1).and_then(Val::as_f64) {
-                    Some(f) => (f as i64 - 1).max(0) as usize,
-                    None => return Val::Null,
+                let Val::Int(start) = args[1] else { return Val::Null };
+                let len = match args.get(2) {
+                    None => None,
+                    Some(Val::Int(l)) => Some(*l),
+                    Some(_) => return Val::Null,
                 };
-                let len = args.get(2).and_then(Val::as_f64).map(|f| f as usize);
-                let chars: Vec<char> = s.chars().collect();
-                let end = len.map(|l| (start + l).min(chars.len())).unwrap_or(chars.len());
-                if start >= chars.len() {
-                    Val::text("")
-                } else {
-                    Val::text(chars[start..end].iter().collect::<String>())
-                }
+                Val::text(super::eval::substr_str(s, start, len))
             }
             _ => Val::Null,
         },
@@ -253,9 +309,12 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
                     "floor" => f.floor(),
                     "ceil" => f.ceil(),
                     _ => {
-                        let digits = args.get(1).and_then(Val::as_f64).unwrap_or(0.0) as i32;
-                        let m = 10f64.powi(digits);
-                        (f * m).round() / m
+                        let digits = args.get(1).and_then(Val::as_f64).unwrap_or(0.0).clamp(-400.0, 400.0) as i32;
+                        let m = 10f64.powi(digits.abs());
+                        let r = if digits < 0 { (f / m).round() * m } else { (f * m).round() / m };
+                        // so many digits that the scaling overflowed: as it was,
+                        // or nothing left of it
+                        if r.is_finite() || !f.is_finite() { r } else if digits < 0 { 0.0 } else { f }
                     }
                 };
                 if matches!(args[0], Val::Int(_)) && name != "round" {
@@ -268,16 +327,16 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
         },
         "int" => match &args[0] {
             Val::Int(i) => Val::Int(*i),
-            Val::Float(f) => Val::Int(*f as i64),
-            // SQLite: '2.7' is 2
-            Val::Text(s) => s.trim().parse::<i64>().ok().or_else(|| s.trim().parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64)).map(Val::Int).unwrap_or(Val::Null),
+            Val::Float(f) if super::eval::fits_i64(*f) => Val::Int(f.round_ties_even() as i64),
+            Val::Float(_) => Val::Null,
+            Val::Text(s) => super::eval::text_int(s.trim()).map(Val::Int).unwrap_or(Val::Null),
             Val::Bool(b) => Val::Int(*b as i64),
             Val::Null => Val::Null,
         },
         "float" => match &args[0] {
             Val::Int(i) => Val::Float(*i as f64),
             Val::Float(f) => Val::Float(*f),
-            Val::Text(s) => s.trim().parse::<f64>().map(Val::Float).unwrap_or(Val::Null),
+            Val::Text(s) => super::eval::text_float(s).map_or(Val::Null, Val::Float),
             Val::Bool(b) => Val::Float(*b as i64 as f64),
             Val::Null => Val::Null,
         },
@@ -285,7 +344,7 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
             Val::Null => Val::Null,
             Val::Text(s) => Val::Text(s.clone()),
             Val::Int(i) => Val::text(i.to_string()),
-            Val::Float(f) => Val::text(f.to_string()),
+            Val::Float(f) => Val::text(crate::sql::binder::number_text(*f, true)),
             Val::Bool(b) => Val::text(if *b { "true" } else { "false" }),
         },
         other => unreachable!("unbound scalar function {other}"),

@@ -13,6 +13,61 @@
 
 const DAY = 86400000;
 
+/** An argument's value in row `i`. */
+const at = (lane, i) => lane.values[lane.broadcast ? 0 : i];
+
+/** An argument that is one value for every row: a literal. */
+const literal = (lane) => {
+  if (!lane.broadcast && lane.values.some((v) => v !== lane.values[0])) throw new Error("takes a literal here, not a column");
+  return lane.values[0];
+};
+
+const patterns = new Map();
+/** A pattern of DuckDB's (RE2 syntax) and its options, as a RegExp. */
+function duckRegExp(pattern, options, global = false) {
+  const key = `${options}\0${global}\0${pattern}`;
+  let re = patterns.get(key);
+  if (re) return re;
+  const pass = (what) => { throw Object.assign(new Error(`${what} in the pattern '${pattern}' is not supported`), { unsupported: true }); };
+  let flags = "u";
+  let dot = "[^\\n]";
+  for (const o of options) {
+    if (o === "i") flags += "i";
+    else if (o === "s") dot = "[^]";
+    else if (o === "g" && global) flags += "g";
+    else if (o !== "c") pass(`the option '${o}'`);
+  }
+  let out = "";
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === "\\") {
+      const e = pattern[++i];
+      if (e === "x" && pattern[i + 1] === "{") out += "\\u"; // \x{1F986}
+      else if (e === "s") out += inClass ? "\\t\\n\\f\\r " : "[\\t\\n\\f\\r ]"; // RE2's are ASCII
+      else if (e === "S" && !inClass) out += "[^\\t\\n\\f\\r ]";
+      else if (e === undefined || /[SpPAzQECaGkuc1-9]/.test(e)) pass(`\\${e ?? ""}`);
+      else if (/[a-zA-Z0-9]/.test(e)) out += c + e;
+      else out += /[\^$\\.*+?()[\]{}|/-]/.test(e) && (e !== "-" || inClass) ? c + e : e;
+    } else if (inClass) {
+      if (c === "[" && pattern[i + 1] === ":") pass("[:");
+      if (c === "]") inClass = false;
+      out += c === "[" ? "\\[" : c;
+    } else if (c === "[") {
+      inClass = true;
+      out += c;
+      if (pattern[i + 1] === "^") out += pattern[++i];
+      if (pattern[i + 1] === "]") { out += "\\]"; i++; } // the first ] is itself
+    } else if (c === ".") out += dot;
+    else if (c === "(" && pattern[i + 1] === "?" && pattern[i + 2] !== ":") pass("(?");
+    else out += c;
+  }
+  try { re = new RegExp(out, flags); } catch { pass("something"); }
+  if (patterns.size > 500) patterns.clear();
+  patterns.set(key, re);
+  return re;
+}
+
 export const udfs = [
   // --- regular expressions ---------------------------------------------------
   // regexp(s, pattern[, flags]) -> bool, the browser's RegExp (JIT-compiled, cached per
@@ -23,58 +78,62 @@ export const udfs = [
     fn: (() => {
       const cache = new Map();
       return (args, len, out) => {
-        const [s, p] = args;
-        const key = p.values[0] + "\u0000" + (args[2] ? args[2].values[0] : "");
-        let re = cache.get(key);
-        if (!re) cache.set(key, (re = new RegExp(p.values[0], args[2] ? args[2].values[0] : "")));
-        for (let i = 0; i < len; i++) out.values[i] = re.test(s.values[i]) ? 1 : 0;
-      };
-    })(),
-  },
-  // regexp_extract(s, pattern[, group]) -> text: the match, or group n (number) / a
-  // named group (text); NULL when nothing matches
-  {
-    name: "regexp_extract",
-    signature: { params: ["text", "text", "any"], returns: "text", optional: 1 },
-    fn: (() => {
-      const cache = new Map();
-      return (args, len, out) => {
-        const [s, p] = args;
-        const pat = p.values[0];
-        let re = cache.get(pat);
-        if (!re) cache.set(pat, (re = new RegExp(pat, "u")));
-        const g = args[2] ? args[2].values[0] : 0;
+        const [s, p, f] = args;
         for (let i = 0; i < len; i++) {
-          const m = re.exec(s.values[i]);
-          if (!m) { out.values[i] = null; continue; }
-          const v = typeof g === "number" ? m[g] : m.groups ? m.groups[g] : undefined;
-          out.values[i] = v === undefined ? null : v;
+          const flags = f ? at(f, i) : "";
+          const key = at(p, i) + "\u0000" + flags;
+          let re = cache.get(key);
+          if (!re) cache.set(key, (re = new RegExp(at(p, i), flags)));
+          re.lastIndex = 0;
+          out.values[i] = re.test(at(s, i)) ? 1 : 0;
         }
       };
     })(),
   },
-  // regexp_replace(s, pattern, replacement[, flags]) -> text: every match replaced;
-  // $1 and $<name> refer to groups (the native CLI accepts the same spelling)
+  // DuckDB's own three. Patterns are RE2's there: `duckRegExp` writes one for
+  // the browser, or throws an error marked `unsupported` (the query is then
+  // passed on) where the two would read it differently.
+  {
+    name: "regexp_matches",
+    signature: { params: ["text", "text", "text"], returns: "bool", optional: 1 },
+    fn: (args, len, out) => {
+      const [s, p, f] = args;
+      for (let i = 0; i < len; i++) out.values[i] = duckRegExp(at(p, i), f ? at(f, i) : "").test(at(s, i)) ? 1 : 0;
+    },
+  },
+  // regexp_extract(s, pattern[, group]) -> text: the match, or a group by
+  // number; '' when nothing matches
+  {
+    name: "regexp_extract",
+    signature: { params: ["text", "text", "int"], returns: "text", optional: 1 },
+    fn: (args, len, out) => {
+      const [s, p, g] = args;
+      for (let i = 0; i < len; i++) out.values[i] = duckRegExp(at(p, i), "").exec(at(s, i))?.[g ? at(g, i) : 0] ?? "";
+    },
+  },
+  // regexp_replace(s, pattern, replacement[, flags]) -> text: the first match, or
+  // with the flag 'g' every one, replaced; \\1 refers to a group
   {
     name: "regexp_replace",
     signature: { params: ["text", "text", "text", "text"], returns: "text", optional: 1 },
-    fn: (() => {
-      const cache = new Map();
-      return (args, len, out) => {
-        const [s, p, r] = args;
-        const flags = args[3] ? args[3].values[0] : "";
-        const key = p.values[0] + "\u0000" + flags;
-        let re = cache.get(key);
-        if (!re) cache.set(key, (re = new RegExp(p.values[0], flags.includes("g") ? flags : flags + "g")));
-        const repl = r.values[0];
-        for (let i = 0; i < len; i++) out.values[i] = s.values[i].replace(re, repl);
-      };
-    })(),
+    fn: (args, len, out) => {
+      const [s, p, r, f] = args;
+      for (let i = 0; i < len; i++) {
+        const repl = at(r, i);
+        let end = -1; // of the last match: RE2 takes no empty one right after it
+        out.values[i] = at(s, i).replace(duckRegExp(at(p, i), f ? at(f, i) : "", true), (m, ...groups) => {
+          const start = groups.find((x) => typeof x === "number");
+          if (m === "" && start === end) return "";
+          end = start + m.length;
+          return repl.replace(/\\(\d|\\)/g, (_, d) => (d === "\\" ? d : d === "0" ? m : (groups[d - 1] ?? "")));
+        });
+      }
+    },
   },
   // --- JSON ---------------------------------------------------------------
-  // json_extract(doc, '$.a.b[0]') -> text (numbers/bools stringified, null for missing)
+  // json_extract_string(doc, '$.a.b[0]') -> text (numbers/bools stringified, null for missing)
   {
-    name: "json_extract",
+    name: "json_extract_string",
     signature: { params: ["text", "text"], returns: "text" },
     fn: (() => {
       const paths = new Map();
@@ -89,8 +148,8 @@ export const udfs = [
       };
       return (args, len, out) => {
         const [doc, path] = args;
-        const keys = parsePath(path.values[0]);
         for (let i = 0; i < len; i++) {
+          const keys = parsePath(at(path, i));
           let v;
           try { v = JSON.parse(doc.values[i]); } catch { out.values[i] = null; continue; }
           for (const k of keys) { if (v == null) break; v = v[k]; }
@@ -99,10 +158,9 @@ export const udfs = [
       };
     })(),
   },
-  // json_type(x[, path]) -> text, SQLite's: 'null' 'true' 'false' 'integer' 'real' 'text'
-  // 'array' 'object'; NULL where the path is not there. Malformed JSON is an error, as in
-  // SQLite (a date is text there, so it is malformed too). A nested number is 'integer'
-  // when it is whole: JSON.parse does not keep '1.0' apart from '1'.
+  // json_type(x[, path]) -> text, DuckDB's: 'NULL' 'BOOLEAN' 'UBIGINT' 'BIGINT' (below 0)
+  // 'DOUBLE' 'VARCHAR' 'ARRAY' 'OBJECT'; NULL where the path is not there. Malformed JSON is
+  // an error. A nested number is whole when it is so: JSON.parse does not keep '1.0' apart from '1'.
   {
     name: "json_type",
     signature: { params: ["any", "text"], returns: "text", optional: 1 },
@@ -118,24 +176,24 @@ export const udfs = [
         }
         return keys;
       };
+      const whole = (v) => (v < 0 ? "BIGINT" : "UBIGINT");
       const typeOf = (v, raw) =>
-        v === null ? "null"
-        : v === true ? "true"
-        : v === false ? "false"
-        : Array.isArray(v) ? "array"
-        : typeof v === "object" ? "object"
-        : typeof v === "string" ? "text"
-        : (raw !== undefined ? /^\s*-?\d+\s*$/.test(raw) : Number.isInteger(v)) ? "integer"
-        : "real";
+        v === null ? "NULL"
+        : typeof v === "boolean" ? "BOOLEAN"
+        : Array.isArray(v) ? "ARRAY"
+        : typeof v === "object" ? "OBJECT"
+        : typeof v === "string" ? "VARCHAR"
+        : (raw !== undefined ? /^\s*-?\d+\s*$/.test(raw) : Number.isInteger(v)) ? whole(v)
+        : "DOUBLE";
       return (args, len, out) => {
         const [x, path] = args;
-        const keys = path ? parsePath(path.values[0]) : [];
+        const keys = path ? parsePath(literal(path)) : [];
         for (let i = 0; i < len; i++) {
           const j = x.broadcast ? 0 : i;
           if (x.valid && !((x.valid[j >> 3] >> (j & 7)) & 1)) { out.values[i] = null; continue; }
           const s = x.values[j];
           if (x.kind === "int" || x.kind === "bool" || x.kind === "float") {
-            out.values[i] = keys.length ? null : x.kind === "float" ? "real" : "integer";
+            out.values[i] = keys.length ? null : x.kind === "float" ? "DOUBLE" : x.kind === "bool" ? "BOOLEAN" : whole(s);
             continue;
           }
           if (x.kind !== "text") throw new Error("malformed JSON");
@@ -156,35 +214,12 @@ export const udfs = [
       const fmts = new Map();
       return (args, len, out) => {
         const [ts, tz] = args;
-        const zone = tz.values[0];
+        const zone = literal(tz);
         let f = fmts.get(zone);
         if (!f) fmts.set(zone, (f = new Intl.DateTimeFormat("sv-SE", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })));
         for (let i = 0; i < len; i++) out.values[i] = f.format(ts.values[i]);
       };
     })(),
-  },
-  // date_trunc('month', ts) -> timestamp at the start of the unit (UTC); units: year quarter month week day hour
-  {
-    name: "date_trunc",
-    signature: { params: ["text", "timestamp"], returns: "timestamp" },
-    fn: (args, len, out) => {
-      const [unit, ts] = args;
-      const u = unit.values[0];
-      for (let i = 0; i < len; i++) {
-        const d = new Date(ts.values[i]);
-        let r;
-        switch (u) {
-          case "year": r = Date.UTC(d.getUTCFullYear(), 0, 1); break;
-          case "quarter": r = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - (d.getUTCMonth() % 3), 1); break;
-          case "month": r = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); break;
-          case "week": { const dow = (d.getUTCDay() + 6) % 7; r = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - dow); break; } // Monday
-          case "day": r = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()); break;
-          case "hour": r = ts.values[i] - (ts.values[i] % 3600000); break;
-          default: throw new Error(`date_trunc: unknown unit '${u}'`);
-        }
-        out.values[i] = r;
-      }
-    },
   },
   // date_add(d, n, 'month') -> date; units: day week month year (month arithmetic clamps to the month's end)
   {
@@ -205,9 +240,6 @@ export const udfs = [
       }
     },
   },
-  // weekday(d) -> int, 0 = Monday … 6 = Sunday; quarter(d) -> 1..4
-  { name: "weekday", signature: { params: ["date"], returns: "int" }, fn: (args, len, out) => { for (let i = 0; i < len; i++) out.values[i] = (new Date(args[0].values[i] * DAY).getUTCDay() + 6) % 7; } },
-  { name: "quarter", signature: { params: ["date"], returns: "int" }, fn: (args, len, out) => { for (let i = 0; i < len; i++) out.values[i] = Math.floor(new Date(args[0].values[i] * DAY).getUTCMonth() / 3) + 1; } },
   // --- Intl tables -----------------------------------------------------------
   // country_name('DE') -> 'Germany' (ISO 3166 alpha-2; optional locale second arg)
   {
@@ -216,7 +248,7 @@ export const udfs = [
     fn: (() => {
       const names = new Map();
       return (args, len, out) => {
-        const locale = args.length > 1 ? args[1].values[0] : "en";
+        const locale = args.length > 1 ? literal(args[1]) : "en";
         let dn = names.get(locale);
         if (!dn) names.set(locale, (dn = new Intl.DisplayNames([locale], { type: "region" })));
         for (let i = 0; i < len; i++) {
@@ -233,7 +265,7 @@ export const udfs = [
     fn: (() => {
       const fmts = new Map();
       return (args, len, out) => {
-        const spec = args[1].values[0];
+        const spec = literal(args[1]);
         let f = fmts.get(spec);
         if (!f) {
           const [locale, style] = spec.split(":");
@@ -261,8 +293,8 @@ export const udfs = [
       const [la, lo, la2, lo2] = args;
       if (!la.broadcast && !lo.broadcast && la2.broadcast && lo2.broadcast) {
         // column points vs one fixed point (the search-radius shape): its trig hoists
-        const lat = la.values, lon = lo.values, lon0 = lo2.values[0];
-        const p2 = la2.values[0] * K, cp2 = Math.cos(p2);
+        const lat = la.values, lon = lo.values, lon0 = literal(lo2);
+        const p2 = literal(la2) * K, cp2 = Math.cos(p2);
         for (let i = 0; i < len; i++) {
           const p1 = lat[i] * K;
           const dp = Math.sin((p2 - p1) * 0.5), dl = Math.sin((lon0 - lon[i]) * K * 0.5);

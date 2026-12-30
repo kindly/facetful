@@ -136,7 +136,7 @@ export function moduleRouter({ urls, timeoutMs = 15000 }, handleMessage) {
     "dropSearchIndex",
     "searchSuggest",
   ]);
-  const generalCommands = new Set(["prepare", "materialize", "loadParquet", "openParquet"]);
+  const generalCommands = new Set(["prepare", "materialize", "loadParquet", "openParquet", "compile", "exportColumns"]);
   // Only the facet probe is guaranteed free of UDF side effects. It and
   // metadata reads can pass a waiting query, never an intervening mutation.
   // A declined probe joins the original order before executing General.

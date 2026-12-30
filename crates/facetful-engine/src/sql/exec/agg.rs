@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// A sum of whole numbers past 64 bits. DuckDB carries on in 128, so this is
+/// one to pass on to it.
+pub(in crate::sql) const SUM_OVERFLOW: &str = "a sum of whole numbers went past 64 bits";
+
+/// Is `x` the better minimum (maximum)? NaN is above every number.
+#[inline(always)]
+fn beats(x: f64, than: f64, is_min: bool) -> bool {
+    if is_min { x < than || (than.is_nan() && !x.is_nan()) } else { x > than || (x.is_nan() && !than.is_nan()) }
+}
+
+#[inline(always)]
+pub(super) fn add(to: &mut i64, x: i64, over: &mut bool) {
+    let (r, o) = to.overflowing_add(x);
+    *to = r;
+    *over |= o;
+}
+
 pub(super) enum AggAcc {
     Count(Vec<i64>),
     /// One bitmap per SQL group; dictionary codes are file-global.
@@ -64,7 +81,7 @@ impl AggAcc {
             "avg" => AggAcc::Avg { sum: Vec::new(), n: Vec::new() },
             "median" => AggAcc::Median(Vec::new()),
             "stddev" => AggAcc::Stddev { n: Vec::new(), sum: Vec::new(), sumsq: Vec::new() },
-            "group_concat" => {
+            "group_concat" | "string_agg" => {
                 // binder guarantees the separator is a text literal
                 let sep = match args.get(1) {
                     Some(Bound::Str(s)) => s.clone(),
@@ -228,18 +245,24 @@ impl AggAcc {
                     any[g] = true;
                 }
             }),
-            (AggAcc::SumI { v, any }, Data::I64(x)) => match &arg.valid {
+            (AggAcc::SumI { v, any }, Data::I64(x)) => {
+                let mut over = false;
+                match &arg.valid {
                 None => for_kept!(|i, g| {
-                    v[g] += x[i];
+                    add(&mut v[g], x[i], &mut over);
                     any[g] = true;
                 }),
                 Some(vb) => for_kept!(|i, g| {
                     if vb[i / 8] >> (i % 8) & 1 != 0 {
-                        v[g] += x[i];
+                        add(&mut v[g], x[i], &mut over);
                         any[g] = true;
                     }
                 }),
-            },
+            }
+                if over {
+                    crate::udf::raise(SUM_OVERFLOW.into());
+                }
+            }
             (AggAcc::Avg { sum, n }, Data::F64(x)) => match &arg.valid {
                 None => for_kept!(|i, g| {
                     sum[g] += x[i];
@@ -263,7 +286,7 @@ impl AggAcc {
                 for_kept!(|i, g| {
                     if arg.is_valid(i) {
                         let x = arg.f64_at(i);
-                        if !seen[g] || (is_min && x < v[g]) || (!is_min && x > v[g]) {
+                        if !seen[g] || beats(x, v[g], is_min) {
                             v[g] = x;
                             seen[g] = true;
                         }
@@ -299,7 +322,7 @@ impl AggAcc {
             }),
             (AggAcc::DistinctNum(sets), Data::F64(x)) => for_kept!(|i, g| {
                 if arg.is_valid(i) {
-                    sets.insert(g, x[i].to_bits());
+                    sets.insert(g, (x[i] + 0.0).to_bits());
                 }
             }),
             // n == 0 doubles as "no value yet", so `last` needs no flag
@@ -350,10 +373,7 @@ impl AggAcc {
                 if arg.is_valid(i) {
                     let piece = match lane_val(arg, i) {
                         Val::Text(s) => s.to_string(),
-                        Val::Int(x) => x.to_string(),
-                        Val::Float(x) => x.to_string(),
-                        Val::Bool(b) => (if b { "1" } else { "0" }).to_string(),
-                        Val::Null => continue,
+                        _ => continue, // the binder made it text
                     };
                     match &mut v[g] {
                         Some(acc) => {
@@ -372,7 +392,11 @@ impl AggAcc {
                     }
                     match acc {
                         AggAcc::SumI { v, any } => {
-                            v[g] += arg.i64_at(i);
+                            let mut over = false;
+                            add(&mut v[g], arg.i64_at(i), &mut over);
+                            if over {
+                                crate::udf::raise(SUM_OVERFLOW.into());
+                            }
                             any[g] = true;
                         }
                         AggAcc::SumF { v, any } => {
@@ -385,7 +409,7 @@ impl AggAcc {
                         }
                         AggAcc::MinMaxNum { v, seen, is_min, .. } => {
                             let x = arg.f64_at(i);
-                            if !seen[g] || (*is_min && x < v[g]) || (!*is_min && x > v[g]) {
+                            if !seen[g] || beats(x, v[g], *is_min) {
                                 v[g] = x;
                                 seen[g] = true;
                             }
@@ -406,7 +430,7 @@ impl AggAcc {
                         AggAcc::DistinctNum(sets) => {
                             let bits = match lane_val(arg, i) {
                                 Val::Int(x) => x as u64,
-                                Val::Float(x) => x.to_bits(),
+                                Val::Float(x) => (x + 0.0).to_bits(),
                                 Val::Bool(b) => b as u64,
                                 _ => continue,
                             };

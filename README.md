@@ -41,7 +41,7 @@ are designed around repeated queries over immutable datasets.
   visit pays for the conversion.
 - **OPFS storage**: tables can live in OPFS and load segments through
   a byte-budgeted LRU cache, limiting how much source data stays in memory.
-- **SELECT-only SQL** with SQLite-compatible semantics for the supported
+- **SELECT-only SQL** with DuckDB's semantics for the supported
   query subset, checked by a differential test suite. Includes caret
   diagnostics, did-you-mean hints, dates, `median`/`stddev`/`group_concat`,
   `select *` and SIMD substring search.
@@ -110,7 +110,7 @@ publishing commands `pack`, `unpack`, `split`, `sizes` and `order`
 (`js/facetful/README.md`; measurements in `docs/file-size.sv`).
 
 The Rust CLI (`crates/facetful-cli`) is a **development tool**, not a user
-path: benchmarks, the SQLite differential, `inspect`, native profiling. It
+path: benchmarks, the DuckDB differential, `inspect`, native profiling. It
 knows no user-defined functions — those live in JavaScript by design
 (`docs/design.sv` d51–d53).
 
@@ -136,11 +136,12 @@ facetful inspect data.facetful
 ## Building and testing
 
 ```
-cargo test --workspace          # engine, format, SQL, differential vs sqlite3 (if on PATH)
+cargo test --workspace          # engine, format, SQL, differential vs duckdb (if on PATH)
 ./scripts/size-check.sh         # wasm build + wasm-opt, enforces the size budgets (gzipped: full 500 KB, sql 350 KB, lite 300 KB)
 ./scripts/build-modules.sh      # the auto build: base + search + general (docs/runtime-modules.sv)
 ./scripts/build-package.sh      # the release gate: budget + smokes + differentials + npm pack
 node js/facetful/node-smoke.mjs # JS boundary protocol, compile round-trip
+node tests/duckdb-suite/run.mjs <duckdb source>/test  # DuckDB's own tests
 ```
 
 The scripts fetch the Binaryen version they need into `target/`
@@ -148,7 +149,7 @@ The scripts fetch the Binaryen version they need into `target/`
 `rustup toolchain install nightly-2026-12-05 --profile minimal -c rust-src`.
 
 Correctness rests on two differential suites: the same SQL run through
-facetful and SQLite must agree cell-for-cell, and a Parquet file pushed
+facetful and DuckDB must agree cell-for-cell, and a Parquet file pushed
 through the browser transcoder must answer identically to the CLI-built
 image.
 

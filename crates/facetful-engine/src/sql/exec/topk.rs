@@ -44,14 +44,12 @@ pub(super) struct TopK {
 
 #[inline]
 fn bytes_reject(valid: bool, row_bytes: &[u8], bk: Option<&[u8]>, desc: bool) -> bool {
-    let ord = match (valid, bk) {
-        (false, None) => core::cmp::Ordering::Equal,
-        (false, Some(_)) => core::cmp::Ordering::Less,
-        (true, None) => core::cmp::Ordering::Greater,
-        (true, Some(b)) => row_bytes.cmp(b),
-    };
-    let ord = if desc { ord.reverse() } else { ord };
-    ord == core::cmp::Ordering::Greater
+    match (valid, bk) {
+        (false, bk) => bk.is_some(), // NULLs last: past any value
+        (true, None) => false,
+        (true, Some(b)) if desc => row_bytes < b,
+        (true, Some(b)) => row_bytes > b,
+    }
 }
 
 /// Passing rank range `(lo, hi, null_pass)` for dictionary primary ORDER BY
@@ -60,9 +58,7 @@ fn bytes_reject(valid: bool, row_bytes: &[u8], bk: Option<&[u8]>, desc: bool) ->
 #[cfg_attr(feature = "small", optimize(size))]
 fn dict_cutoff(dict: &[VStr], rank: &[u32], perm: &[u32], bk0: &Val, desc: bool) -> (u32, u32, bool) {
     match bk0 {
-        Val::Null => {
-            if desc { (0, u32::MAX, true) } else { (1, 0, true) }
-        }
+        Val::Null => (0, u32::MAX, true),
         Val::Text(s) => {
             let target = s.as_str();
             if desc {
@@ -70,7 +66,7 @@ fn dict_cutoff(dict: &[VStr], rank: &[u32], perm: &[u32], bk0: &Val, desc: bool)
                 if lo == perm.len() { (1, 0, false) } else { (rank[perm[lo] as usize], u32::MAX, false) }
             } else {
                 let hi = perm.partition_point(|&c| dict[c as usize].as_str() <= target);
-                if hi == 0 { (1, 0, true) } else { (0, rank[perm[hi - 1] as usize], true) }
+                if hi == 0 { (1, 0, false) } else { (0, rank[perm[hi - 1] as usize], false) }
             }
         }
         _ => (0, u32::MAX, true),
@@ -293,16 +289,16 @@ impl TopK {
             }
             if let Some(bke) = bk_enc {
                 let ok = valid.map_or(true, |v| v[i / 8] >> (i % 8) & 1 != 0);
-                let (v, k) = if !ok {
-                    (0u8, 0u64)
+                let enc = if !ok {
+                    (1u8, 0u64)
                 } else {
-                    match &ord0.data {
-                        Data::F64(xs) => (1, encode_f64_bits(xs[i])),
-                        Data::I64(xs) => (1, encode_i64_bits(xs[i])),
+                    let k = match &ord0.data {
+                        Data::F64(xs) => encode_f64_bits(xs[i]),
+                        Data::I64(xs) => encode_i64_bits(xs[i]),
                         _ => unreachable!(),
-                    }
+                    };
+                    (0, if desc0 { !k } else { k })
                 };
-                let enc = if desc0 { (1 - v, !k) } else { (v, k) };
                 if enc > bke {
                     continue;
                 }
@@ -321,10 +317,7 @@ impl TopK {
                     continue;
                 }
             } else if let Some(bk) = &self.bound_key {
-                let k0 = ord0.val_at(i, ty0);
-                let ord = k0.cmp_sql(&bk[0]);
-                let ord = if desc0 { ord.reverse() } else { ord };
-                if ord == core::cmp::Ordering::Greater {
+                if cmp_key(&ord0.val_at(i, ty0), &bk[0], desc0) == core::cmp::Ordering::Greater {
                     continue;
                 }
             }

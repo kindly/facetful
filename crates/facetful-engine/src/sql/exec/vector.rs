@@ -166,7 +166,7 @@ pub(super) fn gather_ctx(cols: &Cols, rows: &[u32], search: &SearchCtx) -> Group
             (k, (sub, gather_valid(valid, rows)))
         })
         .collect();
-    GroupCtx { cols, rows: rows.len(), search: search.clone() }
+    GroupCtx { cols, rows: rows.len(), search: search.clone(), raise: Raise::All }
 }
 
 /// intersect validities (arithmetic null propagation)
@@ -208,6 +208,17 @@ pub(super) struct GroupCtx {
     /// what search() and search_rank() see of the statement
     #[cfg_attr(not(feature = "search"), allow(dead_code))]
     pub(super) search: SearchCtx,
+    /// the rows on which a failed cast fails the query
+    pub(super) raise: Raise,
+}
+
+/// A `$checked` value that is missing is an error only on a row the query
+/// uses: not one its WHERE drops, and never while the WHERE itself runs
+/// (there it is unknown, so the row is dropped).
+pub(super) enum Raise {
+    No,
+    All,
+    Kept(Rc<Vec<u8>>),
 }
 
 #[cfg(feature = "search")]

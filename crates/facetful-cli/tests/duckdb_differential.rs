@@ -1,9 +1,14 @@
 //! Differential correctness: the same data and the same SQL run through both
-//! facetful and SQLite; results must agree cell-for-cell (floats to 1e-9 rel).
-//! Queries use only the dialect intersection — the LLM idiom set is exactly
-//! the SQL both engines accept, which is the point of having chosen it.
+//! facetful and DuckDB. Three lists:
 //!
-//! Skips (with a note) when sqlite3 or the spike dataset isn't available.
+//! - `QUERIES`, `GENERATED` and `EDGES`: facetful answers, and the answer is
+//!   DuckDB's, cell for cell (floats to 1e-9 relative, NULL told from '').
+//! - `REFUSED`: DuckDB answers and facetful does not, saying so with
+//!   `Diagnostic::unsupported`, which is what sends a query up to DuckDB.
+//!
+//! What must never happen is the fourth case: both answer, differently.
+//!
+//! Skips (with a note) when duckdb isn't on PATH.
 
 use facetful_engine::sql::binder::Ty;
 use facetful_engine::sql::exec::Val;
@@ -18,7 +23,7 @@ fn repo(p: &str) -> PathBuf {
 }
 
 const QUERIES: &[&str] = &[
-    // IN (select …), row values, NOT IN: a semi-join materialization here, SQLite's own — same answers
+    // IN (select …), row values, NOT IN: a semi-join materialization here, DuckDB's own — same answers
     "select country, count(*) as n from t \
      where country in (select country from dim where country_rows > 500) group by country order by country",
     "select count(*) as n from t where (country, fuel) in (select country, fuel from t where capacity > 900)",
@@ -26,7 +31,7 @@ const QUERIES: &[&str] = &[
     // EXISTS / NOT EXISTS: the correlation becomes the semi-join keys
     "select country, count(*) as n from t \
      where exists (select 1 from dim d where d.country = t.country and d.country_rows > 500) group by country order by country",
-    // (correlated on the small dimension only: SQLite runs these as nested loops)
+    // (correlated on the small dimension)
     "select fuel, count(*) as n from t where not exists (select 1 from dim d where d.country = t.country and d.country_mw > 100000) \
      group by fuel order by fuel",
     "select fuel, count(*) as n from t where (fuel, status) in (('fuel_0', 'status_0'), ('fuel_2', 'status_0')) \
@@ -53,15 +58,12 @@ const QUERIES: &[&str] = &[
     "select count(*) as n from t where id in (0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60)",
     "select count(*) as n from t where id not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, null)",
     "select fuel, count(*) as n from t where country in ('country_0', 'country_2', 'country_4', 'country_6', 'country_8', 'country_10', 'country_12', 'country_14', 'country_16', 'country_18', 'country_20', 'country_22', 'country_24', 'country_26', 'country_28', 'country_30', 'country_32', 'country_34', 'country_36', 'country_38') group by fuel order by fuel",
-    // SQL written for SQLite: affinity at comparisons, rowid, glob, like …
+    // text literals beside numbers, rowid, glob, like …
     // escape, typeof, nulls first, casts, a filtering FROM subquery
     "select count(*) as n from t where capacity > '250'",
-    "select count(*) as n from t where id = '12' or id in ('13', 14, 'x')",
-    "select count(*) as n from t where year = 2020 or year > 2010",
-    "select count(*) as n from t where capacity < 'abc'",
-    "select count(*) as n from t where not (capacity = 'abc')",
-    "select count(*) as n from t where capacity between '100' and 'zzz'",
-    "select count(*) as n from t where country glob 'country_1*' and fuel not glob '*[0-3]'",
+    "select count(*) as n from t where id = '12' or id in ('13', 14)",
+    "select count(*) as n from t where capacity between '100' and '200'",
+    "select count(*) as n from t where country glob 'country_1*' and not fuel glob '*[0-3]'",
     "select count(*) as n from t where country like 'country\\_1%' escape '\\'",
     "select rowid, id from t where rowid between 1000 and 1004 order by rowid",
     "select typeof(id) as a, typeof(capacity) as b, typeof(country) as c from t where capacity is null limit 1",
@@ -70,10 +72,10 @@ const QUERIES: &[&str] = &[
     "select country as value, count(*) as count from (select * from t where capacity > 200) \
      where country is not null group by country order by count desc, value limit 5",
     "select count(*) as n from (select rowid, country, fuel from t where fuel = 'fuel_1') where country like '%1%'",
-    "select cast('12.7' as integer) as a, cast('3' as numeric) as b, char(72, 105) as c from t limit 1",
-    // SQLite's spellings: [names], `names`, a trailing ;, no FROM,
+    "select cast('12.7' as integer) as a, cast('3' as double) as b, chr(72) as c from t limit 1",
+    // a trailing ;, no FROM,
     // constants beside aggregates
-    "select [country], `fuel`, count(*) as n from [t] where [capacity] > 250 group by [country], `fuel` order by n desc, [country], fuel limit 5;",
+    "select \"country\", fuel, count(*) as n from \"t\" where capacity > 250 group by all order by n desc, country, fuel limit 5;",
     "select 1 as a, 'x' || 'y' as b, 2 * 3 as c",
     "select 'all' as k, count(*) as n, 1 + 1 as two from t",
     // SELECT DISTINCT, and select aliases in WHERE (a facet suggestion's query)
@@ -84,7 +86,7 @@ const QUERIES: &[&str] = &[
     "select fuel as value, count(*) as n from (select country, fuel, capacity from t) \
      where value is not null group by value order by n desc, value limit 31",
     "select capacity * 2 as c2, id from t where c2 > 595 order by c2 desc, id",
-    // JOINs: a cached materialization here, a hash join in SQLite — same answers
+    // JOINs: a cached materialization here, a hash join in DuckDB — same answers
     "select t.country, d.country_rows, count(*) as n, sum(t.capacity) as mw \
      from t left join dim d on t.country = d.country \
      group by t.country, d.country_rows order by n desc, t.country limit 10",
@@ -92,7 +94,7 @@ const QUERIES: &[&str] = &[
      from t inner join dim d on t.country = d.country \
      where d.country_rows > 500 group by fuel order by fuel",
     "select count(*) as n, count(d.country_rows) as joined from t left join dim d using (country)",
-    // CTEs and FROM subqueries: materialized here, inlined by SQLite — same answers
+    // CTEs and FROM subqueries: materialized here, inlined by DuckDB — same answers
     "with c as (select country, count(*) as n, sum(capacity) as total from t group by country) \
      select country, n, total from c where n > 100 order by total desc, country limit 10",
     "select fuel, sum(n) as rows, count(*) as groups from \
@@ -133,7 +135,7 @@ const QUERIES: &[&str] = &[
     "select round(sum(coalesce(capacity, 0)), 1) from t where id < 1000",
     // three-valued logic: NOT over a null comparison
     "select count(*) from t where not (capacity > 50)",
-    // NULL ordering (both put NULL first ascending) with tiebreak
+    // NULL ordering (last, either way) with tiebreak
     "select capacity, id from t order by capacity, id limit 25",
     // windowed projection: select expressions evaluate for the window only
     // (d55) — the full-sort path (offset past the top-k bound), the plain
@@ -155,7 +157,7 @@ const QUERIES: &[&str] = &[
     // nullif / ifnull over real NULLs
     "select count(nullif(status, 'status_1')), round(sum(ifnull(capacity, 0)), 1), \
      count(*) from t where id < 2000",
-    // math scalar batch (sqlite needs -DSQLITE_ENABLE_MATH_FUNCTIONS; distro CLIs have it)
+    // math scalar batch
     "select id, sign(capacity - 100), round(sqrt(capacity), 4), round(pow(capacity, 0.5), 4), \
      round(ln(capacity + 1), 4), round(exp(1.0), 4) from t \
      where capacity is not null and id between 500 and 520 order by id",
@@ -175,97 +177,114 @@ const QUERIES: &[&str] = &[
     "select id, owner, capacity from t where capacity is not null order by capacity desc, owner asc limit 25",
 ];
 
+fn no_duckdb() -> bool {
+    let none = Command::new("duckdb").arg("--version").output().is_err();
+    if none {
+        eprintln!("skipping: duckdb not on PATH");
+    }
+    none
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("facetful-diff-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    p
+}
+
 #[test]
-fn facetful_matches_sqlite() {
+fn facetful_matches_duckdb() {
     let csv = repo("spikes/facet-spike/data-200000.csv");
     let facetful_file = repo("spikes/facet-spike/data-200000.facetful");
     if !csv.exists() || !facetful_file.exists() {
         eprintln!("skipping: spike dataset not generated");
         return;
     }
-    if Command::new("sqlite3").arg("--version").output().is_err() {
-        eprintln!("skipping: sqlite3 not on PATH");
+    if no_duckdb() {
         return;
     }
-
-    // Build the SQLite db with matching types + NULL semantics ('' -> NULL).
-    let db = std::env::temp_dir().join(format!("facetful-diff-{}.db", std::process::id()));
-    let setup = format!(
+    let db = scratch("t.duckdb");
+    duckdb_setup(&db, &format!(
         "create table t (country TEXT, status TEXT, fuel TEXT, region TEXT, owner TEXT, \
-         year TEXT, capacity REAL, id INTEGER);\n\
-         .mode csv\n.import --skip 1 '{}' t\n\
-         update t set capacity = NULL where capacity = '';\n\
+         year TEXT, capacity DOUBLE, id BIGINT);\n\
+         copy t from '{}' (header);\n\
          create table dim as select country, count(*) as country_rows, sum(capacity) as country_mw from t group by country;",
         csv.display()
-    );
-    sqlite_setup(&db, &setup);
-
-    let bytes = std::fs::read(&facetful_file).unwrap();
-    let mut table = Table::open(bytes).unwrap();
+    ));
+    let mut table = Table::open(std::fs::read(&facetful_file).unwrap()).unwrap();
     // the same dimension, materialized here and registered under the same name
     let dim_sql = "select country, count(*) as country_rows, sum(capacity) as country_mw from t group by country";
     let dim = Table::open(materialize(&mut table, dim_sql, 65_536).unwrap()).unwrap();
     let mut set = TableSet { tables: vec![("dim".to_string(), dim)] };
-
-    for sql in QUERIES {
-        agree(&mut table, &mut set, &db, sql);
-    }
+    let wrong: Vec<String> = QUERIES.iter().filter_map(|sql| agree(&mut table, &mut set, &db, sql).err()).collect();
     let _ = std::fs::remove_file(&db);
-    eprintln!("differential: {} queries agree with SQLite", QUERIES.len());
+    report(wrong, QUERIES.len());
+}
+
+fn report(wrong: Vec<String>, of: usize) {
+    assert!(wrong.is_empty(), "{} of {of} queries disagree with DuckDB\n\n{}", wrong.len(), wrong.join("\n\n"));
+    eprintln!("differential: {of} queries agree with DuckDB");
+}
+
+fn duckdb(db: &std::path::Path, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    // one thread: rows in table order where the SQL leaves the order open
+    let out = Command::new("duckdb")
+        .args(["-readonly", "-csv", "-nullvalue", "<null>", "-cmd", "set threads = 1"])
+        .arg(db)
+        .arg("-c")
+        .arg(sql)
+        .output()
+        .expect("run duckdb");
+    match out.status.success() {
+        true => Ok(parse_csv(&String::from_utf8_lossy(&out.stdout)).into_iter().skip(1).collect()),
+        false => Err(String::from_utf8_lossy(&out.stderr).into_owned()),
+    }
 }
 
 /// Run `sql` through facetful (cold, then with the filter-mask cache primed
-/// by the first run) and through sqlite3 on `db`; the answers must agree
+/// by the first run) and through duckdb on `db`; the answers must agree
 /// cell for cell.
-fn agree(table: &mut Table<Vec<u8>>, set: &mut TableSet<Vec<u8>>, db: &std::path::Path, sql: &str) {
+fn agree(
+    table: &mut Table<Vec<u8>>, set: &mut TableSet<Vec<u8>>, db: &std::path::Path, sql: &str,
+) -> Result<(), String> {
     table.masks().clear();
-    let mut run = || -> Vec<Vec<String>> {
-        let mut r = run_query_with(table, sql, set).unwrap_or_else(|d| panic!("{}", d.render(sql)));
+    let mut run = || -> Result<Vec<Vec<String>>, String> {
+        let mut r = run_query_with(table, sql, set).map_err(|d| format!("facetful refused: {}", d.render(sql)))?;
         r.ensure_rows();
-        // dates and timestamps as SQLite holds them: ISO text
-        r.rows.iter().map(|row| row.iter().zip(&r.col_types).map(|(v, ty)| match (ty, v) {
+        Ok(r.rows.iter().map(|row| row.iter().zip(&r.col_types).map(|(v, ty)| match (ty, v) {
             (Ty::Date, Val::Int(d)) => facetful_engine::format::time::format_date(*d),
             (Ty::Timestamp, Val::Int(ms)) => facetful_engine::format::time::format_timestamp(*ms),
             _ => render_val(v),
-        }).collect()).collect()
+        }).collect()).collect())
     };
-    let ours = run();
-    let cached = run();
-    assert_eq!(ours, cached, "mask-cached rerun differs on: {sql}");
-
-    let out = Command::new("sqlite3").arg("-csv").arg(db).arg(sql).output().expect("run sqlite3");
-    assert!(out.status.success(), "sqlite failed on: {sql}\n{}", String::from_utf8_lossy(&out.stderr));
-    let theirs = parse_csv(&String::from_utf8_lossy(&out.stdout));
-
-    assert_eq!(ours.len(), theirs.len(), "row count mismatch on: {sql}\nfacetful={ours:?}\nsqlite={theirs:?}");
+    let ours = run()?;
+    if run()? != ours {
+        return Err(format!("mask-cached rerun differs on: {sql}"));
+    }
+    let theirs = duckdb(db, sql).map_err(|e| format!("DuckDB failed on: {sql}\n{e}"))?;
+    if ours.len() != theirs.len() {
+        return Err(format!("{} rows here, {} in DuckDB: {sql}", ours.len(), theirs.len()));
+    }
     for (r, (a, b)) in ours.iter().zip(&theirs).enumerate() {
-        assert_eq!(a.len(), b.len(), "column count mismatch on: {sql} row {r}");
+        if a.len() != b.len() {
+            return Err(format!("{} columns here, {} in DuckDB: {sql}", a.len(), b.len()));
+        }
         for (c, (x, y)) in a.iter().zip(b).enumerate() {
-            assert!(cells_equal(x, y), "cell mismatch on: {sql}\nrow {r} col {c}: facetful='{x}' sqlite='{y}'");
+            if !cells_equal(x, y) {
+                return Err(format!("row {r} col {c}: '{x}' here, '{y}' in DuckDB: {sql}"));
+            }
         }
     }
+    Ok(())
 }
 
-fn sqlite_setup(db: &std::path::Path, script: &str) {
-    let _ = std::fs::remove_file(db);
-    let mut child = Command::new("sqlite3")
-        .arg(db)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn sqlite3");
-    {
-        use std::io::Write;
-        child.stdin.as_mut().unwrap().write_all(script.as_bytes()).unwrap();
-    }
-    let out = child.wait_with_output().expect("run sqlite3 setup");
-    assert!(out.status.success(), "sqlite setup failed: {}", String::from_utf8_lossy(&out.stderr));
+fn duckdb_setup(db: &std::path::Path, script: &str) {
+    let out = Command::new("duckdb").arg(db).arg("-c").arg(script).output().expect("run duckdb setup");
+    assert!(out.status.success(), "duckdb setup failed: {}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// The SQL a browsing UI over a SQLite table generates: names quoted (or
+/// The SQL a browsing UI over a table generates: names quoted (or
 /// not, in any case) with spaces and punctuation, every filter value a text
-/// parameter (so a number filter compares by the column's affinity),
+/// parameter (so a number filter compares as the column's type),
 /// LIKE-built contains/starts-with, facet counts over a filtered subquery,
 /// date facets, keyset pagination on (sort column, rowid), and row pages.
 /// Each entry is the SQL and its parameters, as SQL literals.
@@ -299,7 +318,7 @@ const GENERATED: &[(&str, &[(&str, &str)])] = &[
     // facet suggestions: distinct counts, and whether a column looks like dates
     (r#"select count(distinct "Region") from (select * from gip)"#, &[]),
     (r#"select "Region" as value, count(*) as n from (select * from gip where "Type" = :p0) where value is not null group by value order by n desc, value limit 31"#, &[("p0", "'gas'")]),
-    (r#"select date("Start date") from (select * from gip) where "Start date" glob '????-??-*' limit 100"#, &[]),
+    (r#"select date("Start date") from (select * from gip) where "Start date"::text glob '????-??-*' limit 100"#, &[]),
     // names in any case, unquoted
     (r#"select type, region, count(*) as n, sum("CAPACITY (MW)") as mw from gip where status = :p0 group by type, region order by n desc, type, region limit 10"#, &[("p0", "'construction'")]),
     // a row page
@@ -347,43 +366,125 @@ fn generated_csv(rows: usize) -> String {
 }
 
 #[test]
-fn generated_sql_matches_sqlite() {
-    if Command::new("sqlite3").arg("--version").output().is_err() {
-        eprintln!("skipping: sqlite3 not on PATH");
+fn generated_sql_matches_duckdb() {
+    if no_duckdb() {
         return;
     }
     let csv = generated_csv(6000);
-    let dir = std::env::temp_dir();
-    let csv_path = dir.join(format!("facetful-gen-{}.csv", std::process::id()));
-    let db = dir.join(format!("facetful-gen-{}.db", std::process::id()));
+    let (csv_path, db) = (scratch("gen.csv"), scratch("gen.duckdb"));
     std::fs::write(&csv_path, &csv).unwrap();
-    let cols = ["Plant / Project name", "Type", "Status", "Country/area", "Region", "Capacity (MW)", "Start year", "Start date", "Latitude", "Longitude"];
-    let nulls: String = cols.iter().map(|c| format!("update gip set \"{c}\" = null where \"{c}\" = '';\n")).collect();
-    sqlite_setup(&db, &format!(
+    duckdb_setup(&db, &format!(
         "create table gip (\"Plant / Project name\" TEXT, \"Type\" TEXT, \"Status\" TEXT, \"Country/area\" TEXT, \
-         \"Region\" TEXT, \"Capacity (MW)\" REAL, \"Start year\" INTEGER, \"Start date\" TEXT, \"Latitude\" REAL, \"Longitude\" REAL);\n\
-         .mode csv\n.import --skip 1 '{}' gip\n{nulls}",
+         \"Region\" TEXT, \"Capacity (MW)\" DOUBLE, \"Start year\" BIGINT, \"Start date\" DATE, \"Latitude\" DOUBLE, \"Longitude\" DOUBLE);\n\
+         copy gip from '{}' (header);",
         csv_path.display()
     ));
     // small groups, so filters meet group statistics and several groups
     let (img, _) = facetful_engine::format::stream::convert_csv(csv.as_bytes(), 1024, 512).unwrap();
     let mut table = Table::open(img).unwrap();
     let mut set = TableSet { tables: Vec::new() };
-    for (sql, params) in GENERATED {
-        let bound = bind_params(sql, params).unwrap_or_else(|d| panic!("{}", d.render(sql)));
-        agree(&mut table, &mut set, &db, &bound);
-    }
+    let wrong: Vec<String> = GENERATED
+        .iter()
+        .filter_map(|(sql, params)| {
+            let bound = bind_params(sql, params).unwrap_or_else(|d| panic!("{}", d.render(sql)));
+            agree(&mut table, &mut set, &db, &bound).err()
+        })
+        .collect();
     let _ = std::fs::remove_file(&db);
     let _ = std::fs::remove_file(&csv_path);
-    eprintln!("differential: {} generated queries agree with SQLite", GENERATED.len());
+    report(wrong, GENERATED.len());
+}
+
+/// `data/edges.csv` as table `t`, in both.
+fn edges(name: &str) -> (PathBuf, Table<Vec<u8>>, TableSet<Vec<u8>>) {
+    let data = repo("crates/facetful-cli/tests/data/edges.csv");
+    let db = scratch(name);
+    duckdb_setup(&db, &format!(
+        "create table t (id BIGINT, name TEXT, kind TEXT, mw DOUBLE, n BIGINT, d DATE, ts TIMESTAMP);\n\
+         copy t from '{}' (header);",
+        data.display()
+    ));
+    let (img, _) = facetful_engine::format::stream::convert_csv(&std::fs::read(&data).unwrap(), 16, 8).unwrap();
+    // under its own name too, for a join with itself
+    let set = TableSet { tables: vec![("t".to_string(), Table::open(img.clone()).unwrap())] };
+    (db, Table::open(img).unwrap(), set)
+}
+
+/// Queries from the file FACETFUL_SQL names (see `data/fuzz.py`): refusing
+/// one is fine, and so is DuckDB failing on it; answering differently is not.
+#[test]
+fn random_sql() {
+    let Ok(path) = std::env::var("FACETFUL_SQL") else { return };
+    let (db, mut table, mut set) = edges("random.duckdb");
+    let sqls = std::fs::read_to_string(path).unwrap();
+    let (mut n, mut refused) = (0, 0);
+    let mut wrong = Vec::new();
+    for sql in sqls.lines() {
+        n += 1;
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agree(&mut table, &mut set, &db, sql)));
+        match ran.unwrap_or_else(|_| Err(format!("panicked on: {sql}"))) {
+            Err(e) if e.starts_with("facetful refused") => refused += 1,
+            Err(e) => wrong.push(e),
+            Ok(()) => {}
+        }
+    }
+    let _ = std::fs::remove_file(&db);
+    eprintln!("{refused} of {n} refused");
+    report(wrong, n);
+}
+
+/// `data/edges.sql`: one query a line over `data/edges.csv`, on what engines
+/// tend to differ over. After the line `-- refused`, the ones for DuckDB;
+/// after `-- refused, and wrong in DuckDB too`, the ones it is left to it to
+/// fail on; after `-- wrong`, the ones neither runs, which must not go up to it.
+#[test]
+fn edges_match_duckdb() {
+    if no_duckdb() {
+        return;
+    }
+    let (db, mut table, mut set) = edges("edges.duckdb");
+    let (mut section, mut n) = ("", 0);
+    let mut wrong = Vec::new();
+    for sql in include_str!("data/edges.sql").lines().filter(|l| !l.is_empty()) {
+        if sql.starts_with("--") {
+            section = &sql[3..];
+            continue;
+        }
+        n += 1;
+        if section.is_empty() {
+            wrong.extend(agree(&mut table, &mut set, &db, sql).err());
+            continue;
+        }
+        match run_query_with(&mut table, sql, &mut set) {
+            Ok(_) => wrong.push(format!("answered, but listed as refused: {sql}")),
+            Err(d) if section == "wrong" => {
+                if d.unsupported {
+                    wrong.push(format!("passed on to DuckDB: {}", d.render(sql)));
+                }
+                if duckdb(&db, sql).is_ok() {
+                    wrong.push(format!("DuckDB answers: {sql}"));
+                }
+            }
+            Err(d) if !d.unsupported => wrong.push(format!("not passed on to DuckDB: {}", d.render(sql))),
+            // the data may be at fault, or only a value DuckDB need not look at
+            Err(_) if section.ends_with("in DuckDB too") => {
+                if duckdb(&db, sql).is_ok() {
+                    wrong.push(format!("DuckDB answers: {sql}"));
+                }
+            }
+            Err(_) => wrong.extend(duckdb(&db, sql).err().map(|e| format!("DuckDB failed on: {sql}\n{e}"))),
+        }
+    }
+    let _ = std::fs::remove_file(&db);
+    report(wrong, n);
 }
 
 fn render_val(v: &Val) -> String {
     match v {
-        Val::Null => "".into(),
-        Val::Bool(b) => if *b { "1".into() } else { "0".into() },
+        Val::Null => "<null>".into(),
+        Val::Bool(b) => b.to_string(),
         Val::Int(i) => i.to_string(),
-        Val::Float(f) => f.to_string(),
+        Val::Float(f) => f.to_string().to_lowercase(),
         Val::Text(s) => s.to_string(),
     }
 }
@@ -392,13 +493,17 @@ fn cells_equal(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
+    // the sign of a NaN is the processor's
+    if a == "nan" && b == "-nan" {
+        return true;
+    }
     match (a.parse::<f64>(), b.parse::<f64>()) {
         (Ok(x), Ok(y)) => (x - y).abs() <= x.abs().max(y.abs()) * 1e-9 + 1e-12,
         _ => false,
     }
 }
 
-/// Minimal CSV parse for sqlite3 -csv output (quotes only around strings that need them).
+/// Minimal CSV parse for duckdb -csv output (quotes only around strings that need them).
 fn parse_csv(text: &str) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     for line in text.lines() {

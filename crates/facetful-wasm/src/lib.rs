@@ -1371,10 +1371,7 @@ pub extern "C" fn outcome_is_err(h: usize) -> u32 {
 #[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn outcome_error(h: usize, out: *mut u8, cap: usize) -> u32 {
     let Outcome::Err(e) = outcome(h) else { return 0 };
-    let b = e.as_bytes();
-    let n = b.len().min(cap);
-    unsafe { core::slice::from_raw_parts_mut(out, n) }.copy_from_slice(&b[..n]);
-    n as u32
+    copy_error(e, out, cap)
 }
 
 #[no_mangle]
@@ -1580,10 +1577,7 @@ pub extern "C" fn prepared_is_err(h: usize) -> u32 {
 #[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn prepared_error(h: usize, out: *mut u8, cap: usize) -> u32 {
     let Err(e) = prepared(h) else { return 0 };
-    let b = e.as_bytes();
-    let n = b.len().min(cap);
-    unsafe { core::slice::from_raw_parts_mut(out, n) }.copy_from_slice(&b[..n]);
-    n as u32
+    copy_error(e, out, cap)
 }
 
 #[no_mangle]
@@ -2208,4 +2202,21 @@ pub extern "C" fn convert_error(h: usize, out: *mut u8, cap: usize) -> u32 {
 pub extern "C" fn convert_free(h: usize) {
     drop(unsafe { Box::from_raw(h as *mut Converter) });
 }
+}
+
+/// A message into the page's buffer. One too long for it (it quotes the SQL)
+/// loses its middle: the last line says whether DuckDB may run the query.
+#[cfg_attr(feature = "small", optimize(size))]
+fn copy_error(e: &str, out: *mut u8, cap: usize) -> u32 {
+    let note = facetful_engine::sql::span::UNSUPPORTED;
+    let tail = if e.len() > cap && e.ends_with(note) { note } else { "" };
+    let mut head = e.len().min(cap - tail.len());
+    while !e.is_char_boundary(head) {
+        head -= 1;
+    }
+    let n = head + tail.len();
+    let to = unsafe { core::slice::from_raw_parts_mut(out, n) };
+    to[..head].copy_from_slice(&e.as_bytes()[..head]);
+    to[head..].copy_from_slice(tail.as_bytes());
+    n as u32
 }

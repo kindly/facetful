@@ -24,6 +24,10 @@ pub enum Tok {
     Dot,
     Star,
     Slash,
+    /// `//`
+    SlashSlash,
+    /// `::`
+    ColonColon,
     Percent,
     Plus,
     Minus,
@@ -62,6 +66,10 @@ pub enum Tok {
     Null,
     Between,
     Like,
+    Ilike,
+    Having,
+    True,
+    False,
     Case,
     When,
     Then,
@@ -100,7 +108,10 @@ pub const KEYWORDS: &[(&str, Tok)] = &[
     ("null", Tok::Null),
     ("between", Tok::Between),
     ("like", Tok::Like),
-    ("ilike", Tok::Like), // Postgres spelling; LIKE is already case-insensitive
+    ("ilike", Tok::Ilike),
+    ("having", Tok::Having),
+    ("true", Tok::True),
+    ("false", Tok::False),
     ("case", Tok::Case),
     ("when", Tok::When),
     ("then", Tok::Then),
@@ -142,6 +153,23 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
             b')' => push1(&mut out, Tok::RParen, &mut i),
             b',' => push1(&mut out, Tok::Comma, &mut i),
             b'*' => push1(&mut out, Tok::Star, &mut i),
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                // they nest
+                let (start, mut depth) = (i, 1);
+                i += 2;
+                while depth > 0 {
+                    match b.get(i..i + 2) {
+                        Some(b"*/") => (depth, i) = (depth - 1, i + 2),
+                        Some(b"/*") => (depth, i) = (depth + 1, i + 2),
+                        Some(_) => i += 1,
+                        None => return Err(Diagnostic::new("unterminated comment", Span::new(start, src.len())).users()),
+                    }
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                out.push(SpannedTok { tok: Tok::SlashSlash, span: Span::new(i, i + 2) });
+                i += 2;
+            }
             b'/' => push1(&mut out, Tok::Slash, &mut i),
             b'%' => push1(&mut out, Tok::Percent, &mut i),
             b'+' => push1(&mut out, Tok::Plus, &mut i),
@@ -155,7 +183,14 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                 }
                 push1(&mut out, Tok::Minus, &mut i)
             }
-            b'=' => push1(&mut out, Tok::Eq, &mut i),
+            b'=' => {
+                push1(&mut out, Tok::Eq, &mut i);
+                i += (b.get(i) == Some(&b'=')) as usize; // `==`
+            }
+            b':' if b.get(i + 1) == Some(&b':') => {
+                out.push(SpannedTok { tok: Tok::ColonColon, span: Span::new(i, i + 2) });
+                i += 2;
+            }
             b'?' | b':' | b'@' | b'$' => {
                 let mut j = i + 1;
                 while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
@@ -228,7 +263,8 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                                 "unterminated string literal",
                                 Span::new(start, src.len()),
                             )
-                            .with_hint("close it with ' (a literal quote inside is written '')"))
+                            .with_hint("close it with ' (a literal quote inside is written '')")
+                            .users())
                         }
                         Some(b'\'') if b.get(i + 1) == Some(&b'\'') => {
                             s.push('\'');
@@ -248,10 +284,9 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                 }
                 out.push(SpannedTok { tok: Tok::Str(s), span: Span::new(start, i) });
             }
-            // "name", and SQLite's [name] and `name`: a doubled " or ` stands
-            // for itself; [ ] has no escape (a name with ] uses "…")
-            b'"' | b'[' | b'`' => {
-                let close = if b[i] == b'[' { b']' } else { b[i] };
+            // "name" and `name`: a doubled quote stands for itself
+            b'"' | b'`' => {
+                let close = b[i];
                 let mut s = String::new();
                 i += 1;
                 loop {
@@ -262,7 +297,7 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                                 Span::new(start, src.len()),
                             ))
                         }
-                        Some(&c) if c == close && close != b']' && b.get(i + 1) == Some(&close) => {
+                        Some(&c) if c == close && b.get(i + 1) == Some(&close) => {
                             s.push(close as char);
                             i += 2;
                         }
@@ -286,7 +321,7 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
             }
             b'0'..=b'9' | b'.' => {
                 let mut j = i;
-                while j < b.len() && b[j].is_ascii_digit() {
+                while j < b.len() && (b[j].is_ascii_digit() || (b[j] == b'_' && j > i && b.get(j + 1).is_some_and(u8::is_ascii_digit))) {
                     j += 1;
                 }
                 let mut is_float = false;
@@ -312,10 +347,18 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                         }
                     }
                 }
-                let text = &src[i..j];
+                // `0x1F`, `12abc`: never 0 or 12 under an alias
+                if b.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                    return Err(Diagnostic::new(format!("'{}' is not a number", &src[i..j + 1]), Span::new(i, j + 1)));
+                }
+                let text = src[i..j].replace('_', "");
                 let n: f64 = text.parse().map_err(|_| {
                     Diagnostic::new(format!("'{text}' is not a number"), Span::new(i, j))
                 })?;
+                // whole numbers are held as f64: past 2^53 one would be rounded
+                if !is_float && n > 9_007_199_254_740_992.0 {
+                    return Err(Diagnostic::new(format!("{text} is too big for a whole-number literal here"), Span::new(i, j)));
+                }
                 out.push(SpannedTok { tok: Tok::Number(n, is_float), span: Span::new(i, j) });
                 i = j;
             }

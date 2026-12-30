@@ -15,6 +15,7 @@ pub(super) fn eval_vec(b: &Bound, ctx: &GroupCtx) -> VV {
             Val::Float(*n)
         }),
         Bound::Str(s) => VV::const_val(Val::text(s.clone())),
+        Bound::Bool(b) => VV::const_val(Val::Bool(*b)),
         Bound::Null => VV::const_val(Val::Null),
         Bound::Set(_) => unreachable!("a set is only ever the second argument of in_set / exists_set"),
         Bound::Column { index, .. } => ctx.column(*index),
@@ -105,9 +106,10 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
             VV { data: Data::Bool(Rc::new(out)), valid: Some(Rc::new(valid)) }
         }
         Eq | Ne | Lt | Le | Gt | Ge => cmp_vec(op, a, b, rows),
+        IntDiv => unreachable!("the binder makes it Div"),
         Add | Sub | Mul | Mod | Div => {
             let valid = valid_and(rows, &a, &b);
-            if ty == Ty::Int {
+            if ty != Ty::Float {
                 // Fast slice-vs-const int arithmetic: Add/Sub share one loop,
                 // and non-zero const Div/Mod skip the bitmap clone & y==0 check.
                 if let (Data::I64(xs), Data::Const(Val::Int(c))) = (&a.data, &b.data) {
@@ -118,9 +120,23 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
                         match op {
                             Add | Sub => {
                                 let d = if op == Sub { c.wrapping_neg() } else { c };
-                                for i in 0..rows { out[i] = xs[i].wrapping_add(d); }
+                                let mut over = 0i64;
+                                for i in 0..rows {
+                                    let r = xs[i].wrapping_add(d);
+                                    over |= (r ^ xs[i]) & (r ^ d);
+                                    out[i] = r;
+                                }
+                                if over < 0 { overflow(); }
                             }
-                            Mul => for i in 0..rows { out[i] = xs[i].wrapping_mul(c); },
+                            Mul => {
+                                let most = i64::MAX / c.unsigned_abs().max(1).min(i64::MAX as u64) as i64;
+                                let mut over = false;
+                                for i in 0..rows {
+                                    over |= (xs[i] > most) | (xs[i] < -most);
+                                    out[i] = xs[i].wrapping_mul(c);
+                                }
+                                if over { overflow(); }
+                            }
                             Div => for i in 0..rows { out[i] = xs[i].wrapping_div(c); },
                             Mod => for i in 0..rows { out[i] = xs[i].wrapping_rem(c); },
                             _ => unreachable!(),
@@ -129,20 +145,26 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
                     }
                 }
                 if op != Div && op != Mod {
+                    let mut over = false;
                     let out: Vec<i64> = (0..rows)
                         .map(|i| {
                             let (x, y) = (a.i64_at(i), b.i64_at(i));
-                            match op {
-                                Add => x.wrapping_add(y),
-                                Sub => x.wrapping_sub(y),
-                                Mul => x.wrapping_mul(y),
+                            let (r, o) = match op {
+                                Add => x.overflowing_add(y),
+                                Sub => x.overflowing_sub(y),
+                                Mul => x.overflowing_mul(y),
                                 _ => unreachable!(),
-                            }
+                            };
+                            over |= o && bit(&valid, i);
+                            r
                         })
                         .collect();
+                    if over {
+                        overflow();
+                    }
                     return VV { data: Data::I64(Rc::new(out)), valid };
                 }
-                // SQLite: int/int truncates; /0 and %0 -> NULL
+                // `//` truncates; // 0 and % 0 are NULL
                 let mut v = to_bitmap(rows, &valid);
                 let out: Vec<i64> = (0..rows)
                     .map(|i| {
@@ -191,24 +213,23 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
                         .collect();
                     return VV { data: Data::F64(Rc::new(out)), valid };
                 }
-                let mut v = to_bitmap(rows, &valid);
                 let out: Vec<f64> = (0..rows)
                     .map(|i| {
                         let (x, y) = (a.f64_at(i), b.f64_at(i));
-                        if y == 0.0 {
-                            v[i / 8] &= !(1 << (i % 8));
-                            0.0
-                        } else if op == Div {
-                            x / y
-                        } else {
-                            x % y
-                        }
+                        let r = if op == Div { x / y } else { x % y };
+                        // x/0 is infinite; 0/0 and x%0 the one NaN, which sorts last
+                        if r.is_nan() { f64::NAN } else { r }
                     })
                     .collect();
-                VV { data: Data::F64(Rc::new(out)), valid: Some(Rc::new(v)) }
+                VV { data: Data::F64(Rc::new(out)), valid }
             }
         }
     }
+}
+
+#[cold]
+fn overflow() {
+    crate::udf::raise("whole-number arithmetic went past 64 bits".into());
 }
 
 pub(super) fn to_bitmap(rows: usize, valid: &Option<Rc<Vec<u8>>>) -> Vec<u8> {
@@ -256,7 +277,7 @@ pub(super) fn cmp_vec(op: BinOp, a: VV, b: VV, rows: usize) -> VV {
         // ordered comparison vs literal: per-code truth table
         let table: Vec<u8> =
             dict.iter().map(|s| cmp_ord(op, s.as_str().cmp(lit.as_str())) as u8).collect();
-        let out: Vec<u8> = codes.iter().map(|&c| table[c as usize]).collect();
+        let out: Vec<u8> = codes.iter().map(|&c| table.get(c as usize).copied().unwrap_or(0)).collect();
         return VV { data: Data::Bool(Rc::new(out)), valid: a.valid.clone() };
     }
     // numeric lane vs literal: specialized loops — the generic per-row
@@ -276,13 +297,14 @@ pub(super) fn cmp_vec(op: BinOp, a: VV, b: VV, rows: usize) -> VV {
         }
     }
     fn cmp_f64(op: BinOp, xs: &[f64], lit: f64) -> Vec<u8> {
+        let lit = lit + 0.0; // -0.0 is 0.0
         match op {
-            BinOp::Eq => fill(xs, |x| x.total_cmp(&lit).is_eq()),
-            BinOp::Ne => fill(xs, |x| x.total_cmp(&lit).is_ne()),
-            BinOp::Lt => fill(xs, |x| x.total_cmp(&lit).is_lt()),
-            BinOp::Le => fill(xs, |x| x.total_cmp(&lit).is_le()),
-            BinOp::Gt => fill(xs, |x| x.total_cmp(&lit).is_gt()),
-            BinOp::Ge => fill(xs, |x| x.total_cmp(&lit).is_ge()),
+            BinOp::Eq => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_eq()),
+            BinOp::Ne => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_ne()),
+            BinOp::Lt => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_lt()),
+            BinOp::Le => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_le()),
+            BinOp::Gt => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_gt()),
+            BinOp::Ge => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_ge()),
             _ => unreachable!("cmp op"),
         }
     }
@@ -334,7 +356,7 @@ pub(super) fn cmp_vec(op: BinOp, a: VV, b: VV, rows: usize) -> VV {
     if numeric(&a.data) && numeric(&b.data) {
         let valid = valid_and(rows, &a, &b);
         let out: Vec<u8> =
-            (0..rows).map(|i| cmp_ord(op, a.f64_at(i).total_cmp(&b.f64_at(i))) as u8).collect();
+            (0..rows).map(|i| cmp_ord(op, (a.f64_at(i) + 0.0).total_cmp(&(b.f64_at(i) + 0.0))) as u8).collect();
         return VV { data: Data::Bool(Rc::new(out)), valid };
     }
     // generic (text/text, codes/codes, …)
@@ -346,7 +368,7 @@ pub(super) fn cmp_vec(op: BinOp, a: VV, b: VV, rows: usize) -> VV {
         }
         let r = match (a.text_at(i), b.text_at(i)) {
             (Some(x), Some(y)) => cmp_ord(op, x.cmp(&y)),
-            _ => cmp_ord(op, a.f64_at(i).total_cmp(&b.f64_at(i))),
+            _ => cmp_ord(op, (a.f64_at(i) + 0.0).total_cmp(&(b.f64_at(i) + 0.0))),
         };
         out[i] = r as u8;
     }
@@ -378,7 +400,18 @@ pub(super) fn like_fold_str(s: &str) -> String {
     s.chars().map(like_fold).collect()
 }
 
-/// SQL LIKE (%/_ wildcards, case-insensitive through like_fold)
+/// LIKE, which minds case: the shape's needle against the string.
+pub(super) fn like_exact(shape: &LikeShape, s: &str, pattern: &str) -> bool {
+    match shape {
+        LikeShape::Contains(n) => s.contains(n.as_str()),
+        LikeShape::Prefix(n) => s.starts_with(n.as_str()),
+        LikeShape::Suffix(n) => s.ends_with(n.as_str()),
+        LikeShape::Exact(n) => s == n,
+        LikeShape::General => like_rec(&pattern.chars().collect::<Vec<_>>(), &s.chars().collect::<Vec<_>>()),
+    }
+}
+
+/// ILIKE (%/_ wildcards, case-insensitive through like_fold)
 pub(super) fn like_match(pattern: &str, s: &str) -> bool {
     let p: Vec<char> = pattern.chars().map(like_fold).collect();
     let sc: Vec<char> = s.chars().map(like_fold).collect();
@@ -405,8 +438,8 @@ pub(super) fn unmark(c: char) -> char {
     }
 }
 
-/// SQLite GLOB: case-sensitive; `*` any run, `?` one character, `[…]` one
-/// of a set (`a-z` ranges, `^` negates, a leading `]` is literal).
+/// GLOB: case-sensitive; `*` any run, `?` one character, `[…]` one
+/// of a set (`a-z` ranges, `!` negates, a leading `]` is literal).
 pub(super) fn glob_match(p: &[char], s: &[char]) -> bool {
     match p.first() {
         None => s.is_empty(),
@@ -414,7 +447,7 @@ pub(super) fn glob_match(p: &[char], s: &[char]) -> bool {
         Some('?') => !s.is_empty() && glob_match(&p[1..], &s[1..]),
         Some('[') => {
             let Some(&c) = s.first() else { return false };
-            let neg = p.get(1) == Some(&'^');
+            let neg = p.get(1) == Some(&'!');
             let mut i = 1 + neg as usize;
             let (mut hit, mut first) = (false, true);
             loop {
@@ -500,6 +533,11 @@ impl LikeShape {
 }
 
 pub(super) fn classify_like(p: &str) -> LikeShape {
+    classify(p, true)
+}
+
+/// `fold`: the needle folded, for ILIKE; as written for LIKE.
+pub(super) fn classify(p: &str, fold: bool) -> LikeShape {
     let inner_has_wildcard = |s: &str| s.contains('%') || s.contains('_');
     let starts = p.starts_with('%');
     let ends = p.ends_with('%') && p.len() >= 2;
@@ -513,7 +551,7 @@ pub(super) fn classify_like(p: &str) -> LikeShape {
         return LikeShape::General;
     }
     // an escaped wildcard is its literal character in a needle
-    let needle = like_fold_str(core).chars().map(unmark).collect();
+    let needle = if fold { like_fold_str(core) } else { core.to_string() }.chars().map(unmark).collect();
     match (starts, ends) {
         (true, true) => LikeShape::Contains(needle),
         (true, false) => LikeShape::Suffix(needle),
@@ -522,15 +560,33 @@ pub(super) fn classify_like(p: &str) -> LikeShape {
     }
 }
 
-/// Char-based substring matching scalar_fn's SQLite semantics (start is
-/// already 0-based and clamped; None len = to end).
-pub(super) fn substr_str(s: &str, start: usize, len: Option<usize>) -> String {
+/// substr(s, start[, len]) by characters, as DuckDB counts: from 1; a
+/// negative start from the end; a negative length to the left of the start.
+pub(super) fn substr_str(s: &str, start: i64, len: Option<i64>) -> String {
     let (b0, b1) = substr_bounds(s, start, len);
     s[b0..b1].to_string()
 }
 
 /// Byte bounds of the char-based substring (empty range when out of bounds).
-pub(super) fn substr_bounds(s: &str, start: usize, len: Option<usize>) -> (usize, usize) {
+pub(super) fn substr_bounds(s: &str, start: i64, len: Option<i64>) -> (usize, usize) {
+    let (start, len) = if start >= 1 && len.is_none_or(|l| l >= 0) {
+        (start as usize - 1, len.map(|l| l as usize))
+    } else {
+        let n = s.chars().count() as i64;
+        let at = if start > 0 { start - 1 } else if start < 0 { n.saturating_add(start) } else { -1 };
+        if n > 0 && at > n && len.is_some_and(|l| l < 0) {
+            // DuckDB counts from the end of the text or from `start`, by
+            // whether any row of the column is not ASCII
+            crate::udf::raise("substr: a negative length from past the end".into());
+        }
+        let (lo, hi) = match len {
+            None => (at, n),
+            Some(l) if l >= 0 => (at, at.saturating_add(l)),
+            Some(l) => (at.saturating_add(l), at),
+        };
+        let (lo, hi) = (lo.clamp(0, n), hi.clamp(0, n));
+        (lo as usize, Some((hi - lo).max(0) as usize))
+    };
     let Some((b0, _)) = s.char_indices().nth(start) else {
         return (0, 0);
     };
@@ -592,7 +648,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 let matches = |s: &str| glob_match(&p, &s.chars().collect::<Vec<_>>()) as u8;
                 if let Data::Codes { codes, dict } = &a.data {
                     let table: Vec<u8> = dict.iter().map(|s| matches(s)).collect();
-                    let out: Vec<u8> = codes.iter().map(|&c| table[c as usize]).collect();
+                    let out: Vec<u8> = codes.iter().map(|&c| table.get(c as usize).copied().unwrap_or(0)).collect();
                     return VV { data: Data::Bool(Rc::new(out)), valid: a.valid.clone() };
                 }
             }
@@ -618,9 +674,10 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             let hi = eval_vec(&args[2], ctx);
             if let (Data::F64(xs), Data::Const(lo_c), Data::Const(hi_c)) = (&x.data, &lo.data, &hi.data) {
                 if let (Some(lo_f), Some(hi_f)) = (lo_c.as_f64(), hi_c.as_f64()) {
+                    let (lo_f, hi_f) = (lo_f + 0.0, hi_f + 0.0); // -0.0 is 0.0
                     let mut out = vec![0u8; rows];
                     for i in 0..rows {
-                        let v = xs[i];
+                        let v = xs[i] + 0.0;
                         out[i] = (v.total_cmp(&lo_f) != core::cmp::Ordering::Less
                             && v.total_cmp(&hi_f) != core::cmp::Ordering::Greater) as u8;
                     }
@@ -647,7 +704,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                         .iter()
                         .map(|s| lits.iter().any(|l| *l == s.as_str()) as u8)
                         .collect();
-                    let out: Vec<u8> = codes.iter().map(|&c| table[c as usize]).collect();
+                    let out: Vec<u8> = codes.iter().map(|&c| table.get(c as usize).copied().unwrap_or(0)).collect();
                     return VV { data: Data::Bool(Rc::new(out)), valid: needle.valid.clone() };
                 }
             }
@@ -679,7 +736,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 if let Some(lits) = lits {
                     let mut out = vec![0u8; rows];
                     for i in 0..rows {
-                        out[i] = lits.iter().any(|l| xs[i].total_cmp(l).is_eq()) as u8;
+                        out[i] = lits.iter().any(|l| (xs[i] + 0.0).total_cmp(&(l + 0.0)).is_eq()) as u8;
                     }
                     return VV { data: Data::Bool(Rc::new(out)), valid: needle.valid.clone() };
                 }
@@ -715,6 +772,63 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             VV { data: Data::Bool(Rc::new(out)), valid: Some(Rc::new(valid)) }
         }
         "like" => {
+            let a = eval_vec(&args[0], ctx);
+            let pat = eval_vec(&args[1], ctx);
+            if let Data::Const(Val::Text(p)) = &pat.data {
+                let shape = classify(p, false);
+                if let Data::Codes { codes, dict } = &a.data {
+                    let table: Vec<u8> = dict.iter().map(|s| like_exact(&shape, s, p) as u8).collect();
+                    let out: Vec<u8> = codes.iter().map(|&c| table.get(c as usize).copied().unwrap_or(0)).collect();
+                    return VV { data: Data::Bool(Rc::new(out)), valid: a.valid.clone() };
+                }
+                if let Data::Text(texts) = &a.data {
+                    let out: Vec<u8> = texts[..rows].iter().map(|s| like_exact(&shape, s, p) as u8).collect();
+                    return VV { data: Data::Bool(Rc::new(out)), valid: a.valid.clone() };
+                }
+            }
+            let valid = valid_and(rows, &a, &pat);
+            let mut out = vec![0u8; rows];
+            for (i, o) in out.iter_mut().enumerate() {
+                if bit(&valid, i) {
+                    if let (Some(s), Some(p)) = (a.text_at(i), pat.text_at(i)) {
+                        *o = like_exact(&LikeShape::General, &s, &p) as u8;
+                    }
+                }
+            }
+            VV { data: Data::Bool(Rc::new(out)), valid }
+        }
+        "$checked" => {
+            let v = eval_vec(&args[0], ctx);
+            let range = match (args.get(3), args.get(4)) {
+                (Some(Bound::Number(lo, _)), Some(Bound::Number(hi, _))) => Some((*lo as i64, *hi as i64)),
+                _ => None,
+            };
+            if (v.valid.is_none() && !matches!(v.data, Data::Const(_)) && range.is_none()) || rows == 0 {
+                return v;
+            }
+            let src = eval_vec(&args[1], ctx);
+            let ok = |i: usize| v.is_valid(i) && range.is_none_or(|(lo, hi)| (lo..=hi).contains(&v.i64_at(i)));
+            let bad = |i: usize| src.is_valid(i) && !ok(i);
+            let used = |i: usize| match &ctx.raise {
+                Raise::No => false,
+                Raise::All => true,
+                Raise::Kept(k) => k[i] != 0,
+            };
+            if let (Some(i), Bound::Str(what)) = ((0..rows).find(|&i| used(i) && bad(i)), &args[2]) {
+                let shown = match lane_val(&src, i) {
+                    Val::Text(s) => format!("'{s}'"),
+                    Val::Int(x) => x.to_string(),
+                    Val::Float(x) => crate::sql::binder::number_text(x, true),
+                    _ => String::new(),
+                };
+                crate::udf::raise(format!("{what} {shown}"));
+            }
+            if range.is_none() {
+                return v;
+            }
+            lanes_to_vv(rows, ty, &mut |i| if ok(i) { lane_val(&v, i) } else { Val::Null })
+        }
+        "ilike" => {
             // direct plain-text column vs constant contains-pattern: scan the
             // contiguous byte blob ONCE (SIMD on wasm), walking offsets along
             // the hits — no per-string calls, no String materialization
@@ -787,7 +901,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 // pattern evaluated once per dictionary entry — and once per
                 // dictionary, not per row group (dict_like_table)
                 let table = dict_like_table(dict, p);
-                let out: Vec<u8> = codes.iter().map(|&c| table[c as usize]).collect();
+                let out: Vec<u8> = codes.iter().map(|&c| table.get(c as usize).copied().unwrap_or(0)).collect();
                 return VV { data: Data::Bool(Rc::new(out)), valid: a.valid.clone() };
             }
             // string lanes vs constant pattern: literal fast paths (%x% / x% /
@@ -930,13 +1044,13 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 _ => None,
             };
             if let (Some(sf), Some(lf)) = (start_lit, len_lit) {
-                let start = (sf as i64 - 1).max(0) as usize;
-                let len = lf.map(|f| f as usize);
+                let start = sf as i64;
+                let len = lf.map(|f| f as i64);
                 // per-dictionary-entry, then per-row Rc clones
                 if let Data::Codes { codes, dict } = &a.data {
                     let table: Vec<VStr> =
                         dict.iter().map(|s| Rc::new(substr_str(s, start, len))).collect();
-                    let out: Vec<VStr> = codes.iter().map(|&c| table[c as usize].clone()).collect();
+                    let out: Vec<VStr> = codes.iter().map(|&c| table.get(c as usize).cloned().unwrap_or_default()).collect();
                     return VV { data: Data::Text(Rc::new(out)), valid: a.valid.clone() };
                 }
                 // straight over the string lane: one output allocation per row
@@ -964,12 +1078,12 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             if let Bound::Call { func, args: sargs, .. } = &args[0] {
                 if func.name == "substr" {
                     let start_lit = match sargs.get(1) {
-                        Some(Bound::Number(f, _)) => Some((*f as i64 - 1).max(0) as usize),
+                        Some(Bound::Number(f, _)) => Some(*f as i64),
                         _ => None,
                     };
-                    let len_lit: Option<Option<usize>> = match sargs.get(2) {
+                    let len_lit: Option<Option<i64>> = match sargs.get(2) {
                         None => Some(None),
-                        Some(Bound::Number(f, _)) => Some(Some(*f as usize)),
+                        Some(Bound::Number(f, _)) => Some(Some(*f as i64)),
                         _ => None,
                     };
                     if let (Bound::Column { index, .. }, Some(start), Some(len)) =
@@ -995,7 +1109,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                                 let (b0, b1) = substr_bounds(cs, start, len);
                                 let piece = cs[b0..b1].trim();
                                 if want_int {
-                                    if let Ok(x) = piece.parse::<i64>() {
+                                    if let Some(x) = text_int(piece) {
                                         outi[i] = x;
                                         valid[i / 8] |= 1 << (i % 8);
                                     }
@@ -1024,7 +1138,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                             if !a.is_valid(i) {
                                 continue;
                             }
-                            if let Ok(x) = texts[i].trim().parse::<i64>() {
+                            if let Some(x) = text_int(texts[i].trim()) {
                                 out[i] = x;
                                 valid[i / 8] |= 1 << (i % 8);
                             }
@@ -1036,7 +1150,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                             if !a.is_valid(i) {
                                 continue;
                             }
-                            if let Ok(x) = texts[i].trim().parse::<f64>() {
+                            if let Some(x) = text_float(&texts[i]) {
                                 out[i] = x;
                                 valid[i / 8] |= 1 << (i % 8);
                             }
@@ -1047,7 +1161,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 // dictionary column: parse each distinct value once
                 Data::Codes { codes, dict } => {
                     let table: Vec<Option<f64>> =
-                        dict.iter().map(|s| s.trim().parse::<f64>().ok()).collect();
+                        dict.iter().map(|s| text_float(s)).collect();
                     let mut valid = vec![0u8; (rows + 7) / 8];
                     let mut outf = vec![0f64; rows];
                     for i in 0..rows {
@@ -1055,6 +1169,10 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                             continue;
                         }
                         if let Some(x) = table[codes[i] as usize] {
+                            let x = if want_int { x.round() } else { x };
+                            if want_int && !fits_i64(x) {
+                                continue;
+                            }
                             outf[i] = x;
                             valid[i / 8] |= 1 << (i % 8);
                         }
@@ -1067,8 +1185,18 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                     }
                 }
                 Data::F64(v) if want_int => {
-                    let out: Vec<i64> = v.iter().map(|&x| x as i64).collect();
-                    VV { data: Data::I64(Rc::new(out)), valid: a.valid.clone() }
+                    // half to even, as DuckDB's cast of a double
+                    let out: Vec<i64> = v.iter().map(|&x| x.round_ties_even() as i64).collect();
+                    let valid = if v.iter().all(|&x| fits_i64(x)) {
+                        a.valid.clone()
+                    } else {
+                        let mut bits = to_bitmap(rows, &a.valid);
+                        for (i, _) in v.iter().take(rows).enumerate().filter(|(_, x)| !fits_i64(**x)) {
+                            bits[i / 8] &= !(1 << (i % 8));
+                        }
+                        Some(Rc::new(bits))
+                    };
+                    VV { data: Data::I64(Rc::new(out)), valid }
                 }
                 Data::I64(v) if !want_int => {
                     let out: Vec<f64> = v.iter().map(|&x| x as f64).collect();
@@ -1108,7 +1236,9 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             if let Some(d) = dict_arg.filter(|&d| {
                 // `eval_dict_scalar` maps NULL rows in `items[d]` to NULL;
                 // `nullif(x, y)` is not strict in its second argument.
+                // concat(), greatest() and least() skip NULLs
                 !(name == "nullif" && d != 0)
+                    && !matches!(name, "concat" | "greatest" | "least")
                     && matches!(&items[d].data, Data::Codes { dict, .. } if dict.len() <= rows)
                     && items.iter().enumerate().all(|(i, v)| i == d || matches!(v.data, Data::Const(_)))
             }) {
@@ -1124,6 +1254,44 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             })
         }
     }
+}
+
+#[inline]
+pub(super) fn fits_i64(x: f64) -> bool {
+    (-9223372036854775808.0..9223372036854775808.0).contains(&x)
+}
+
+/// Text as a whole number: `'2.5'` is 3, `'1e3'` 1000.
+pub(super) fn text_int(s: &str) -> Option<i64> {
+    let n = s.parse::<i64>().ok().or_else(|| s.parse::<f64>().ok().map(f64::round).filter(|x| fits_i64(*x)).map(|x| x as i64));
+    if n.is_none() && crate::sql::binder::odd_number(s) {
+        odd_text(s);
+    }
+    n
+}
+
+/// Text as a double.
+pub(super) fn text_float(s: &str) -> Option<f64> {
+    let n = s.trim().parse::<f64>().ok();
+    if n.is_none() && crate::sql::binder::odd_number(s) {
+        odd_text(s);
+    }
+    n
+}
+
+/// Text as a date or timestamp, in ms.
+pub(super) fn text_when(s: &str) -> Option<i64> {
+    let ms = crate::sql::binder::parse_when(s);
+    if ms.is_none() && crate::sql::binder::odd_when(s) {
+        odd_text(s);
+    }
+    ms
+}
+
+/// DuckDB reads it and this does not: no answer, rather than NULL.
+#[cold]
+fn odd_text(s: &str) {
+    crate::udf::raise(format!("text not read here: '{s}'"));
 }
 
 #[inline(never)]

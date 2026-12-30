@@ -89,7 +89,7 @@ fn plain_sorted_and_grouped_paths_keep_codes() {
     let (codes, _, _) = dict_col(&mut t, "select region from t order by year, capacity");
     assert_eq!(codes[..4], [0, 0, 1, 1], "years 2000,2000,2001,2001");
     assert_eq!(text_rows(&mut t, "select region from t order by year, capacity"),
-        ["eu", "eu", "us", "us", "eu", "NULL", "asia", "asia", "us", "eu"]);
+        ["eu", "eu", "us", "us", "eu", "NULL", "asia", "asia", "eu", "us"]);
     // aggregate: a selected GROUP BY key comes off the group table's codes
     let (codes, valid, _) = dict_col(&mut t, "select region, count(*) as n from t group by region order by n desc");
     assert_eq!(codes[..3], [0, 1, 2], "eu 4, us 3, asia 2 — then the NULL group");

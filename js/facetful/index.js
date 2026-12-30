@@ -36,7 +36,7 @@ export class Facetful {
    */
   static start({
     build = "full", wasmUrl, moduleUrls, moduleTimeoutMs, workerUrl, hyparquetUrl,
-    udfs = true, maxHandles, strictTables = false, prefetch = false,
+    udfs = true, maxHandles, strictTables = false, prefetch = false, duckdb = false,
   } = {}) {
     const selection = prefetchSelection(prefetch);
     // each file a literal `new URL(...)`, so bundlers copy them all and a
@@ -61,6 +61,7 @@ export class Facetful {
       ? new Worker(workerUrl, { type: "module" })
       : new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     const db = new Facetful(worker);
+    db._duckdbOptions = duckdb;
     /** undefined until `ready` */
     db.build = undefined;
     db.ready = db
@@ -85,7 +86,11 @@ export class Facetful {
       const p = this._pending.get(id);
       if (!p) return;
       this._pending.delete(id);
-      if (msg.error) return p.reject(new Error(msg.error));
+      if (msg.error) {
+        const err = new Error(msg.error);
+        if (msg.unsupported) Object.assign(err, { unsupported: true, sql: msg.sql });
+        return p.reject(err);
+      }
       p.resolve(msg);
       // Send the hint in a later task, after the result has reached the
       // caller. Never compete with the initial worker, image or query.
@@ -211,7 +216,42 @@ export class Facetful {
    * persisted table is `materialize("x", "select … from t join dims d using (k)")`.
    */
   async materialize(name, sql, { table, persist, params } = {}) {
-    return this._call({ cmd: "materialize", name, sql, table, persist, params });
+    try {
+      return await this._call({ cmd: "materialize", name, sql, table, persist, params });
+    } catch (e) {
+      const duckdb = e.unsupported && (await this.duckdb());
+      if (!duckdb) throw e;
+      const r = await duckdb.run(e.sql ?? (await this._bind(sql, params)), { table, refusal: e });
+      const { rows, bytes } = await this._call({ cmd: "compile", name, persist, rows: r.rowCount, columns: r.columns });
+      return { rows, bytes, elapsedMs: r.elapsedMs, engine: "duckdb" };
+    }
+  }
+
+  /**
+   * The DuckDB tier, or null when the page did not ask for it (`duckdb` in
+   * start's options). Its worker, and the 3 MB engine in it, load the first
+   * time something needs them: a query facetful passes on, `openDuckDB`, or
+   * `(await db.duckdb()).start()` to have it ready.
+   */
+  async duckdb() {
+    if (!this._duckdbOptions) return null;
+    this._duckdb ??= import("./duckdb.js").then(({ DuckDBTier }) => new DuckDBTier(this, this._duckdbOptions));
+    return this._duckdb;
+  }
+
+  /**
+   * Open a .duckdb file (ArrayBuffer) as `name`, as it is. Its tables are
+   * queried like any others, by DuckDB; `materialize("plants", "from
+   * file_table")` makes one a facetful table, for facets and search.
+   */
+  async openDuckDB(name, buffer) {
+    const duckdb = await this.duckdb();
+    if (!duckdb) throw new Error("openDuckDB needs the DuckDB tier: Facetful.start({ duckdb: … })");
+    return duckdb.openFile(name, buffer);
+  }
+
+  async _bind(sql, params) {
+    return params == null ? sql : (await this._call({ cmd: "bind", sql, params })).sql;
   }
 
   /**
@@ -338,15 +378,36 @@ export class Facetful {
    *  `dictText` (true | "all"): text columns come back as codes + a dictionary
    *  on `columnRaw` — true for the image's dictionary columns (free), "all"
    *  for any text column where that pays (a hash pass); rows()/column() still
-   *  return strings. */
-  async query(sql, { table, dictText, params } = {}) {
+   *  return strings. A query past facetful goes to DuckDB when the page
+   *  has that tier (`duckdb` in start's options); `engine` holds it to one of
+   *  the two, and `result.engine` says which answered. */
+  async query(sql, { table, dictText, params, engine } = {}) {
+    if (engine && engine !== "facetful" && engine !== "duckdb") throw new TypeError(`engine: "facetful" or "duckdb", not ${JSON.stringify(engine)}`);
     if (Array.isArray(sql)) {
       // a batch: one message, one engine call; facet-shaped statements fuse
-      const { results } = await this._call({ cmd: "queryBatch", sqls: sql, table, dictText, params });
-      return results.map((r) => new Result(r));
+      if (engine !== "duckdb") {
+        try {
+          const { results } = await this._call({ cmd: "queryBatch", sqls: sql, table, dictText, params });
+          return results.map((r) => new Result(r));
+        } catch (e) {
+          if (!e.unsupported || engine || !this._duckdbOptions) throw e;
+        }
+      }
+      return Promise.all(sql.map((q) => this.query(q, { table, dictText, params, engine })));
     }
-    const { result } = await this._call({ cmd: "query", sql, table, dictText, params });
-    return new Result(result);
+    if (engine === "duckdb") {
+      const duckdb = await this.duckdb();
+      if (!duckdb) throw new Error('engine: "duckdb" needs the DuckDB tier: Facetful.start({ duckdb: … })');
+      return new Result(await duckdb.run(await this._bind(sql, params), { table }));
+    }
+    try {
+      const { result } = await this._call({ cmd: "query", sql, table, dictText, params });
+      return new Result(result);
+    } catch (e) {
+      const duckdb = e.unsupported && !engine && (await this.duckdb());
+      if (!duckdb) throw e;
+      return new Result(await duckdb.run(e.sql, { table, refusal: e }));
+    }
   }
 
   /**
@@ -368,6 +429,7 @@ export class Facetful {
   close() {
     clearTimeout(this._prefetchTimer);
     this._worker.terminate();
+    this._duckdb?.then((d) => d.close());
   }
 }
 
@@ -442,7 +504,14 @@ const dec = new TextDecoder();
 
 export class Result {
   constructor(r) {
-    this.columns = r.columns.map((c) => ({ name: c.name, kind: c.kind }));
+    // from DuckDB: also its type, and `inexact` where a whole number was
+    // past 2^53 and rounded
+    this.columns = r.columns.map((c) => ({ name: c.name, kind: c.kind, ...(c.type && { type: c.type }), ...(c.inexact && { inexact: true }) }));
+    /** which engine answered: "facetful" or "duckdb" */
+    this.engine = r.engine ?? "facetful";
+    /** why it went to DuckDB, and what was copied there for it */
+    if (r.reason) this.reason = r.reason;
+    if (r.copied) this.copied = r.copied;
     this.rowCount = r.rowCount;
     this.stats = r.stats;
     this.elapsedMs = r.elapsedMs;

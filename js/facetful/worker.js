@@ -22,6 +22,24 @@ const loading = new Map();
 // register under a name for FROM / JOIN from other tables' queries
 const setTable = (name, handle) => { tables.set(name, handle); engine.catalogRegister(name, handle); };
 let lastTable = null;
+// tables only DuckDB has (of an open .duckdb file), lowercased: a query that
+// mentions one goes up before a FROM here can take it for the loaded table
+let onlyDuckDB = [];
+function notOnlyDuckDB(sql, table) {
+  if (!onlyDuckDB.length) return;
+  const text = sql.toLowerCase();
+  if (!table || onlyDuckDB.some((n) => text.includes(n) && !tables.has(n))) {
+    throw Object.assign(new QueryError("this query reads a table that is in a DuckDB file"), { unsupported: true });
+  }
+}
+/** A result's columns as compileTable takes them. */
+const compilable = (rows, columns) =>
+  columns.map((c) => {
+    const validity = Uint8Array.from({ length: rows }, (_, i) => (c.validity[i >> 3] >> (i & 7)) & 1);
+    if (c.kind === "text") return { name: c.name, kind: "text", offsets: c.offsets, bytes: c.bytes, validity };
+    const temporal = c.kind === "date" || c.kind === "timestamp" ? c.kind : undefined;
+    return { name: c.name, kind: "num", data: Float64Array.from(c.values), isInt: c.kind === "int" || c.kind === "bool", temporal, validity };
+  });
 
 // Retained results (prepare): id -> { h, sql }. A pool of maxHandles (set at
 // init): when it is full prepare is refused, naming the open statements, so
@@ -30,6 +48,7 @@ let lastTable = null;
 const handles = new Map();
 let nextHandle = 1;
 let maxHandles = 5;
+let strictTables = false;
 function useHandle(id) {
   const e = handles.get(id);
   if (!e) throw new Error(`result handle ${id} is closed`);
@@ -341,6 +360,7 @@ async function sha256hex(buffer) {
 async function handleMessage(e, { startEngine = instantiate, indexReady, loadGeneral } = {}) {
   const { id, cmd } = e.data;
   const reply = (msg, transfer = []) => postMessage({ id, ...msg }, transfer);
+  let bound; // the SQL with its parameters in it, for DuckDB
   try {
     if (cmd === "init") {
       if (initSent) throw new Error("the engine is already started: one init per worker");
@@ -357,7 +377,8 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
         // the ready-made functions (udfs.js) are on by default: they cost
         // nothing until a query calls one, and agents expect date_trunc to exist
         if (e.data.udfs !== false) for (const u of builtinUdfs) started.registerFunction(u.name, u.signature, u.fn);
-        if (e.data.strictTables) started.setStrictTables(true);
+        strictTables = !!e.data.strictTables;
+        if (strictTables) started.setStrictTables(true);
         engine = started;
         engineSettle.resolve(engine);
       } catch (err) {
@@ -476,9 +497,10 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       // derived table: run the query on the source table, compile its result
       // into a new in-memory table under `name`; optionally persist the image
       const src = e.data.table ? tables.get(e.data.table) : lastTable;
+      notOnlyDuckDB(e.data.sql, src);
       if (!src) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
       const t0 = performance.now();
-      const img = engine.materialize(src, engine.bind(e.data.sql, e.data.params));
+      const img = engine.materialize(src, (bound = engine.bind(e.data.sql, e.data.params)));
       let bytes = 0;
       if (e.data.persist) {
         const image = engine.imageBytes(img);
@@ -488,6 +510,43 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       const { handle, rows } = engine.openImage(img);
       setTable(e.data.name, handle);
       reply({ ok: true, rows, bytes, elapsedMs: performance.now() - t0 });
+    } else if (cmd === "compile") {
+      // a result from elsewhere (DuckDB) as a table here
+      const img = engine.compileTable(e.data.rows, compilable(e.data.rows, e.data.columns));
+      let bytes = 0;
+      if (e.data.persist) {
+        const image = engine.imageBytes(img);
+        bytes = image.byteLength;
+        await opfsWrite(e.data.persist, image);
+      }
+      const { handle, rows } = engine.openImage(img);
+      setTable(e.data.name, handle);
+      reply({ ok: true, rows, bytes });
+    } else if (cmd === "bind") {
+      reply({ ok: true, sql: engine.bind(e.data.sql, e.data.params) });
+    } else if (cmd === "onlyDuckDB") {
+      onlyDuckDB = e.data.names.map((n) => n.toLowerCase());
+      reply({ ok: true });
+    } else if (cmd === "schemas") {
+      // what the names in a FROM are here: a loaded table's, or (as a query
+      // reads them) any other name for the queried table
+      const queried = e.data.table ? tables.get(e.data.table) : lastTable;
+      const schemas = [];
+      for (const name of e.data.names) {
+        const own = [...tables.keys()].find((t) => t.toLowerCase() === name.toLowerCase());
+        if (own === undefined && (onlyDuckDB.includes(name.toLowerCase()) || strictTables || !queried)) continue;
+        const handle = own === undefined ? queried : tables.get(own);
+        const columns = engine.schema(handle);
+        schemas.push({ name, handle, version: `${handle}:${columns.length}`, columns });
+      }
+      reply({ ok: true, schemas });
+    } else if (cmd === "exportColumns") {
+      const list = e.data.columns.map((n) => `"${n.replaceAll('"', '""')}"`).join(", ");
+      // by its own name: any other could be some other loaded table's
+      const name = [...tables].find(([, h]) => h === e.data.handle)?.[0];
+      if (name === undefined) throw new Error("the table was replaced while DuckDB was copying it");
+      const result = engine.query(e.data.handle, `select ${list} from "${name.replaceAll('"', '""')}"`, { dictText: true });
+      reply({ ok: true, result }, transferables(result));
     } else if (cmd === "registerFunction") {
       // functions don't cross postMessage: `source` is the function's text (an
       // expression — an arrow function, or an IIFE returning one for state)
@@ -618,10 +677,12 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       reply({ ok: true });
     } else if (cmd === "queryBatch" || cmd === "query") {
       const handle = e.data.table ? tables.get(e.data.table) : lastTable;
-      if (!handle) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
-      const t0 = performance.now();
       const batch = cmd === "queryBatch";
       const sqls = (batch ? e.data.sqls : [e.data.sql]).map((s) => engine.bind(s, e.data.params));
+      if (!batch) bound = sqls[0];
+      for (const s of sqls) notOnlyDuckDB(s, handle);
+      if (!handle) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
+      const t0 = performance.now();
       const opts = { dictText: e.data.dictText ?? false };
       let results;
       if (loadGeneral) {
@@ -641,6 +702,7 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
     reply({
       error: String(err && err.message ? err.message : err),
       isQueryError: err instanceof QueryError,
+      ...(err?.unsupported && { unsupported: true, sql: bound }),
     });
   }
 }

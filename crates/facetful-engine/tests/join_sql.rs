@@ -142,10 +142,10 @@ fn chained_joins_and_joins_to_ctes() {
          left join dims d on t.cat = d.cat \
          group by t.cat, p.n_cat, d.label order by t.cat");
     assert_eq!(rows, vec![
-        vec!["Null", "Null", "Null"],
         vec!["Text(\"asia\")", "Int(2)", "Text(\"C\")"],
         vec!["Text(\"eu\")", "Int(2)", "Text(\"A\")"],
         vec!["Text(\"us\")", "Int(3)", "Text(\"B\")"],
+        vec!["Null", "Null", "Null"],
     ]);
     // join to a subquery
     assert_eq!(

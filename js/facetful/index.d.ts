@@ -11,16 +11,16 @@ export interface OpenOptions {
    *  to false. The single-file builds ignore it. */
   prefetch?: boolean | readonly RuntimeModule[];
   /**
-   * Which engine to load, gzipped size in brackets: "full" (about 310 KB)
-   * has everything; "sql" (about 245 KB) leaves out search() and the word
-   * index; "lite" (about 210 KB) also leaves out joins, CTEs, subqueries,
+   * Which engine to load, gzipped size in brackets: "full" (about 340 KB)
+   * has everything; "sql" (about 275 KB) leaves out search() and the word
+   * index; "lite" (about 235 KB) also leaves out joins, CTEs, subqueries,
    * materialize and Parquet, and runs single-table queries over
    * images. Default "full". Calling what a build leaves out is an error
    * naming the build that has it.
    *
-   * "auto" (new) does everything "full" does from a base of about 130 KB,
+   * "auto" (new) does everything "full" does from a base of about 147 KB,
    * enough for facets, counts and sums. The search module (about 50 KB) and
-   * the general module (about 145 KB: other SQL, `prepare`, joins, Parquet)
+   * the general module (about 151 KB: other SQL, `prepare`, joins, Parquet)
    * download when a call first needs them.
    */
   build?: "full" | "sql" | "lite" | "auto";
@@ -49,6 +49,45 @@ export interface OpenOptions {
   /** a FROM or JOIN name that is no CTE and no loaded table is an error
    *  (default false: it reads the queried table, whatever it is called) */
   strictTables?: boolean;
+  /**
+   * Answer SQL facetful does not run (window functions, lists, PIVOT, …) with
+   * a small DuckDB, in a worker of its own. It downloads (3.2 MB brotli) the
+   * first time a query needs it. True finds `facetful-duckdb` beside this
+   * package; otherwise its worker, by URL or by a function that makes it.
+   * Off by default: such a query rejects, with `unsupported` on the error.
+   */
+  duckdb?: boolean | string | URL | (() => Worker) | DuckDBOptions;
+}
+
+export interface DuckDBOptions {
+  worker?: true | string | URL | (() => Worker);
+  wasmUrl?: string | URL;
+  /** Asked before DuckDB is downloaded; false leaves the query refused. */
+  confirm?: (query: { sql: string; reason?: string; started: boolean }) => boolean | Promise<boolean>;
+}
+
+/** What `query` rejects with. */
+export interface QueryError extends Error {
+  /** facetful does not run this SQL and DuckDB may; absent when the SQL is
+   *  wrong either way (a column that is not there). */
+  unsupported?: true;
+}
+
+export interface DuckDBTable {
+  schema: string;
+  name: string;
+  columns: string[];
+  /** why the table is only there as `file.schema.name`: facetful has one of
+   *  the same name, or it is a view that does not work here */
+  error?: string;
+}
+
+export interface DuckDBTier {
+  /** Load it now rather than on the first query that needs it. */
+  start(): Promise<void>;
+  closeFile(name: string): Promise<void>;
+  /** The columns copied to it so far, by table, and its memory. */
+  status(): Promise<{ started: boolean; startMs?: number; copies: Record<string, string[]>; files: string[]; wasmBytes: number }>;
 }
 
 export interface QueryStats {
@@ -82,7 +121,7 @@ export interface RawColumn {
 export type CellValue = number | string | boolean | null;
 
 /** One parameter's value: written into the statement as the SQL literal it
- *  is (booleans as 1/0, a Date as ISO text). */
+ *  is (a Date as ISO text). */
 export type ParamValue = string | number | bigint | boolean | null | Date;
 /** Named parameters (`:name`, `@name`, `$name`) by name, or `?` / `?NNN`
  *  parameters in order from 1. */
@@ -109,9 +148,18 @@ export interface TableInfo {
 }
 
 export declare class Result {
-  columns: { name: string; kind: ColumnKind }[];
+  /** From DuckDB also its own `type`, and `inexact` where a whole number was
+   *  past 2^53 and is rounded. */
+  columns: { name: string; kind: ColumnKind; type?: string; inexact?: true }[];
   rowCount: number;
-  stats: QueryStats;
+  /** Which engine answered. */
+  engine: "facetful" | "duckdb";
+  /** Why facetful did not. */
+  reason?: string;
+  /** The columns copied to DuckDB for this query, by table. */
+  copied?: Record<string, string[]>;
+  /** Null from DuckDB. */
+  stats: QueryStats | null;
   /** Execution time inside the worker, ms (excludes the message hop). */
   elapsedMs: number;
   /** Raw transferred buffers for a column — near-zero copy, ideal for charts. */
@@ -275,7 +323,16 @@ export declare class Facetful {
     name: string,
     sql: string,
     options?: { table?: string; persist?: string; params?: Params },
-  ): Promise<{ rows: number; bytes: number; elapsedMs: number }>;
+  ): Promise<{ rows: number; bytes: number; elapsedMs: number; engine?: "duckdb" }>;
+
+  /**
+   * Open a .duckdb file as `name` (needs the `duckdb` option). DuckDB
+   * answers queries on its tables, joined to facetful's too;
+   * `materialize("plants", "from file_table")` makes one a facetful table.
+   */
+  openDuckDB(name: string, buffer: ArrayBuffer): Promise<{ name: string; tables: DuckDBTable[] }>;
+  /** The DuckDB tier; null without the `duckdb` option. */
+  duckdb(): Promise<DuckDBTier | null>;
   storeOpfs(path: string, buffer: ArrayBuffer): Promise<{ bytes: number }>;
   /**
    * Register a user-defined scalar function (runs in the worker; pass a
@@ -380,14 +437,17 @@ export declare class Facetful {
    * decode either; existing `columnRaw` readers only see a change when they
    * pass the option.
    *
-   * `params`: values for the statement's parameters, as SQLite takes them —
+   * `params`: values for the statement's parameters, as SQL literals —
    * an object for `:name` / `@name` / `$name`, an array for `?` and `?NNN`
    * (from 1). Each becomes the SQL literal written in its place (strings
-   * quoted, numbers as written, booleans 1/0, a Date as ISO text, null), so a
+   * quoted, numbers as written, booleans true/false, a Date as ISO text, null), so a
    * parameter types, compares and caches exactly like that literal, and a
    * value is never read as SQL. A parameter with no value is an error.
+   *
+   * SQL facetful does not run goes to DuckDB with the `duckdb` option;
+   * `engine` holds the query to one of the two.
    */
-  query(sql: string, options?: { table?: string; dictText?: boolean | "all"; params?: Params }): Promise<Result>;
+  query(sql: string, options?: { table?: string; dictText?: boolean | "all"; params?: Params; engine?: "facetful" | "duckdb" }): Promise<Result>;
   /**
    * Several statements in one call: one worker message, one engine call, and
    * the statements a facet UI sends run fused — single table, at most one
@@ -407,7 +467,7 @@ export declare class Facetful {
    * latency-critical — a grid's first page — should be sent alone, just
    * before the batch, rather than wait for the batch's slowest member.
    */
-  query(sqls: string[], options?: { table?: string; dictText?: boolean | "all"; params?: Params }): Promise<Result[]>;
+  query(sqls: string[], options?: { table?: string; dictText?: boolean | "all"; params?: Params; engine?: "facetful" | "duckdb" }): Promise<Result[]>;
 
   /**
    * Run SQL and keep its result in the worker, for a grid over a result of

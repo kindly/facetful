@@ -398,7 +398,8 @@ fn multi_column_grouping_matches_reference() {
         *ref_wl.entry((wide(i), label(i))).or_default() += 1;
     }
     let want: Vec<Vec<String>> = ref_wl.iter().map(|((w, l), c)| vec![w.to_string(), text(*l), c.to_string()]).collect();
-    // BTreeMap order = wide asc, then None before Some = NULL first, then code order = alphabetical here
+    // wide asc, then the label with NULL last; code order = alphabetical here
+    let want = { let mut w = want; w.sort_by_key(|r| (r[0].parse::<i64>().unwrap(), r[1] == "NULL")); w };
     assert_eq!(qt(&mut t, "select wide, label, count(*) as n from t group by wide, label order by wide, label"), want);
 
     // an expression key takes the hash path; its output still comes through the group table
@@ -490,7 +491,8 @@ fn text_key_grouping_matches_reference() {
     for i in 0..n {
         *ref_n.entry(name(i)).or_default() += 1;
     }
-    let want: Vec<Vec<String>> = ref_n.iter().map(|(nm, c)| vec![show(*nm), c.to_string()]).collect();
+    let mut want: Vec<Vec<String>> = ref_n.iter().map(|(nm, c)| vec![show(*nm), c.to_string()]).collect();
+    want.rotate_left(1); // NULL last
     assert_eq!(qt(&mut t, "select name, count(*) as c from t group by name order by name"), want);
 
     // two text keys
@@ -498,7 +500,8 @@ fn text_key_grouping_matches_reference() {
     for i in 0..n {
         *ref_nt.entry((name(i), tag(i))).or_default() += 1;
     }
-    let want: Vec<Vec<String>> = ref_nt.iter().map(|((nm, tg), c)| vec![show(*nm), tg.to_string(), c.to_string()]).collect();
+    let mut want: Vec<Vec<String>> = ref_nt.iter().map(|((nm, tg), c)| vec![show(*nm), tg.to_string(), c.to_string()]).collect();
+    want.sort_by_key(|r| r[0] == "NULL"); // NULL last
     assert_eq!(qt(&mut t, "select name, tag, count(*) as c from t group by name, tag order by name, tag"), want);
     // and the same groups counted without selecting the keys
     let mut counts: Vec<String> = ref_nt.values().map(|c| c.to_string()).collect();
@@ -575,9 +578,9 @@ fn expression_over_aggregates() {
 }
 
 #[test]
-fn integer_division_truncates_like_sqlite() {
-    let rows = q("select 7 / 2, 7.0 / 2, 7 / 0 from t limit 1");
-    assert_eq!(rows, vec![vec!["3", "3.5", "NULL"]]);
+fn division() {
+    let rows = q("select 7 / 2, 7.0 / 2, 7 / 0, 7 // 2, -7 // 2, 7 // 0 from t limit 1");
+    assert_eq!(rows, vec![vec!["3.5", "3.5", "inf", "3", "-3", "NULL"]]);
 }
 
 #[test]
@@ -638,7 +641,7 @@ fn like_fast_paths_match_general_matcher() {
     let count = |t: &mut Table<Vec<u8>>, pat: &str| -> i64 {
         let mut r = facetful_engine::sql::run_query(
             t,
-            &format!("select count(*) from t where note like '{pat}'"),
+            &format!("select count(*) from t where note ilike '{pat}'"),
         )
         .unwrap();
         r.ensure_rows();
@@ -668,11 +671,11 @@ fn text_scalar_batch() {
 fn numeric_scalar_batch() {
     let rows = q("select sign(0 - 5) as a, sign(0) as b, sign(3.2) as c, \
                   sqrt(9) as d, pow(2, 10) as e, ln(1) as f, exp(0) as g, \
-                  sqrt(0 - 1) as h, ln(0) as i \
+                  pow(0 - 1, 0.5) as h, sqrt(null) as i \
                   from t limit 1");
     assert_eq!(
         rows,
-        vec![vec!["-1", "0", "1", "3.0", "1024.0", "0.0", "1.0", "NULL", "NULL"]]
+        vec![vec!["-1", "0", "1", "3.0", "1024.0", "0.0", "1.0", "NaN", "NULL"]]
     );
 }
 
@@ -717,7 +720,7 @@ fn group_concat_orders_and_skips_nulls() {
     );
     // NULL capacity contributes nothing (row 5 is us/NULL)
     let rows = q("select group_concat(capacity) as g from t where region = 'us'");
-    assert_eq!(rows, vec![vec!["2,7"]]);
+    assert_eq!(rows, vec![vec!["2.0,7.0"]]);
 }
 
 #[test]
@@ -831,8 +834,8 @@ fn temporal_type_errors() {
     let mut t = temporal_table();
     for (sql, needle) in [
         ("select year(n) from t", "needs a date or timestamp"),
-        ("select hour(d) from t", "needs a timestamp"),
-        ("select strftime(d, d) from t", "format string"),
+        ("select hour(n) from t", "needs a"),
+        ("select strftime(d, d) from t", "format as a literal"),
     ] {
         let Err(e) = run_query(&mut t, sql) else { panic!("expected error: {sql}") };
         assert!(e.render(sql).contains(needle), "{sql}: {}", e.render(sql));
@@ -938,7 +941,7 @@ fn qt(t: &mut Table<Vec<u8>>, sql: &str) -> Vec<Vec<String>> {
 #[test]
 fn mask_cache_hits_on_repeat_and_composes_per_conjunct() {
     let mut t = notes_table();
-    let sql = "select count(*) from t where notes like '%coal%' and year > 2000";
+    let sql = "select count(*) from t where notes ilike '%coal%' and year > 2000";
     assert_eq!(qt(&mut t, sql), vec![vec!["3"]]); // COAL and gas, coal, gas coal
     let (hits0, misses0) = (t.masks().hits, t.masks().misses);
     assert_eq!((hits0, misses0), (0, 4), "2 conjuncts x 2 groups, all misses");
@@ -949,7 +952,7 @@ fn mask_cache_hits_on_repeat_and_composes_per_conjunct() {
     assert_eq!((t.masks().hits, t.masks().misses), (4, 4));
 
     // reordered conjuncts + one new: the shared ones hit, only `year < 2004` misses
-    let sql2 = "select count(*) from t where year > 2000 and year < 2004 and notes like '%coal%'";
+    let sql2 = "select count(*) from t where year > 2000 and year < 2004 and notes ilike '%coal%'";
     assert_eq!(qt(&mut t, sql2), vec![vec!["3"]]); // coal (2001), COAL and gas (2002), gas coal (2003)
     assert_eq!((t.masks().hits, t.masks().misses), (8, 6));
     assert_eq!(t.masks().stats().0, 3);
@@ -962,17 +965,17 @@ fn mask_cache_like_narrowing_matches_full_scan() {
     // Compared against a cold table per needle (a plain blob scan).
     for needle in ["co", "coa", "coal", "COAL"] {
         let mut fresh = notes_table();
-        let sql = format!("select year from t where notes like '%{needle}%' order by year, notes");
+        let sql = format!("select year from t where notes ilike '%{needle}%' order by year, notes");
         assert_eq!(qt(&mut t, &sql), qt(&mut fresh, &sql), "{needle}");
     }
     // 'co' scanned; 'coa' and 'coal' narrowed (2 groups each); 'COAL' binds to
     // the same lowercase needle and hits the cache outright
     assert_eq!(t.masks().narrowed, 4);
-    assert_eq!(qt(&mut t, "select count(*) from t where notes like '%coal%'"), vec![vec!["4"]]);
+    assert_eq!(qt(&mut t, "select count(*) from t where notes ilike '%coal%'"), vec![vec!["4"]]);
     // null note never matches on either path
-    assert_eq!(qt(&mut t, "select count(*) from t where notes like '%%'"), vec![vec!["9"]]);
+    assert_eq!(qt(&mut t, "select count(*) from t where notes ilike '%%'"), vec![vec!["9"]]);
     // NOT LIKE is its own conjunct: nulls excluded, not the complement of a mask
-    assert_eq!(qt(&mut t, "select count(*) from t where notes not like '%coal%'"), vec![vec!["5"]]);
+    assert_eq!(qt(&mut t, "select count(*) from t where notes not ilike '%coal%'"), vec![vec!["5"]]);
 }
 
 #[test]
@@ -980,7 +983,7 @@ fn mask_cache_survives_eviction() {
     let mut t = notes_table();
     t.masks().set_budget(1); // one 1-byte bitmap at a time
     for _ in 0..2 {
-        assert_eq!(qt(&mut t, "select count(*) from t where notes like '%gas%' and year > 2000"), vec![vec!["3"]]);
+        assert_eq!(qt(&mut t, "select count(*) from t where notes ilike '%gas%' and year > 2000"), vec![vec!["3"]]);
         assert_eq!(qt(&mut t, "select count(*) from t where year > 2000"), vec![vec!["8"]]);
     }
     assert!(t.masks().stats().1 <= 1, "budget respected: {:?}", t.masks().stats());
@@ -1020,17 +1023,17 @@ fn dictionary_like_tables_are_per_dictionary_and_pattern() {
     let mut a = dict_table(&["Solar Farm", "Wind", "Coal"], &[&[0, 1, 2], &[0, 0, 1], &[2, 2, 0]]);
     let mut b = dict_table(&["Wind", "Solar Park", "Hydro"], &[&[0, 1, 2], &[1, 1, 1]]);
     for _ in 0..2 {
-        assert_eq!(count(&mut a, "select count(*) from t where s like '%solar%'"), 4);
-        assert_eq!(count(&mut b, "select count(*) from t where s like '%solar%'"), 4);
-        assert_eq!(count(&mut a, "select count(*) from t where s like 'wind'"), 2);
-        assert_eq!(count(&mut b, "select count(*) from t where s like 'wind'"), 1);
-        assert_eq!(count(&mut a, "select count(*) from t where s like '%SOLAR%' or s like 'c%'"), 7);
+        assert_eq!(count(&mut a, "select count(*) from t where s ilike '%solar%'"), 4);
+        assert_eq!(count(&mut b, "select count(*) from t where s ilike '%solar%'"), 4);
+        assert_eq!(count(&mut a, "select count(*) from t where s ilike 'wind'"), 2);
+        assert_eq!(count(&mut b, "select count(*) from t where s ilike 'wind'"), 1);
+        assert_eq!(count(&mut a, "select count(*) from t where s ilike '%SOLAR%' or s ilike 'c%'"), 7);
     }
     // a table dropped and another opened in its place: no stale table served
     drop(a);
     let mut c = dict_table(&["Coal", "Solar Farm", "Wind"], &[&[0, 0, 0]]);
-    assert_eq!(count(&mut c, "select count(*) from t where s like '%solar%'"), 0);
-    assert_eq!(count(&mut c, "select count(*) from t where s like 'c%'"), 3);
+    assert_eq!(count(&mut c, "select count(*) from t where s ilike '%solar%'"), 0);
+    assert_eq!(count(&mut c, "select count(*) from t where s ilike 'c%'"), 3);
 }
 
 /// The same strings as a dictionary column `d` and a plain column `p`, split
@@ -1066,7 +1069,7 @@ fn text_table(strs: &[&str]) -> Table<Vec<u8>> {
 }
 
 #[test]
-fn like_folds_unicode_case_and_ilike_is_an_alias() {
+fn ilike_folds_unicode_case() {
     let strs = ["São Paulo", "SAO PAULO", "École Énergie", "école énergie", "München", "MUNCHEN", "Zürich", "\u{212A}elvin", "ΑΘΉΝΑ", "Αθήνα"];
     let mut t = text_table(&strs);
     let hits = |t: &mut Table<Vec<u8>>, col: &str, cond: &str| -> Vec<String> {
@@ -1076,22 +1079,25 @@ fn like_folds_unicode_case_and_ilike_is_an_alias() {
         r.rows.iter().map(|row| match &row[0] { Val::Text(s) => s.to_string(), v => panic!("{v:?}") }).collect()
     };
     let cases: &[(&str, &[&str])] = &[
-        ("like '%sao%'", &["SAO PAULO"]),                         // ASCII folds; ã is not a
-        ("like '%SÃO%'", &["São Paulo"]),                         // non-ASCII letters fold now
-        ("like '%são%'", &["São Paulo"]),
-        ("like 'ÉCOLE%'", &["École Énergie", "école énergie"]),   // prefix
-        ("like '%ÉNERGIE'", &["École Énergie", "école énergie"]), // suffix
-        ("like 'MÜNCHEN'", &["München"]),                         // exact
-        ("like '%unch%'", &["MUNCHEN"]),                          // no accent folding
-        ("like 'm_nchen'", &["MUNCHEN", "München"]),              // general matcher: _ is one character
-        ("like '_COLE %'", &["École Énergie", "école énergie"]),
-        ("like 'z_r%'", &["Zürich"]),
-        ("like '%kelvin%'", &[]),                                 // the Kelvin sign keeps its own case
-        ("like '%\u{212A}elvin%'", &["\u{212A}elvin"]),
-        ("ilike '%SÃO%'", &["São Paulo"]),                        // ILIKE is LIKE
+        ("ilike '%sao%'", &["SAO PAULO"]),                         // ASCII folds; ã is not a
+        ("ilike '%SÃO%'", &["São Paulo"]),                         // non-ASCII letters fold now
+        ("ilike '%são%'", &["São Paulo"]),
+        ("ilike 'ÉCOLE%'", &["École Énergie", "école énergie"]),   // prefix
+        ("ilike '%ÉNERGIE'", &["École Énergie", "école énergie"]), // suffix
+        ("ilike 'MÜNCHEN'", &["München"]),                         // exact
+        ("ilike '%unch%'", &["MUNCHEN"]),                          // no accent folding
+        ("ilike 'm_nchen'", &["MUNCHEN", "München"]),              // general matcher: _ is one character
+        ("ilike '_COLE %'", &["École Énergie", "école énergie"]),
+        ("ilike 'z_r%'", &["Zürich"]),
+        ("ilike '%kelvin%'", &[]),                                 // the Kelvin sign keeps its own case
+        ("ilike '%\u{212A}elvin%'", &["\u{212A}elvin"]),
+        ("like '%SÃO%'", &[]),                                    // LIKE minds case
+        ("like '%São%'", &["São Paulo"]),
+        ("like 'm_nchen'", &[]),
+        ("like 'M_nchen'", &["München"]),
         ("not ilike '%A%'", &["École Énergie", "école énergie", "München", "MUNCHEN", "Zürich", "\u{212A}elvin", "ΑΘΉΝΑ", "Αθήνα"]),
-        ("like '%θήν%'", &["ΑΘΉΝΑ", "Αθήνα"]),                   // no ASCII in the needle at all
-        ("like 'αθήνα'", &["ΑΘΉΝΑ", "Αθήνα"]),
+        ("ilike '%θήν%'", &["ΑΘΉΝΑ", "Αθήνα"]),                   // no ASCII in the needle at all
+        ("ilike 'αθήνα'", &["ΑΘΉΝΑ", "Αθήνα"]),
     ];
     for col in ["d", "p"] {
         for (cond, want) in cases {
@@ -1104,8 +1110,8 @@ fn like_folds_unicode_case_and_ilike_is_an_alias() {
     }
     // the function spelling, and case variants of one pattern served from one mask
     assert_eq!(count(&mut t, "select count(*) from t where ilike(p, 'münchen')"), 1);
-    assert_eq!(count(&mut t, "select count(*) from t where p like '%ÜRICH'"), 1);
-    assert_eq!(count(&mut t, "select count(*) from t where p like '%ürich'"), 1);
+    assert_eq!(count(&mut t, "select count(*) from t where p ilike '%ÜRICH'"), 1);
+    assert_eq!(count(&mut t, "select count(*) from t where p ilike '%ürich'"), 1);
 }
 
 #[test]
@@ -1123,10 +1129,10 @@ fn cached_conjuncts_skip_groups_they_empty() {
         }).collect()
     };
     let cases: &[(&str, i64)] = &[
-        ("s like 'w%'", 5),                    // Wind, Wood: groups 0, 1, 3
-        ("s like '%nd'", 2),                   // Wind: groups 0, 3
-        ("s like 'w%' and s like '%nd'", 2),   // group 1 keeps rows for 'w%' alone, none ANDed
-        ("s = 'Coal' and s like 'w%'", 0),     // empty in every group
+        ("s ilike 'w%'", 5),                    // Wind, Wood: groups 0, 1, 3
+        ("s ilike '%nd'", 2),                   // Wind: groups 0, 3
+        ("s ilike 'w%' and s ilike '%nd'", 2),   // group 1 keeps rows for 'w%' alone, none ANDed
+        ("s = 'Coal' and s ilike 'w%'", 0),     // empty in every group
     ];
     for round in ["building masks", "cached masks"] {
         for (w, n) in cases {
@@ -1164,11 +1170,11 @@ fn date_of_a_date_is_the_date() {
 fn scalar_num_grouping_and_computed_buckets_preserve_nulls() {
     // computed integer bucket (count_only fused) and with sum
     assert_eq!(
-        q("select (year / 2) * 2 as b, count(*) as n from t group by (year / 2) * 2 order by b"),
+        q("select (year // 2) * 2 as b, count(*) as n from t group by (year // 2) * 2 order by b"),
         vec![vec!["2000", "4"], vec!["2002", "4"], vec!["2004", "2"]]
     );
     assert_eq!(
-        q("select (year / 2) * 2 as b, count(*) as n, sum(capacity) as s from t group by (year / 2) * 2 order by b"),
+        q("select (year // 2) * 2 as b, count(*) as n, sum(capacity) as s from t group by (year // 2) * 2 order by b"),
         vec![
             vec!["2000", "4", "16.0"],
             vec!["2002", "4", "24.0"],
@@ -1179,30 +1185,30 @@ fn scalar_num_grouping_and_computed_buckets_preserve_nulls() {
     assert_eq!(
         q("select floor(capacity / 5) * 5 as b, count(*) as n from t group by floor(capacity / 5) * 5 order by b"),
         vec![
-            vec!["NULL", "1"],
             vec!["0.0", "4"],
             vec!["5.0", "4"],
             vec!["10.0", "1"],
+            vec!["NULL", "1"],
         ]
     );
     // bare float column grouping with NULL
     assert_eq!(
         q("select capacity, count(*) as n from t where capacity is null or capacity >= 8 group by capacity order by capacity"),
         vec![
-            vec!["NULL", "1"],
             vec!["8.0", "1"],
             vec!["9.0", "1"],
             vec!["10.0", "1"],
+            vec!["NULL", "1"],
         ]
     );
     // boolean expression grouping with NULL
     assert_eq!(
         q("select capacity >= 5 as big, count(*) as n from t group by capacity >= 5 order by big"),
-        vec![vec!["NULL", "1"], vec!["false", "4"], vec!["true", "5"]]
+        vec![vec!["false", "4"], vec!["true", "5"], vec!["NULL", "1"]]
     );
     // multi-key computed expression (scratch Vec lookup)
     assert_eq!(
-        q("select region, (year / 2) * 2 as b, count(*) as n from t group by region, (year / 2) * 2 order by region, b"),
+        q("select region, (year // 2) * 2 as b, count(*) as n from t group by region, (year // 2) * 2 order by region, b"),
         vec![
             vec!["asia", "2002", "2"],
             vec!["eu", "2000", "2"],
@@ -1312,8 +1318,8 @@ fn fast_filters_case_and_const_div_edge_cases() {
         q("select sum(case when capacity > 5 then 1 else 0 end), sum(case when region = 'eu' then capacity end) from t"),
         vec![vec!["5", "28.0"]]
     );
-    // Division/modulo by zero still produces NULL
-    assert_eq!(q("select count(year / 0), count(year % 0), count(capacity / 0.0) from t"), vec![vec!["0", "0", "0"]]);
+    // a whole number over zero is NULL; `/` is a float's, and infinite
+    assert_eq!(q("select count(year // 0), count(year % 0), count(year / 0) from t"), vec![vec!["0", "0", "10"]]);
 }
 
 #[test]

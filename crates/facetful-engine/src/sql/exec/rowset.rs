@@ -81,7 +81,7 @@ impl RowSet {
             // the group whole, so search_rank() lines up with the word index
             let ord_vvs: Vec<VV> = if sorting {
                 sh.load(table, g, &mut cols, &sh.ord_needed, rows)?;
-                let ctx = GroupCtx { cols, rows, search: sh.search.in_group(g, keep.as_deref()) };
+                let ctx = GroupCtx { cols, rows, search: sh.search.in_group(g, keep.as_deref()), raise: Raise::No };
                 q.order_by.iter().map(|(e, _)| eval_vec(e, &ctx)).collect()
             } else {
                 Vec::new()
@@ -136,6 +136,7 @@ impl RowSet {
             select: which.iter().map(|&i| q.select[i].clone()).collect(),
             filter: None,
             group_by: Vec::new(),
+            having: None,
             order_by: Vec::new(),
             limit: None,
             offset: None,
