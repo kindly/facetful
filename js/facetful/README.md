@@ -547,7 +547,11 @@ stay with facetful.
 A table in parts (`attach`) has no one image, so its columns are copied to
 DuckDB instead, and `r.copied` says which: `{ plants: ["name", "capacity"] }`.
 
-- `duckdb: { confirm }` is asked before the download: `({ sql, reason }) => false`
+- `duckdb: { preload: true }` loads DuckDB in the background after the first
+  successful query, for a page that will need it. A browser set to save data
+  skips this. To pick the moment (a SQL box opens), call
+  `(await db.duckdb()).start()`. Neither asks `confirm`.
+- `duckdb: { confirm }` is asked before a query starts the download: `({ sql, reason }) => false`
   leaves the query refused.
 - `duckdb: { keep }`: of each table, the bytes read last that stay in DuckDB's
   memory (96 MB unless said).

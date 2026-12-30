@@ -32,7 +32,8 @@ export class Facetful {
    * `build: "auto"` starts with a small base engine and adds the search and
    * general modules when a call needs them. With `prefetch` (true, or a list
    * of names) they download in the background after the first successful
-   * query or prepare.
+   * query or prepare. `duckdb: { preload: true }` then does the same for DuckDB,
+   * with any build.
    */
   static start({
     build = "full", wasmUrl, moduleUrls, moduleTimeoutMs, workerUrl, hyparquetUrl,
@@ -68,7 +69,9 @@ export class Facetful {
       ._call({ cmd: "init", wasmUrl: String(wasmUrl), modules, hyparquetUrl, udfs, maxHandles, strictTables })
       .then(({ build: loaded }) => {
         db.build = loaded;
-        if (loaded === "auto") db._afterFirstQuery = selection;
+        const modules = loaded === "auto" && selection;
+        const preload = !!duckdb?.preload;
+        if (modules || preload) db._afterFirstQuery = { modules, preload };
         return db;
       });
     // a page that never awaits ready hears of a failed start from its
@@ -95,10 +98,12 @@ export class Facetful {
       // Send the hint in a later task, after the result has reached the
       // caller. Never compete with the initial worker, image or query.
       if (this._afterFirstQuery && (p.cmd === "query" || p.cmd === "queryBatch" || p.cmd === "prepare")) {
-        const modules = this._afterFirstQuery;
-        this._afterFirstQuery = false;
-        this._prefetchTimer = setTimeout(() => {
-          this.prefetch(modules).catch(() => {}); // a later use can retry
+        const { modules, preload } = this._afterFirstQuery;
+        this._afterFirstQuery = null;
+        this._prefetchTimer = setTimeout(async () => {
+          // a later use can retry either
+          if (modules) await this.prefetch(modules).catch(() => {});
+          if (preload) await this._preloadDuckDB().catch(() => {});
         }, 0);
       }
     };
@@ -237,6 +242,16 @@ export class Facetful {
     if (!this._duckdbOptions) return null;
     this._duckdb ??= import("./duckdb.js").then(({ DuckDBTier }) => new DuckDBTier(this, this._duckdbOptions));
     return this._duckdb;
+  }
+
+  // `duckdb: { preload }`: once the page is idle, and not for a visitor who
+  // asked their browser to save data
+  async _preloadDuckDB() {
+    if (globalThis.navigator?.connection?.saveData) return;
+    await new Promise((resolve) => (globalThis.requestIdleCallback ? requestIdleCallback(resolve, { timeout: 2000 }) : setTimeout(resolve, 200)));
+    if (this._closed) return;
+    const duckdb = await this.duckdb();
+    if (!this._closed) await duckdb.start();
   }
 
   /**
@@ -427,6 +442,7 @@ export class Facetful {
   }
 
   close() {
+    this._closed = true;
     clearTimeout(this._prefetchTimer);
     this._worker.terminate();
     this._duckdb?.then((d) => d.close());

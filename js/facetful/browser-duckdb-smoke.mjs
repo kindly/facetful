@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { openBrowser } from "./smoke-browser.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const build = process.argv[2] ?? "full";
+const build = process.argv[2] ?? "auto";
 const copy = process.argv[3] === "copy";
 
 async function page(build, copy) {
@@ -44,6 +44,30 @@ async function page(build, copy) {
     const refused = await fails(() => alone.query(top), /window functions/, "no tier");
     eq(refused.unsupported, true, "unsupported");
     alone.close();
+
+    // preload: not before the first answer, then without being asked; and
+    // not for a page that has closed
+    at = "preload";
+    const up = async (db) => (await (await db.duckdb()).status()).started;
+    const early = await Facetful.open({ build, duckdb: { copy, preload: true, confirm: () => { throw new Error("confirm was asked"); } } });
+    await early.loadUrl("t", url);
+    await new Promise((r) => setTimeout(r, 300));
+    if (fetched().some((p) => /duckdb/.test(p))) throw new Error("before the first query");
+    await early.query("select count(*) as n from t");
+    for (let i = 0; !(await up(early)); i++) {
+      if (i > 100) throw new Error("DuckDB did not load");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await step("window query, preloaded", () => early.query(top));
+    early.close();
+    let made = 0;
+    const gone = await Facetful.open({ build, duckdb: { preload: true, worker: () => { made++; throw new Error("made"); } } });
+    await gone.loadUrl("t", url);
+    await gone.query("select count(*) as n from t");
+    gone.close();
+    await new Promise((r) => setTimeout(r, 400));
+    eq(made, 0, "loaded after close");
+    performance.clearResourceTimings();
 
     const asked = [];
     let answer = false;
@@ -97,23 +121,30 @@ async function page(build, copy) {
     await fails(() => db.query("delete from t", { engine: "duckdb" }), /./, "a write");
     eq((await db.query("select count(*) as n from t", { engine: "duckdb" })).column("n"), [200000], "after a write was refused");
 
-    // an answer from DuckDB as a facetful table
-    const m = await step("materialize a window query", () => db.materialize("ranked", "select id, country, capacity, rank() over (partition by country order by capacity desc) as r from t", { table: "t" }));
-    eq([m.rows, m.engine], [200000, "duckdb"], "materialize");
-    const back = await step("facet on it, facetful", () => db.query("select r, count(*) as n from ranked group by r order by r limit 1", { table: "ranked" }));
-    eq(back.engine, "facetful", "engine");
-    // the table replaced: the copy follows it
-    at = "replace";
-    await db.query("select median(capacity) from ranked", { table: "ranked" });
-    await db.materialize("ranked", "select id, country, capacity from t limit 10", { table: "t" });
-    eq((await db.query("select count(*) as n from ranked", { table: "ranked", engine: "duckdb" })).column("n"), [10], "a replaced table");
+    let otherRows = 200000;
+    if (build === "lite") { // which has no materialize
+      await fails(() => db.materialize("other", "select 1"), /sql or full/, "materialize");
+      await db.loadUrl("other", url);
+    } else {
+      // an answer from DuckDB as a facetful table
+      const m = await step("materialize a window query", () => db.materialize("ranked", "select id, country, capacity, rank() over (partition by country order by capacity desc) as r from t", { table: "t" }));
+      eq([m.rows, m.engine], [200000, "duckdb"], "materialize");
+      const back = await step("facet on it, facetful", () => db.query("select r, count(*) as n from ranked group by r order by r limit 1", { table: "ranked" }));
+      eq(back.engine, "facetful", "engine");
+      // the table replaced: the copy follows it
+      at = "replace";
+      await db.query("select median(capacity) from ranked", { table: "ranked" });
+      await db.materialize("ranked", "select id, country, capacity from t limit 10", { table: "t" });
+      eq((await db.query("select count(*) as n from ranked", { table: "ranked", engine: "duckdb" })).column("n"), [10], "a replaced table");
 
-    // each copy holds its own table's values, though one is called t
-    at = "two tables";
-    await db.materialize("other", "select id + 1000000 as id, 'x' as country from t limit 5", { table: "t" });
-    const two = "select (select min(id) from other) as a, (select count(*) from other) as b, (select median(id) from t) as c";
-    eq(rows(await db.query(two, { table: "other", engine: "duckdb" }))[0].b, 5, "the other table's rows");
-    if (!(rows(await db.query("select min(id) as a, median(id) from other", { table: "other" }))[0].a >= 1000000)) throw new Error("the other table's values");
+      // each copy holds its own table's values, though one is called t
+      at = "two tables";
+      await db.materialize("other", "select id + 1000000 as id, 'x' as country from t limit 5", { table: "t" });
+      const two = "select (select min(id) from other) as a, (select count(*) from other) as b, (select median(id) from t) as c";
+      eq(rows(await db.query(two, { table: "other", engine: "duckdb" }))[0].b, 5, "the other table's rows");
+      if (!(rows(await db.query("select min(id) as a, median(id) from other", { table: "other" }))[0].a >= 1000000)) throw new Error("the other table's values");
+      otherRows = 5;
+    }
 
     // a table kept in OPFS, open in facetful at the same time; and one in two
     // parts, which has no one image to read
@@ -141,7 +172,7 @@ async function page(build, copy) {
     const opened = await step("open a .duckdb file", () => db.openDuckDB("reg", file));
     eq(opened.tables.map((t) => t.name).sort(), ["big_regions", "elsewhere", "other", "owners", "tags"], "its tables");
     eq(opened.tables.filter((t) => t.error).map((t) => t.name).sort(), ["elsewhere", "other"], "a view that cannot work, and a name facetful has");
-    eq((await db.query("select count(*) as n from other", { table: "other", engine: "duckdb" })).column("n"), [5], "facetful's own table keeps its name");
+    eq((await db.query("select count(*) as n from other", { table: "other", engine: "duckdb" })).column("n"), [otherRows], "facetful's own table keeps its name");
     eq((await db.query("select count(*) as n from reg.other")).column("n"), [3], "the file's by its full name");
     eq((await db.query("select sum(n) as n from big_regions")).column("n"), [500], "a view in the file");
     const o = await step("query it", () => db.query("from owners select count(*) as n"));
@@ -150,9 +181,11 @@ async function page(build, copy) {
     const j = await step("join it to a facetful table", () => db.query("select owners.region, count(*) as n from t join owners using (owner) group by all order by all"));
     eq(j.engine, "duckdb", "a join across");
     if (!(j.rowCount > 0)) throw new Error("the join found nothing");
-    const mo = await db.materialize("own", "from owners");
-    eq(mo.rows, 500, "materialize from the file");
-    eq((await db.query("select region, count(*) as n from own group by all order by all", { table: "own" })).engine, "facetful", "then facetful's");
+    if (build !== "lite") {
+      const mo = await db.materialize("own", "from owners");
+      eq(mo.rows, 500, "materialize from the file");
+      eq((await db.query("select region, count(*) as n from own group by all order by all", { table: "own" })).engine, "facetful", "then facetful's");
+    }
     const nested = await db.query("select id, tags, pt, price from tags order by id limit 1");
     eq(nested.rowCount, 1, "nested types");
     const nestedRow = rows(nested)[0];

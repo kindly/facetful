@@ -66,7 +66,11 @@ export interface DuckDBOptions {
   copy?: boolean;
   /** Bytes of each table read last that stay in DuckDB's memory (96 MB). */
   keep?: number;
-  /** Asked before DuckDB is downloaded; false leaves the query refused. */
+  /** Load DuckDB in the background after the first successful query, once
+   *  the page is idle, for a page that will need it. Does not ask `confirm`.
+   *  Left out when the browser is set to save data. Default false. */
+  preload?: boolean;
+  /** Asked before a query downloads DuckDB; false leaves the query refused. */
   confirm?: (query: { sql: string; reason?: string; started: boolean }) => boolean | Promise<boolean>;
 }
 

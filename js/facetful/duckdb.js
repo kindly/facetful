@@ -10,10 +10,11 @@
 
 export class DuckDBTier {
   /** `options`: a function returning the worker, its URL, or
-   *  { worker: either, wasmUrl, confirm, copy, keep }. `copy` sends DuckDB copies of
+   *  { worker: either, wasmUrl, confirm, copy, keep, preload }. `copy` sends DuckDB copies of
    *  the columns rather than let it read them where they are; of what it
    *  reads, the last `keep` bytes (96 MB) of each table stay in its memory. `confirm({ sql, reason, started })`
-   *  may resolve to false to leave a query refused (3 MB is much on a phone). */
+   *  may resolve to false to leave a query refused (3 MB is much on a phone).
+   *  `preload` is for index.js, which calls `start`. */
   constructor(db, options) {
     const o = typeof options === "object" && !(options instanceof URL) ? options : { worker: options };
     this._db = db;
@@ -84,7 +85,7 @@ export class DuckDBTier {
     return this._next(async () => {
       const t0 = performance.now();
       const reason = refusal && refusal.message.split("\n")[0].replace(/^error: /, "");
-      if (this._confirm && !this.started && !(await this._confirm({ sql, reason, started: this.started }))) throw refusal ?? new Error("DuckDB was declined");
+      if (this._confirm && !this._starting && !(await this._confirm({ sql, reason, started: this.started }))) throw refusal ?? new Error("DuckDB was declined");
       await this.start();
       try {
         const copied = await this._copy(sql, table);
@@ -148,7 +149,9 @@ export class DuckDBTier {
       await this.start();
       const { tables } = await this._send({ cmd: "openFile", name, buffer }, [buffer]);
       this._files.set(name, tables);
-      await this._names();
+      // DuckDB knows only the tables of facetful's that it has read
+      const { taken } = await this._names();
+      for (const t of tables) if (taken.includes(t.name.toLowerCase())) t.error ??= `facetful has a table called ${t.name}`;
       return { name, tables };
     });
   }

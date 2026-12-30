@@ -526,7 +526,8 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       reply({ ok: true, sql: engine.bind(e.data.sql, e.data.params) });
     } else if (cmd === "onlyDuckDB") {
       onlyDuckDB = e.data.names.map((n) => n.toLowerCase());
-      reply({ ok: true });
+      const own = new Set([...tables.keys()].map((t) => t.toLowerCase()));
+      reply({ ok: true, taken: onlyDuckDB.filter((n) => own.has(n)) });
     } else if (cmd === "schemas") {
       // what the names in a FROM are here: a loaded table's, or (as a query
       // reads them) any other name for the queried table
