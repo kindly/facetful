@@ -252,6 +252,12 @@ impl<S: ReadAt> Table<S> {
         }
     }
 
+    /// Where the table's one image is; `None` when others are attached to it.
+    #[cfg_attr(feature = "small", optimize(size))]
+    pub fn image_source(&self) -> Option<&S> {
+        self.attached.is_empty().then_some(&self.src)
+    }
+
     /// Append the columns of `other`, the other part of a split image
     /// (`format::split`), to this table: same split id, same row groups.
     /// Column indices of this table stay as they were, so cached masks stay

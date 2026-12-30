@@ -1,13 +1,18 @@
 // The tier above facetful: DuckDB in a worker of its own, for SQL facetful
 // passes on. index.js imports this file the first time a page needs it.
 //
-// facetful's tables stay the one source. For each query DuckDB plans it over
+// facetful's tables stay the one source. DuckDB reads a table's columns from
+// its image, which facetful's worker shares as a Blob or an OPFS file.
+//
+// Where that cannot be (a table in parts, or with `copy`), it plans the query over
 // empty tables of the same shapes and says which columns it reads; those not
 // there yet are copied from facetful's worker, and the SQL runs as written.
 
 export class DuckDBTier {
   /** `options`: a function returning the worker, its URL, or
-   *  { worker: either, wasmUrl, confirm }. `confirm({ sql, reason, started })`
+   *  { worker: either, wasmUrl, confirm, copy, keep }. `copy` sends DuckDB copies of
+   *  the columns rather than let it read them where they are; of what it
+   *  reads, the last `keep` bytes (96 MB) of each table stay in its memory. `confirm({ sql, reason, started })`
    *  may resolve to false to leave a query refused (3 MB is much on a phone). */
   constructor(db, options) {
     const o = typeof options === "object" && !(options instanceof URL) ? options : { worker: options };
@@ -17,8 +22,11 @@ export class DuckDBTier {
       : () => new Worker(o.worker, { type: "module" });
     this._wasmUrl = o.wasmUrl && String(new URL(o.wasmUrl, globalThis.location?.href));
     this._confirm = o.confirm;
+    this._copyAll = !!o.copy;
+    this._keep = o.keep;
     this._pending = new Map();
     this._nextId = 1;
+    this._images = new Map(); // table read from its image -> its version
     this._copies = new Map(); // table name -> { version, columns: Set }
     this._files = new Map(); // .duckdb files: name -> [{ schema, name, columns }]
     this._queue = Promise.resolve();
@@ -91,10 +99,28 @@ export class DuckDBTier {
     });
   }
 
+  /** Have DuckDB read table `s` from its image; false when it cannot. */
+  async _image(s) {
+    if (this._images.get(s.name) === s.version) return true;
+    if (this._copies.get(s.name)?.version === s.version) return false;
+    const { image } = await this._db._call({ cmd: "image", handle: s.handle });
+    this._images.delete(s.name);
+    if (!image) return false;
+    await this._send({ cmd: "openImage", name: s.name, source: image, options: { keep: this._keep } });
+    this._images.set(s.name, s.version);
+    this._copies.delete(s.name);
+    return true;
+  }
+
   async _copy(sql, table) {
     const { tables: names } = await this._send({ cmd: "tables", sql });
     if (!names.length) return null;
-    const { schemas } = await this._db._call({ cmd: "schemas", names, table });
+    let { schemas } = await this._db._call({ cmd: "schemas", names, table });
+    if (!this._copyAll) {
+      const parts = [];
+      for (const s of schemas) if (!(await this._image(s))) parts.push(s);
+      schemas = parts;
+    }
     if (!schemas.length) return null;
     const { read } = await this._send({ cmd: "columns", sql, schemas });
     const copied = {};
@@ -143,7 +169,7 @@ export class DuckDBTier {
   /** What is there: the engine, the columns copied so far, its memory. */
   async status() {
     const copies = Object.fromEntries([...this._copies].map(([t, c]) => [t, [...c.columns]]));
-    return { started: this.started, startMs: this.startMs, copies, files: [...this._files.keys()], wasmBytes: this.started ? (await this._send({ cmd: "memory" })).wasmBytes : 0 };
+    return { started: this.started, startMs: this.startMs, copies, images: [...this._images.keys()], files: [...this._files.keys()], wasmBytes: this.started ? (await this._send({ cmd: "memory" })).wasmBytes : 0 };
   }
 
   close() {

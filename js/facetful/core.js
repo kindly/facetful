@@ -344,6 +344,14 @@ export class Engine {
     return this.w.table_col_by_name(tableHandle, this.scratch, b.byteLength);
   }
 
+  /** Where the table's image is, for another reader: { bytes } (a view, good
+   *  until the next call), { fileId } in OPFS, or null when it is in parts. */
+  tableImage(tableHandle) {
+    const kind = this.w.table_image(tableHandle, this.scratch);
+    const [a, b] = new Uint32Array(this.mem(), this.scratch, 2);
+    return kind === 1 ? { bytes: new Uint8Array(this.mem(), a, b) } : kind === 2 ? { fileId: a } : null;
+  }
+
   /** Pre-touch one column's segments into the cache; returns bytes read. */
   warmColumn(tableHandle, colIdx) {
     return this.w.table_warm(tableHandle, colIdx);

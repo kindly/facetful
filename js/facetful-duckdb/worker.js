@@ -1,12 +1,12 @@
 // DuckDB, for the queries facetful passes on: a worker of its own, started
-// the first time one comes. It holds copies of the columns those queries
-// read (js/facetful sends them; nothing is downloaded again) and .duckdb
-// files opened as they are.
+// the first time one comes. It reads facetful's tables from their images, or
+// holds copies of the columns asked for (js/facetful sends them; nothing is
+// downloaded again). It opens .duckdb files as they are.
 //
 //   { id, cmd, … } in, { id, ok | error, … } out, like facetful's worker.
 import createDuckDB from "./duckdb.mjs";
 
-const STEP = 8; // u32 words per column: struct In in duckdb-small/bridge.cpp
+const STEP = 8; // u32 words per column: struct In in native/bridge.cpp
 const KIND = { int: 1, float: 2, bool: 3, text: 4, date: 5, timestamp: 6 };
 const KINDS = Object.keys(KIND);
 const TYPES = { int: "BIGINT", float: "DOUBLE", bool: "BOOLEAN", text: "VARCHAR", date: "DATE", timestamp: "TIMESTAMP" };
@@ -28,6 +28,10 @@ export class DuckDB {
     this.files = new Map(); // attached name -> its tables
     this.views = new Set(); // the names of their tables on their own
     this.shapes = new Map(); // table -> the version of its empty twin
+    this.sources = new Map(); // number -> (offset, length) => Uint8Array
+    this.images = new Map(); // table read from its image, lowercased -> its source's number
+    this.nextSource = 1;
+    m.fdRead = (source, at, n) => this.sources.get(source)(at, n);
   }
 
   _text(p) {
@@ -99,6 +103,7 @@ export class DuckDB {
   createTable(name, rows, columns, schema = columns) {
     const given = new Set(columns.map((c) => c.name));
     this._dropView(name);
+    this.closeImage(name);
     const text = (s) => `'${s.replaceAll("'", "''")}'`;
     this.exec(`create or replace table ${quote(name)} (${schema
       .map((c) => (given.has(c.name) ? declare(c) : `${declare(c)} generated always as (cast(if(getvariable('facetful_copying'), null, error(${text(`${NOT_COPIED} ${c.name}`)})) as ${TYPES[c.kind]})) virtual`))
@@ -128,6 +133,57 @@ export class DuckDB {
       this.exec("reset variable facetful_copying");
       for (const p of held) this.m._free(p);
     }
+  }
+
+  /** Table `name` read from its .facetful image where that is, a column's
+   *  segment at a time as queries want it. `source`: bytes, a Blob or File
+   *  (in a worker), or { size, read(offset, length) }. The last `keep`
+   *  bytes read stay in memory. */
+  openImage(name, source, { keep = 96 << 20 } = {}) {
+    let { size, read } = source;
+    if (source instanceof Uint8Array) {
+      size = source.byteLength;
+      read = (at, n) => source.subarray(at, at + n);
+    } else if (typeof Blob !== "undefined" && source instanceof Blob) {
+      const reader = new FileReaderSync();
+      read = (at, n) => new Uint8Array(reader.readAsArrayBuffer(source.slice(at, at + n)));
+    }
+    const number = this.nextSource++;
+    this.sources.set(number, read);
+    try {
+      this._call((p) => this.m._fd_image(p, number, size, keep), name);
+    } catch (e) {
+      this.sources.delete(number);
+      throw e;
+    }
+    this._dropImage(name);
+    this.images.set(name.toLowerCase(), number);
+    // a table or view of the name would be found before the image
+    this._dropView(name);
+    this.exec(`drop table if exists ${quote(name)}`);
+  }
+
+  /** Bytes read of the image `name` so far. */
+  imageRead(name) {
+    const p = this.m.stringToNewUTF8(name);
+    try {
+      return this.m._fd_image_read(p);
+    } finally {
+      this.m._free(p);
+    }
+  }
+
+  _dropImage(name) {
+    this.sources.delete(this.images.get(name.toLowerCase()));
+    this.images.delete(name.toLowerCase());
+  }
+
+  closeImage(name) {
+    if (!this.images.has(name.toLowerCase())) return;
+    this._dropImage(name);
+    const p = this.m.stringToNewUTF8(name);
+    this.m._fd_image_close(p);
+    this.m._free(p);
   }
 
   /** One read-only statement: { columns, rowCount }, laid out as facetful's. */
@@ -176,6 +232,7 @@ export class DuckDB {
     const tables = Array.from({ length: r.rowCount }, (_, i) => ({ schema: cell(0, i), name: cell(1, i), columns: cell(2, i).split("\n") }));
     for (const t of tables) {
       try {
+        if (this.images.has(t.name.toLowerCase())) throw new DuckDBError(`facetful has a table called ${t.name}`);
         this.exec(`create or replace view ${quote(t.name)} as select * from ${quote(name)}.${quote(t.schema)}.${quote(t.name)}`);
         this.views.add(t.name);
       } catch (e) {
@@ -224,6 +281,7 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
         else if (cmd === "tables") out = { tables: db.tables(data.sql) };
         else if (cmd === "columns") out = { read: db.columns(data.sql, data.schemas) };
         else if (cmd === "createTable") db.createTable(data.name, data.rows, data.columns, data.schema);
+        else if (cmd === "openImage") db.openImage(data.name, data.source, data.options);
         else if (cmd === "openFile") out = { tables: db.openFile(data.name, new Uint8Array(data.buffer)) };
         else if (cmd === "closeFile") db.closeFile(data.name);
         else if (cmd === "memory") out = { wasmBytes: db.m.HEAPU8.byteLength };

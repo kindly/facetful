@@ -1,8 +1,8 @@
 // The two tiers together in a headless browser (smoke-browser.mjs), through
-// the public API: SQL facetful passes on is answered by DuckDB, from copies
-// of the columns it reads.
+// the public API: SQL facetful passes on is answered by DuckDB, which reads
+// the tables' images or, with "copy", is sent the columns.
 //
-//   node js/facetful/browser-duckdb-smoke.mjs [build]
+//   node js/facetful/browser-duckdb-smoke.mjs [build] [copy]
 import { createServer } from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -11,8 +11,9 @@ import { openBrowser } from "./smoke-browser.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const build = process.argv[2] ?? "full";
+const copy = process.argv[3] === "copy";
 
-async function page(build) {
+async function page(build, copy) {
   const { Facetful } = await import("/js/facetful/index.js");
   const log = [];
   let at = "";
@@ -46,7 +47,7 @@ async function page(build) {
 
     const asked = [];
     let answer = false;
-    const db = await Facetful.open({ build, duckdb: { confirm: (q) => (asked.push(q), answer) } });
+    const db = await Facetful.open({ build, duckdb: { copy, confirm: (q) => (asked.push(q), answer) } });
     await db.loadUrl("t", url);
     const facet = "select fuel, count(*) as n, from t where capacity > 3 group by all order by all";
     const f = await step("facet, facetful", () => db.query(facet));
@@ -57,19 +58,19 @@ async function page(build) {
     if (!asked[0].reason) throw new Error("confirm was given no reason");
     answer = true;
 
-    const w = await step("window query, first (DuckDB starts, 3 columns copied)", () => db.query(top));
+    const w = await step("window query, first (DuckDB starts)", () => db.query(top));
     eq(w.engine, "duckdb", "engine");
-    eq(Object.keys(w.copied), ["t"], "copied from");
-    eq([...w.copied.t].sort(), ["capacity", "country", "id"], "copied");
+    if (copy) eq([...w.copied.t].sort(), ["capacity", "country", "id"], "copied");
+    else eq(w.copied, undefined, "copied, though it can be read");
     eq(w.rowCount, 6, "rows");
     const best = (await db.query("select max(capacity) as m from t where country = 'country_0'")).column("m")[0];
     eq(rows(w)[0], { country: "country_0", capacity: best, rn: 1 }, "the largest first");
-    const w2 = await step("window query, again (nothing copied)", () => db.query(top));
+    const w2 = await step("window query, again", () => db.query(top));
     eq(w2.copied, undefined, "copied again");
     eq(rows(w2), rows(w), "the same again");
     eq(asked.length, 2, "not asked once DuckDB is up");
-    const q = await step("median by fuel (1 more column)", () => db.query("select fuel, quantile_cont(capacity, 0.9) as p90 from t group by all order by all"));
-    eq([q.engine, q.copied], ["duckdb", { t: ["fuel"] }], "only the new column");
+    const q = await step("p90 by fuel (1 more column)", () => db.query("select fuel, quantile_cont(capacity, 0.9) as p90 from t group by all order by all"));
+    eq([q.engine, q.copied], ["duckdb", copy ? { t: ["fuel"] } : undefined], "only the new column");
 
     // the two agree where both can answer
     for (const sql of [
@@ -114,6 +115,27 @@ async function page(build) {
     eq(rows(await db.query(two, { table: "other", engine: "duckdb" }))[0].b, 5, "the other table's rows");
     if (!(rows(await db.query("select min(id) as a, median(id) from other", { table: "other" }))[0].a >= 1000000)) throw new Error("the other table's values");
 
+    // a table kept in OPFS, open in facetful at the same time; and one in two
+    // parts, which has no one image to read
+    at = "OPFS";
+    const med = "select median(capacity) as m, count(distinct owner) as o from saved";
+    const want = rows(await db.query(med.replace("saved", "t"), { table: "t" }));
+    await db.storeOpfs("smoke/t.facetful", await (await fetch(url)).arrayBuffer());
+    await db.loadOpfs("saved", "smoke/t.facetful");
+    const kept = await db.query(med, { table: "saved", engine: "duckdb" });
+    eq(rows(kept), want, "a table in OPFS");
+    if (!copy) eq(kept.copied, undefined, "a table in OPFS was copied");
+    eq((await db.query("select count(*) as n from saved where capacity > 3", { table: "saved", engine: "facetful" })).rowCount, 1, "facetful still reads it");
+    at = "parts";
+    const part = (n) => url.replace(".facetful", `.part${n}.facetful`);
+    await db.loadUrl("split", part(1));
+    const first = await db.query("select count(*) as n from split", { table: "split", engine: "duckdb" });
+    eq(first.column("n"), [200000], "one part");
+    await db.attach(part(2), { table: "split" });
+    const whole = await db.query(med.replace("saved", "split"), { table: "split", engine: "duckdb" });
+    eq(rows(whole), want, "both parts");
+    if (!whole.copied?.split) throw new Error("a table in parts must be copied");
+
     // a .duckdb file as it is
     const file = await (await fetch("/js/facetful-duckdb/smoke.duckdb")).arrayBuffer();
     const opened = await step("open a .duckdb file", () => db.openDuckDB("reg", file));
@@ -155,7 +177,7 @@ const server = createServer(async (req, res) => {
   const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
   if (path === "/smoke.html") {
     res.writeHead(200, { "content-type": "text/html" });
-    return res.end(`<!doctype html><meta charset="utf-8"><script type="module">(${page})(${JSON.stringify(build)}).then((r) => fetch("/done", { method: "POST", body: JSON.stringify(r) }))</script>`);
+    return res.end(`<!doctype html><meta charset="utf-8"><script type="module">(${page})(${JSON.stringify(build)}, ${copy}).then((r) => fetch("/done", { method: "POST", body: JSON.stringify(r) }))</script>`);
   }
   const file = join(root, path);
   if (!file.startsWith(root) || !existsSync(file)) { res.writeHead(404); return res.end(); }

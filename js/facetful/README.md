@@ -535,17 +535,25 @@ const r = await db.query(`
   qualify row_number() over (partition by country order by capacity desc) <= 3`);
 r.engine; // "duckdb"
 r.reason; // "window functions are not supported"
-r.copied; // { plants: ["name", "country", "capacity"] }
 ```
 
 Without the option that query rejects, and `error.unsupported` says DuckDB
 could run it. With it, the first such query downloads a small DuckDB (3.2 MB
-brotli) into a worker of its own. DuckDB plans the query, facetful's worker
-sends it the columns the plan reads, and later queries send only what is not
-there yet. The data is not downloaded again. Facets stay with facetful.
+brotli) into a worker of its own. DuckDB then reads the columns it needs from
+the table's image: facetful's worker shares it as a Blob, or as the OPFS file
+of a table opened with `loadOpfs`. The data is not downloaded again. Facets
+stay with facetful.
+
+A table in parts (`attach`) has no one image, so its columns are copied to
+DuckDB instead, and `r.copied` says which: `{ plants: ["name", "capacity"] }`.
 
 - `duckdb: { confirm }` is asked before the download: `({ sql, reason }) => false`
   leaves the query refused.
+- `duckdb: { keep }`: of each table, the bytes read last that stay in DuckDB's
+  memory (96 MB unless said).
+- `duckdb: { copy: true }` copies the columns of every table: more memory and
+  a slower first query, but picking a few rows with all of a wide table's
+  columns is then quicker.
 - `query(sql, { engine: "duckdb" })`, or `"facetful"`, holds it to one.
 - `materialize` goes up too, so a window query's answer can become a facetful
   table.
@@ -553,7 +561,8 @@ there yet. The data is not downloaded again. Facets stay with facetful.
   to facetful's, and `materialize("plants", "from big_table")` brings one over.
 
 Not there yet: `prepare` stays with facetful, DuckDB has none of `search()` or
-your registered functions, and each copied column is held in memory twice.
+your registered functions, and a table that is not in OPFS is held twice, the
+second time in the Blob.
 
 Table names ignore case: `from GIP` reads the table loaded as
 `gip`. A `FROM` name that is no CTE and no loaded table reads the query's own

@@ -540,6 +540,20 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
         schemas.push({ name, handle, version: `${handle}:${columns.length}`, columns });
       }
       reply({ ok: true, schemas });
+    } else if (cmd === "image") {
+      // a table's image as a Blob or File, which another worker can read
+      // without a copy; none when it is in parts, or its file cannot be had
+      if (![...tables.values()].includes(e.data.handle)) throw new Error("the table was replaced while DuckDB was opening it");
+      const at = engine.tableImage(e.data.handle);
+      let image = null;
+      if (at?.bytes) image = new Blob([at.bytes]);
+      else if (at && opfsFiles.has(at.fileId)) {
+        try {
+          const { dir, file } = await opfsDir(opfsFiles.get(at.fileId).path, false);
+          image = await (await dir.getFileHandle(file)).getFile();
+        } catch { /* DuckDB is sent the columns instead */ }
+      }
+      reply({ ok: true, image });
     } else if (cmd === "exportColumns") {
       const list = e.data.columns.map((n) => `"${n.replaceAll('"', '""')}"`).join(", ");
       // by its own name: any other could be some other loaded table's

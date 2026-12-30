@@ -430,6 +430,24 @@ pub extern "C" fn table_attach(t: usize, other: usize) -> i32 {
     if t.attach(*other).is_ok() { 0 } else { -1 }
 }
 
+/// Where the table's image is, for another reader of it: 1 and its address
+/// and length in `out`, 2 and its OPFS file id, or 0 when it is in parts.
+#[no_mangle]
+#[cfg_attr(feature = "small", optimize(size))]
+pub extern "C" fn table_image(t: usize, out: *mut u32) -> u32 {
+    let t = unsafe { &*(t as *const T) };
+    let (kind, a, b) = match t.image_source() {
+        Some(Src::Mem(v)) => (1, v.as_ptr() as usize as u32, v.len() as u32),
+        Some(Src::Opfs { file_id, .. }) => (2, *file_id, 0),
+        None => (0, 0, 0),
+    };
+    unsafe {
+        *out = a;
+        *out.add(1) = b;
+    }
+    kind
+}
+
 /// Pre-touch a column's segments (background warming). Returns bytes read.
 #[no_mangle]
 #[cfg_attr(feature = "small", optimize(size))]

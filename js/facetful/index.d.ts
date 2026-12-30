@@ -62,6 +62,10 @@ export interface OpenOptions {
 export interface DuckDBOptions {
   worker?: true | string | URL | (() => Worker);
   wasmUrl?: string | URL;
+  /** Copy columns to DuckDB rather than let it read them from the table's image. */
+  copy?: boolean;
+  /** Bytes of each table read last that stay in DuckDB's memory (96 MB). */
+  keep?: number;
   /** Asked before DuckDB is downloaded; false leaves the query refused. */
   confirm?: (query: { sql: string; reason?: string; started: boolean }) => boolean | Promise<boolean>;
 }
@@ -86,8 +90,8 @@ export interface DuckDBTier {
   /** Load it now rather than on the first query that needs it. */
   start(): Promise<void>;
   closeFile(name: string): Promise<void>;
-  /** The columns copied to it so far, by table, and its memory. */
-  status(): Promise<{ started: boolean; startMs?: number; copies: Record<string, string[]>; files: string[]; wasmBytes: number }>;
+  /** The tables read from their images, the columns copied so far, by table, and its memory. */
+  status(): Promise<{ started: boolean; startMs?: number; copies: Record<string, string[]>; images: string[]; files: string[]; wasmBytes: number }>;
 }
 
 export interface QueryStats {
