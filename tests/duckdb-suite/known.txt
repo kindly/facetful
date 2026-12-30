@@ -1,0 +1,2 @@
+# Differences known and accepted: file, hash of the query, why
+sql/function/string/regex_extract.test	e64df59214	a NULL group is '' in DuckDB; a function with a NULL argument is NULL here

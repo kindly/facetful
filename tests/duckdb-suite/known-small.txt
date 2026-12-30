@@ -1,0 +1,40 @@
+# Differences known and accepted: file, hash of the query, why
+fuzzer/sqlsmith/nullif_map.test	f37a735c45	setup uses map(), which is cut
+optimizer/regex_optimizer.test	6ed8579f76	the file's expected value is a label's, not the answer
+optimizer/regex_optimizer.test	5b1d967fd5	the file's expected value is a label's, not the answer
+sql/aggregate/aggregates/test_quantile_disc.test	f1f883124f	the official v1.5.5 answers the same
+sql/aggregate/qualify/test_qualify.test	a14f8763a4	the file has a stray tab after each value
+sql/aggregate/qualify/test_qualify.test	e6b7be3180	the file has a stray tab after each value
+sql/cast/string_to_list_cast.test	933b994853	reads files not here
+sql/cast/string_to_list_cast.test	4807a0b26b	reads files not here
+sql/constraints/primarykey/test_pk_concurrency_conflicts.test	ecf1ec8029	several connections
+sql/function/generic/test_approx_database_count.test	ea4795a778	attaches files
+sql/function/list/aggregates/sem.test	4373358bbc	the file rounds
+sql/function/list/aggregates/sem.test	bef35b102e	the file rounds
+sql/function/numeric/test_random.test	9a2e55eb00	setseed() is cut
+sql/function/time/test_extract.test	ab1c90d64c	the file rounds; the official v1.5.5 answers the same
+sql/join/iejoin/test_iejoin_events.test	952aae47a7	random data from a seed
+sql/parser/digit_separators.test	9ac4b62582	text of the expected value
+sql/subquery/lateral/pg_lateral.test	2066eb15e0	setup reads a file not here
+sql/subquery/lateral/pg_lateral.test	853ab34d09	setup reads a file not here
+sql/subquery/lateral/pg_lateral.test	ec27b4a41f	setup reads a file not here
+sql/subquery/lateral/pg_lateral.test	c6565edbd0	setup reads a file not here
+sql/subquery/lateral/pg_lateral.test	0d86cba075	setup reads a file not here
+sql/topn/tpcds_q14_topn.test	fb1278a72d	setup reads a file not here
+sql/topn/tpcds_q14_topn.test	21ef832665	setup reads a file not here
+sql/topn/tpcds_q14_topn.test	29637f3bc1	setup reads a file not here
+sql/topn/tpcds_q14_topn.test	3db5c0bbcf	setup reads a file not here
+sql/topn/tpcds_q59_topn.test	c78ce0626d	setup reads a file not here
+sql/types/alias/test_alias_map.test	2aac970a20	setup uses map(), which is cut
+sql/types/date/test_bc_dates.test	fc3eff30b1	how the harness writes BC dates
+sql/types/date/test_bc_dates.test	f0666a73f0	how the harness writes BC dates
+sql/types/geo/geometry_shred_more.test	2f1f975a9e	attaches a file per loop
+sql/types/nested/array/array_roundtrip_csv.test	56bc5a9bae	setup writes files
+sql/types/nested/array/array_roundtrip_parquet.test	56bc5a9bae	setup writes files
+sql/types/nested/map/map_storage.test	2aac970a20	setup uses map(), which is cut
+sql/types/numeric/uhugeint_try_cast.test	8ec1eb0128	the official v1.5.5 answers the same (inf)
+sql/types/union/union_ambiguous.test	c6ca586dc1	setup uses union_value(), which is cut
+sql/types/union/union_ambiguous.test	fbc1001d0f	setup uses union_value(), which is cut
+sql/types/union/union_ambiguous.test	81a625f554	setup uses union_value(), which is cut
+sql/types/union/union_struct.test	4b50b3921b	setup uses union_value(), which is cut
+sql/window/test_volatile_independence.test	9646759318	random data from a seed
