@@ -38,8 +38,20 @@ jobs:
           node-version: 24
       - name: hyparquet (parquet differential dependency)
         run: npm install --prefix web/spike-bench
+      # slow from source; duckdb.built holds the files to their
+      # sources, so a wrong cache is built again rather than tested
+      - name: the small DuckDB, if its sources are as they were
+        uses: actions/cache@v4
+        with:
+          path: |
+            js/facetful/duckdb/duckdb.wasm
+            js/facetful/duckdb/duckdb.mjs
+            js/facetful/duckdb/duckdb.built
+          key: duckdb-${{ hashFiles('js/facetful/duckdb/native/**') }}
       - name: release gate (budget + smokes + browser + differential + pack)
         run: ./scripts/build-package.sh
+      - name: DuckDB's own tests, on facetful and on the small DuckDB
+        run: ./scripts/duckdb-suite.sh
       # the same browser tests in the other engines, on the files just built.
       # WebKit is the engine Safari uses, not Safari itself.
       - name: Firefox
@@ -47,6 +59,7 @@ jobs:
           node js/facetful/browser-smoke.mjs full
           node js/facetful/browser-smoke.mjs auto
           node js/facetful/modules-smoke.mjs
+          node js/facetful/browser-duckdb-smoke.mjs auto
         env:
           FACETFUL_BROWSER: firefox
       - name: install WebKit
@@ -58,5 +71,6 @@ jobs:
           node js/facetful/browser-smoke.mjs full
           node js/facetful/browser-smoke.mjs auto
           node js/facetful/modules-smoke.mjs
+          node js/facetful/browser-duckdb-smoke.mjs auto
         env:
           FACETFUL_BROWSER: playwright:webkit

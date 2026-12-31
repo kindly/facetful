@@ -38,8 +38,12 @@ jobs:
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != package v$v"; exit 1; }
       - name: hyparquet (parquet differential dependency)
         run: npm install --prefix web/spike-bench
+      # builds the small DuckDB from source, never from a cache: what is
+      # published comes from this commit
       - name: release gate (budget + smokes + differential + pack)
         run: ./scripts/build-package.sh
+      - name: DuckDB's own tests
+        run: ./scripts/duckdb-suite.sh
       - name: stage (OIDC; a maintainer approves with 2FA to go live)
         working-directory: js/facetful
         # on failure, surface the OIDC token-exchange response from npm's

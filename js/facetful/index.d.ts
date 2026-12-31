@@ -52,15 +52,17 @@ export interface OpenOptions {
   /**
    * Answer SQL facetful does not run (window functions, lists, PIVOT, …) with
    * a small DuckDB, in a worker of its own. It downloads (3.2 MB brotli) the
-   * first time a query needs it. True finds `facetful-duckdb` beside this
-   * package; otherwise its worker, by URL or by a function that makes it.
+   * first time a query needs it. True finds it in this package
+   * (`duckdb/`); otherwise its worker, by URL or by a function that makes it.
    * Off by default: such a query rejects, with `unsupported` on the error.
    */
   duckdb?: boolean | string | URL | (() => Worker) | DuckDBOptions;
 }
 
 export interface DuckDBOptions {
+  /** DuckDB's worker, when it is not `duckdb/worker.js` in this package. */
   worker?: true | string | URL | (() => Worker);
+  /** URL of duckdb.wasm, when it is not beside that worker. */
   wasmUrl?: string | URL;
   /** Copy columns to DuckDB rather than let it read them from the table's image. */
   copy?: boolean;
@@ -348,6 +350,16 @@ export declare class Facetful {
    * default — `fn(args, len, out)` once per lane; `perRow: true` calls
    * `fn(...values)` per row, returning a value or null.
    */
+  registerFunction(
+    name: string,
+    signature: UdfSignature & { perRow: true },
+    fn: UdfRowFn | string | { moduleUrl: string },
+  ): Promise<{ ok: true }>;
+  registerFunction(
+    name: string,
+    signature: UdfSignature & { perRow?: false },
+    fn: UdfVectorFn | string | { moduleUrl: string },
+  ): Promise<{ ok: true }>;
   registerFunction(
     name: string,
     signature: UdfSignature,

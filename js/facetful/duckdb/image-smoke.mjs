@@ -1,13 +1,13 @@
 // Tables DuckDB reads from their .facetful images against the same tables
 // copied into it: every query must give the same answer, to the bit.
 //
-//   node js/facetful-duckdb/image-smoke.mjs [queries.sql] [image.facetful]
+//   node js/facetful/duckdb/image-smoke.mjs [queries.sql] [image.facetful]
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { instantiate } from "../facetful/core.js";
+import { instantiate } from "../core.js";
 import { DuckDB, DuckDBError } from "./worker.js";
 
-const root = new URL("../../", import.meta.url);
+const root = new URL("../../../", import.meta.url);
 const facetful = await instantiate(readFileSync(new URL("js/facetful/facetful_wasm.wasm", root)));
 const [read, copied] = [await DuckDB.start(), await DuckDB.start()];
 

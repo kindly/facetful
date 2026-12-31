@@ -1,4 +1,4 @@
-// What js/facetful-duckdb/worker.js calls: columns in as raw buffers, one
+// What js/facetful/duckdb/worker.js calls: columns in as raw buffers, one
 // read-only query at a time, its result out as raw buffers in the layout of
 // facetful's results.
 #include "duckdb.hpp"

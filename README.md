@@ -129,7 +129,7 @@ facetful inspect data.facetful
 | `crates/facetful-wasm` | hand-rolled `extern "C"` boundary (no wasm-bindgen), OPFS source |
 | `crates/facetful-cli` | native convert / inspect / query / bench |
 | `js/facetful` | the npm package: worker, main-thread API, TypeScript types |
-| `js/facetful-duckdb` | the small DuckDB for queries facetful passes on; `native/` builds it |
+| `js/facetful/duckdb` | the small DuckDB for queries facetful passes on; `native/` builds it |
 | `web/demo` | SQL box + Parquet/OPFS demo panels |
 | `web/spike-bench` | the browser benchmark harness (vs hand-written JS, crossfilter, hyparquet, DuckDB-WASM) |
 | `docs/*.sv` | the living design doc and build logs — the full history of every decision and measurement |
@@ -140,10 +140,10 @@ facetful inspect data.facetful
 cargo test --workspace          # engine, format, SQL, differential vs duckdb (if on PATH)
 ./scripts/size-check.sh         # wasm build + wasm-opt, enforces the size budgets (gzipped: full 500 KB, sql 350 KB, lite 300 KB)
 ./scripts/build-modules.sh      # the auto build: base + search + general (docs/runtime-modules.sv)
-js/facetful-duckdb/native/build.sh target/duckdb-build  # the small DuckDB, from source
-./scripts/build-package.sh      # the release gate: budget + smokes + differentials + npm pack
+./scripts/build-duckdb.sh       # the small DuckDB, from source: 4 min and 3 GB in target/, then only when it changed
+./scripts/build-package.sh      # the release gate: budget + smokes + differentials + npm pack, and the package installed
 node js/facetful/node-smoke.mjs # JS boundary protocol, compile round-trip
-node tests/duckdb-suite/run.mjs <duckdb source>/test  # DuckDB's own tests
+./scripts/duckdb-suite.sh       # DuckDB's own tests
 ```
 
 The scripts fetch the Binaryen version they need into `target/`

@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 
 ./scripts/size-check.sh     # the single-file builds, within their budgets
 ./scripts/build-modules.sh  # the "auto" build: base, search and general
+./scripts/build-duckdb.sh   # the small DuckDB, when its sources changed
 
 WASM=target/wasm32-unknown-unknown/release/facetful_wasm.wasm
 cp "$WASM.opt" js/facetful/facetful_wasm.wasm
@@ -25,6 +26,13 @@ node js/facetful/browser-smoke.mjs auto
 node js/facetful/node-builds-smoke.mjs   # lite and sql: what each runs, and what each refuses by name
 node js/facetful/modules-smoke.mjs       # the auto build against full and lite, in Node and headless Chromium
 
+# the small DuckDB: its binding and its image reader in Node, and the two tiers
+# together in the browser, reading images and with copies
+node js/facetful/duckdb/node-smoke.mjs
+node js/facetful/duckdb/image-smoke.mjs
+for build in full sql lite auto; do node js/facetful/browser-duckdb-smoke.mjs $build; done
+node js/facetful/browser-duckdb-smoke.mjs auto copy
+
 # the command itself: a streamed conversion must reproduce the checked-in image,
 # and a query with a ready-made function must run without flags
 SPIKE=spikes/facet-spike
@@ -44,4 +52,6 @@ echo "facetful command: OK"
 mkdir -p dist
 (cd js/facetful && npm pack --cache "${TMPDIR:-/tmp}/npm-cache" --pack-destination ../../dist)
 echo "packed:"
-ls -la dist/*.tgz | tail -1
+TGZ=dist/facetful-$(node -p "require('./js/facetful/package.json').version").tgz
+ls -la "$TGZ"
+node scripts/package-smoke.mjs "$TGZ" # installed as a user would: its files, types, and DuckDB

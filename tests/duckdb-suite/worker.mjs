@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { instantiate, QueryError } from "../../js/facetful/core.js";
 import { udfs } from "../../js/facetful/udfs.js";
-import { DuckDB, DuckDBError } from "../../js/facetful-duckdb/worker.js";
+import { DuckDB, DuckDBError } from "../../js/facetful/duckdb/worker.js";
 import { parse, Skip } from "./slt.mjs";
 
 const mode = process.argv[2]; // "facetful" | "small"

@@ -12,5 +12,7 @@ After that `./link.sh <work dir>` relinks without compiling DuckDB again.
 | `bridge.cpp` | the C functions `../worker.js` calls |
 | `facetful_scan.hpp` | reads `.facetful` images in place; knows nothing of the browser |
 | `size-by-function.py` | `<work dir>/build/duckdb.wasm`: where the bytes go |
+| `licenses.sh` | writes `../LICENSES.txt`; run it after a new DuckDB version |
 
-Check a build with `node ../node-smoke.mjs` and `node ../image-smoke.mjs`.
+`scripts/build-duckdb.sh` runs this for the release gate, only when these files
+changed. Check a build with `node ../node-smoke.mjs` and `node ../image-smoke.mjs`.

@@ -18,7 +18,7 @@ export class DuckDBTier {
   constructor(db, options) {
     const o = typeof options === "object" && !(options instanceof URL) ? options : { worker: options };
     this._db = db;
-    this._make = o.worker === true || o.worker === undefined ? () => new Worker(new URL("../facetful-duckdb/worker.js", import.meta.url), { type: "module" })
+    this._make = o.worker === true || o.worker === undefined ? () => new Worker(new URL("./duckdb/worker.js", import.meta.url), { type: "module" })
       : typeof o.worker === "function" ? o.worker
       : () => new Worker(o.worker, { type: "module" });
     this._wasmUrl = o.wasmUrl && String(new URL(o.wasmUrl, globalThis.location?.href));

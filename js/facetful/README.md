@@ -544,6 +544,12 @@ the table's image: facetful's worker shares it as a Blob, or as the OPFS file
 of a table opened with `loadOpfs`. The data is not downloaded again. Facets
 stay with facetful.
 
+It is in this package, in `duckdb/`. A bundler that follows
+`new Worker(new URL(…, import.meta.url))` takes it along; without one, serve
+that folder with the rest. Send `duckdb/duckdb.wasm` compressed: it is 17.7 MB
+as it is, and a bundler writes it out whether or not the page turns the option
+on, though no page downloads it until then. If it lives elsewhere, `duckdb: { worker, wasmUrl }` say where.
+
 A table in parts (`attach`) has no one image, so its columns are copied to
 DuckDB instead, and `r.copied` says which: `{ plants: ["name", "capacity"] }`.
 

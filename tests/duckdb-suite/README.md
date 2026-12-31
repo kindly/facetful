@@ -11,7 +11,7 @@ node tests/duckdb-suite/run.mjs duckdb/test --small         # the small DuckDB
 ```
 
 It needs both wasm builds (`scripts/build-modules.sh`, and `duckdb.wasm` in
-`js/facetful-duckdb`), and takes about a minute.
+`js/facetful/duckdb`), and takes about a minute.
 
 **facetful.** The small DuckDB runs a file's setup. Its tables are copied into
 facetful in the types facetful has (whole numbers, doubles, text, dates,

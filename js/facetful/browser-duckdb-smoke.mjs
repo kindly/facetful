@@ -3,6 +3,9 @@
 // the tables' images or, with "copy", is sent the columns.
 //
 //   node js/facetful/browser-duckdb-smoke.mjs [build] [copy]
+//
+// FACETFUL_PACKAGE: the folder of an installed package to test, in place of
+// this one (scripts/package-smoke.mjs).
 import { createServer } from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -168,7 +171,7 @@ async function page(build, copy) {
     if (!whole.copied?.split) throw new Error("a table in parts must be copied");
 
     // a .duckdb file as it is
-    const file = await (await fetch("/js/facetful-duckdb/smoke.duckdb")).arrayBuffer();
+    const file = await (await fetch("/js/facetful/duckdb/smoke.duckdb")).arrayBuffer();
     const opened = await step("open a .duckdb file", () => db.openDuckDB("reg", file));
     eq(opened.tables.map((t) => t.name).sort(), ["big_regions", "elsewhere", "other", "owners", "tags"], "its tables");
     eq(opened.tables.filter((t) => t.error).map((t) => t.name).sort(), ["elsewhere", "other"], "a view that cannot work, and a name facetful has");
@@ -212,8 +215,10 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "text/html" });
     return res.end(`<!doctype html><meta charset="utf-8"><script type="module">(${page})(${JSON.stringify(build)}, ${copy}).then((r) => fetch("/done", { method: "POST", body: JSON.stringify(r) }))</script>`);
   }
-  const file = join(root, path);
-  if (!file.startsWith(root) || !existsSync(file)) { res.writeHead(404); return res.end(); }
+  const installed = process.env.FACETFUL_PACKAGE && path.startsWith("/js/facetful/") && !path.endsWith(".duckdb");
+  const base = installed ? join(process.env.FACETFUL_PACKAGE, "/") : root;
+  const file = join(base, installed ? path.slice("/js/facetful".length) : path);
+  if (!file.startsWith(base) || !existsSync(file)) { res.writeHead(404); return res.end(); }
   res.writeHead(200, { "content-type": TYPES[path.slice(path.lastIndexOf("."))] ?? "application/octet-stream" });
   res.end(readFileSync(file));
 });

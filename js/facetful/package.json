@@ -1,7 +1,7 @@
 {
   "name": "facetful",
   "version": "0.10.0",
-  "description": "Tiny columnar SQL engine for browser faceting and full-text search — Rust/wasm, 340 KB gz, with 275 KB (no search) and 235 KB (single-table) builds in the package; nothing else loaded in the browser unless you open Parquet there. Images stream in from a static host, packed and compressed; facet 1M rows in milliseconds, persist to OPFS; one install gives the library and the `facetful` command.",
+  "description": "Tiny columnar SQL engine for browser faceting and full-text search — Rust/wasm, 340 KB gz, with 275 KB (no search) and 235 KB (single-table) builds in the package; nothing else loaded in the browser unless you open Parquet there or ask for the small DuckDB that answers the SQL it leaves out. Images stream in from a static host, packed and compressed; facet 1M rows in milliseconds, persist to OPFS; one install gives the library and the `facetful` command.",
   "license": "MIT",
   "author": "David Raznick",
   "type": "module",
@@ -16,6 +16,8 @@
     "./worker": "./worker.js",
     "./parquet": "./parquet.js",
     "./facetful_wasm.wasm": "./facetful_wasm.wasm",
+    "./duckdb/worker": "./duckdb/worker.js",
+    "./duckdb/duckdb.wasm": "./duckdb/duckdb.wasm",
     "./udfs": {
       "types": "./udfs.d.ts",
       "default": "./udfs.js"
@@ -26,6 +28,10 @@
     "index.d.ts",
     "core.js",
     "duckdb.js",
+    "duckdb/worker.js",
+    "duckdb/duckdb.mjs",
+    "duckdb/duckdb.wasm",
+    "duckdb/LICENSES.txt",
     "worker.js",
     "modules.js",
     "parquet.js",
