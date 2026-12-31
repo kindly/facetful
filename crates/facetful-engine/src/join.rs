@@ -120,7 +120,6 @@ fn read_col<S: ReadAt>(t: &mut Table<S>, c: usize) -> Result<Col, String> {
                         String::from_utf8_lossy(&bytes[offs[i] as usize..offs[i + 1] as usize]).into_owned()
                     }));
                 }
-                ColumnType::Bool => return Err("join: boolean columns are not supported yet".into()),
                 _ => ints.extend(t.i64s(g, c, n).map_err(e)?),
             }
         }
@@ -171,6 +170,7 @@ fn gather(col: &Col, rows: &[u32], ty: ColumnType, dict: Option<Vec<String>>) ->
             match ty {
                 ColumnType::Date => InCol::Date { v: ints.into_iter().map(|x| x as i32).collect(), valid },
                 ColumnType::Timestamp => InCol::Timestamp { v: ints, valid },
+                ColumnType::Bool => InCol::Bool { v: ints.into_iter().map(|x| x != 0).collect(), valid },
                 _ => InCol::Int { v: ints, valid },
             }
         }

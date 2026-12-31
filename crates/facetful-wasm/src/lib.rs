@@ -1747,7 +1747,8 @@ fn read_validity(ptr: *const u8, rows: usize) -> Option<Vec<bool>> {
 }
 
 /// Numeric column from f64 lanes. `kind`: 0 = float, 1 = int (narrowed to the
-/// smallest type), 2 = date (days since epoch), 3 = timestamp (ms since epoch).
+/// smallest type), 2 = date (days since epoch), 3 = timestamp (ms since epoch),
+/// 4 = boolean (0 is false).
 /// (Int64/timestamp values beyond 2^53 lose precision crossing this f64
 /// boundary — acceptable for the baseline profile; the native CLI has no such
 /// limit.)
@@ -1769,6 +1770,7 @@ pub extern "C" fn compile_add_num(
         1 => InCol::Int { v: lanes.iter().map(|&x| x as i64).collect(), valid },
         2 => InCol::Date { v: lanes.iter().map(|&x| x as i32).collect(), valid },
         3 => InCol::Timestamp { v: lanes.iter().map(|&x| x as i64).collect(), valid },
+        4 => InCol::Bool { v: lanes.iter().map(|&x| x != 0.0).collect(), valid },
         _ => InCol::Float { v: lanes.to_vec(), valid },
     });
 }

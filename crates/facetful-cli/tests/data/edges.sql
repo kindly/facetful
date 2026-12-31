@@ -323,6 +323,22 @@ select case when id > 1 then id * 9007199254740991 + 1 end from t order by id li
 select cast(x as bigint) from (select '900719925474099' || n as x from t where n > 0) order by 1 limit 3
 select min(kind), max(name) from t where id between 3e0 and 9::bigint
 select floor(2.5) % 0, ceil(2.5) % 0, floor(2.5e0) % 0, floor(3) % 0
+with b as (select id, n > 1 as p from t limit 5) select id, p, not p, typeof(p) from b order by id
+with b as (select id, n > 1 as p from t limit 5) select id from b where p order by id
+with b as (select id, n > 1 as p from t limit 5) select id from b where not p or p is null order by id
+with b as (select id, n > 1 as p from t limit 5) select p, count(*), count(p), sum(id) from b group by p order by p
+with b as (select id, n > 1 as p from t limit 5) select p from b order by p desc, id limit 3
+with b as (select id, n > 1 as p from t limit 5) select count(distinct p), sum(p::int), coalesce(max(p::int), -1) from b
+with b as (select id, n > 1 as p from t limit 5) select id, p::varchar, coalesce(p, false), case when p then 'y' else 'n' end from b order by id
+with b as (select distinct n > 1 as p from t) select p from b order by p
+with b as (select n > 1 as p, count(*) as c from t group by all) select p, c from b where p = true or c > 100 order by all
+with b as (select id, n > 1 as p from t), a as (select id from t) select a.id, b.p from a join b on a.id = b.id order by a.id
+with b as (select id, n > 1 as p from t where id > 3), a as (select id from t) select a.id, b.p, b.p is null from a left join b on a.id = b.id order by a.id
+with b as (select id, n > 1 as p from t), c as (select id, p, not p as q from b limit 6) select id, p, q from c where p <> q order by id
+select id, (id > 1) <> (n > 1), (id > 1) = (n > 1), (id > 1) < (n > 1), (id > 1) >= (n > 1), (id > 1) is distinct from (n > 1) from t order by id
+select id from t where (id > 1) <> (n > 1) or (mw > 1) = (n is null) order by id
+select id, coalesce(n > 1, mw > 1), case when id > 2 then n > 1 else mw > 1 end, (n > 1) in (true), (n > 1) in (id > 2, mw > 3), nullif(id > 1, n > 1), greatest(id > 1, n > 1) from t order by id
+select (n > 1)::int + (id > 1)::int, (n > 1)::double, (n > 1)::varchar from t order by id
 -- refused
 select try_cast('9007199254740994' as bigint) is null
 select n from t where n = '9007199254740993'

@@ -19,6 +19,7 @@ pub enum InCol {
     Dict { codes: Vec<u16>, dict: Vec<String>, valid: Option<Vec<bool>> },
     Int { v: Vec<i64>, valid: Option<Vec<bool>> },
     Float { v: Vec<f64>, valid: Option<Vec<bool>> },
+    Bool { v: Vec<bool>, valid: Option<Vec<bool>> },
     Text { v: Vec<String>, valid: Option<Vec<bool>> },
     /// days since 1970-01-01
     Date { v: Vec<i32>, valid: Option<Vec<bool>> },
@@ -33,6 +34,7 @@ impl InCol {
             InCol::Dict { codes, .. } => codes.len(),
             InCol::Int { v, .. } => v.len(),
             InCol::Float { v, .. } => v.len(),
+            InCol::Bool { v, .. } => v.len(),
             InCol::Text { v, .. } => v.len(),
             InCol::Date { v, .. } => v.len(),
             InCol::Timestamp { v, .. } => v.len(),
@@ -45,6 +47,7 @@ enum Planned {
     Date { v: Vec<i32>, valid: Option<Vec<bool>> },
     Timestamp { v: Vec<i64>, valid: Option<Vec<bool>> },
     Float { v: Vec<f64>, valid: Option<Vec<bool>> },
+    Bool { v: Vec<bool>, valid: Option<Vec<bool>> },
     Dict { codes: Vec<u16>, dict: Vec<String>, valid: Option<Vec<bool>> },
     Text { v: Vec<String>, valid: Option<Vec<bool>> },
 }
@@ -96,6 +99,7 @@ fn plan(col: InCol) -> Planned {
             Planned::Int { ty: narrowest_int(min, max), v, valid }
         }
         InCol::Float { v, valid } => Planned::Float { v, valid },
+        InCol::Bool { v, valid } => Planned::Bool { v, valid },
         InCol::Date { v, valid } => Planned::Date { v, valid },
         InCol::Timestamp { v, valid } => Planned::Timestamp { v, valid },
         InCol::Text { v, valid } => {
@@ -156,6 +160,7 @@ pub(crate) fn validity_bitmap(valids: &Option<Vec<bool>>, start: usize, end: usi
 
 enum OwnedChunk {
     Fixed(Vec<u8>, Option<(Vec<u8>, u32)>),
+    Bool(Vec<u8>, Option<(Vec<u8>, u32)>),
     Codes8(Vec<u8>, Option<(Vec<u8>, u32)>),
     Codes16(Vec<u16>, Option<(Vec<u8>, u32)>),
     Utf8 { off: Vec<u32>, bytes: Vec<u8>, validity: Option<(Vec<u8>, u32)> },
@@ -235,6 +240,7 @@ pub fn compile_sorted(
                     Planned::Date { .. } => (ColumnType::Date, 0),
                     Planned::Timestamp { .. } => (ColumnType::Timestamp, 0),
                     Planned::Float { .. } => (ColumnType::Float64, 0),
+                    Planned::Bool { .. } => (ColumnType::Bool, 0),
                     Planned::Dict { dict, .. } => (
                         ColumnType::Utf8,
                         flags::DICTIONARY
@@ -292,6 +298,13 @@ pub fn compile_sorted(
                     v[start..end].iter().flat_map(|x| x.to_le_bytes()).collect(),
                     validity_bitmap(valid, start, end),
                 ),
+                Planned::Bool { v, valid } => {
+                    let mut bits = vec![0u8; (end - start).div_ceil(8)];
+                    for (i, &b) in v[start..end].iter().enumerate() {
+                        bits[i / 8] |= (b as u8) << (i % 8);
+                    }
+                    OwnedChunk::Bool(bits, validity_bitmap(valid, start, end))
+                }
                 Planned::Dict { codes, valid, .. } => {
                     let vb = validity_bitmap(valid, start, end);
                     if def.code_width() == 1 {
@@ -314,6 +327,7 @@ pub fn compile_sorted(
             .map(|o| {
                 let (data, validity) = match o {
                     OwnedChunk::Fixed(b, v) => (SegmentData::Fixed(b), v.as_ref()),
+                    OwnedChunk::Bool(b, v) => (SegmentData::Bool(b), v.as_ref()),
                     OwnedChunk::Codes8(c, v) => (SegmentData::Codes8(c), v.as_ref()),
                     OwnedChunk::Codes16(c, v) => (SegmentData::Codes16(c), v.as_ref()),
                     OwnedChunk::Utf8 { off, bytes, validity } => {

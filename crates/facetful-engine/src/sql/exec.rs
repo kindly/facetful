@@ -378,6 +378,10 @@ fn load_columns<S: ReadAt>(
                         bytes: Rc::new(bytes),
                     }
                 }
+                ColumnType::Bool => {
+                    let v = table.i64s(g, c, cap)?.into_iter().map(|b| b as u8).collect();
+                    GroupCol::Ready(VV { data: Data::Bool(Rc::new(v)), valid: validity.clone() })
+                }
                 _ => GroupCol::I64(Rc::new(table.i64s(g, c, cap)?)),
             }
         };

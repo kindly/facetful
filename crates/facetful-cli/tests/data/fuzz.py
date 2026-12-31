@@ -46,7 +46,8 @@ def date(d):
 def boo(d):
     if d > 0 and R.random() < 0.4:
         a, b = boo(d - 1), boo(d - 1)
-        return c([f"({a} and {b})", f"({a} or {b})", f"(not {a})", f"({a}) is true", f"({a}) is not false"])
+        return c([f"({a} and {b})", f"({a} or {b})", f"(not {a})", f"(({a}) is true)", f"(({a}) is not false)", f"({a} {c(['=', '<>', '<', '>=', 'is distinct from'])} {b})",
+                  f"coalesce({a}, {b})", f"case when {a} then {b} else (n > 1) end"])
     op = c(["=", "<>", "<", "<=", ">", ">=", "is distinct from", "is not distinct from"])
     return c([
         f"({num(d - 1)} {op} {num(d - 1)})", f"({text(d - 1)} {op} {text(d - 1)})", f"({date(d - 1)} {op} {date(d - 1)})",
@@ -73,7 +74,12 @@ for _ in range(count):
     if R.random() < 0.5:
         xs = [c([num, text, date, boo])(2) for _ in range(R.randint(1, 3))]
         order = f" order by {c([lambda _: 'n', lambda _: 'mw', lambda _: 'kind', lambda _: 'd', lambda d: num(d) + ' + n', lambda d: text(d) + ' || kind'])(1)}{way()}, id{c(['', ' desc'])}"
-        print(f"select id, {', '.join(f'{x} as x{i}' for i, x in enumerate(xs))} from t{where}{order}{limit}")
+        items = ', '.join(f'{x} as x{i}' for i, x in enumerate(xs))
+        if R.random() < 0.2:
+            # kept as a table on the way, in whatever type it has
+            print(f"with b as (select id, {items} from t{where} order by id limit 30) select *, count(*) as c from b group by all order by id")
+            continue
+        print(f"select id, {items} from t{where}{order}{limit}")
     else:
         keys = [c([num, text, date, boo])(c([0, 1, 1, 2])) for _ in range(c([0, 1, 1, 1, 2]))]
         aggs = [agg(1) for _ in range(R.randint(1, 3))]

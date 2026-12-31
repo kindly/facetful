@@ -49,6 +49,8 @@ impl VV {
         match &self.data {
             Data::F64(v) => v[i],
             Data::I64(v) => v[i] as f64,
+            Data::Bool(v) => v[i] as f64,
+            Data::Const(Val::Bool(b)) => *b as u8 as f64,
             Data::Const(c) => c.as_f64().unwrap_or(0.0),
             _ => 0.0,
         }
@@ -58,6 +60,8 @@ impl VV {
         match &self.data {
             Data::I64(v) => v[i],
             Data::F64(v) => v[i] as i64,
+            Data::Bool(v) => v[i] as i64,
+            Data::Const(Val::Bool(b)) => *b as i64,
             Data::Const(Val::Int(x)) => *x,
             Data::Const(Val::Float(x)) => *x as i64,
             _ => 0,

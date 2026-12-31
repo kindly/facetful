@@ -647,14 +647,19 @@ impl<S: ReadAt> Table<S> {
         &self.cat
     }
 
-    /// Integer column of any storage width, widened to i64 (Date/Timestamp too).
+    /// Integer column of any storage width, widened to i64 (Date/Timestamp too;
+    /// a boolean as 0 or 1).
     /// `n` caps materialization (min'd with the group's rows): limit-only
     /// queries decode only the rows they can output.
     #[cfg_attr(feature = "small", optimize(size))]
     pub(crate) fn i64s(&mut self, group: usize, col: usize, n: usize) -> Result<Vec<i64>, FormatError> {
         let ty = self.cat.schema.columns[col].ty;
-        let w = ty.fixed_width().ok_or(FormatError::Corrupt("not a fixed-width column"))?;
         let rows = (self.cat.groups[group].row_count as usize).min(n);
+        if ty == ColumnType::Bool {
+            let bits = self.segment(group, col, 0)?;
+            return Ok((0..rows).map(|i| (bits[i / 8] >> (i % 8) & 1) as i64).collect());
+        }
+        let w = ty.fixed_width().ok_or(FormatError::Corrupt("not a fixed-width column"))?;
         let seg = self.segment(group, col, 0)?;
         Ok(match w {
             1 => seg[..rows].iter().map(|&b| b as i8 as i64).collect(),

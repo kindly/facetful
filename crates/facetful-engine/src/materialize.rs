@@ -102,10 +102,8 @@ fn from_outcol(c: &OutCol, ty: Ty, n: usize) -> InCol {
             InCol::Int { v: v.iter().map(|&x| x as i64).collect(), valid: valid_of(valid, n) }
         }
         (OutCol::F64 { v, valid }, _) => InCol::Float { v: v.clone(), valid: valid_of(valid, n) },
-        // the format stores booleans; the compiler's input has no bool lane,
-        // so they land as 0/1 ints
         (OutCol::Bool { v, valid }, _) => {
-            InCol::Int { v: v.iter().map(|&b| b as i64).collect(), valid: valid_of(valid, n) }
+            InCol::Bool { v: v.iter().map(|&b| b != 0).collect(), valid: valid_of(valid, n) }
         }
         (OutCol::Text { offsets, bytes, valid }, _) => {
             let v = (0..n)
@@ -150,6 +148,7 @@ fn from_rows(r: &QueryResult, col: usize, ty: Ty) -> InCol {
             v: (0..n).map(|i| match at(i) { Val::Text(s) => s.to_string(), _ => String::new() }).collect(),
             valid,
         },
+        Ty::Bool => InCol::Bool { v: ints(&as_i64).into_iter().map(|x| x != 0).collect(), valid },
         _ => InCol::Int { v: ints(&as_i64), valid },
     }
 }

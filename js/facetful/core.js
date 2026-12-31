@@ -492,7 +492,7 @@ export class Engine {
   /**
    * Compile typed columns into a .facetful image (the baseline compiler —
    * same Rust code path as the native CLI). Columns:
-   *   { name, kind: "num", data: Float64Array, isInt?, temporal?: "date"|"timestamp",
+   *   { name, kind: "num", data: Float64Array, isInt?, isBool?, temporal?: "date"|"timestamp",
    *     validity?: Uint8Array }   // temporal: data = days / ms since epoch
    *   { name, kind: "text", offsets: Uint32Array, bytes: Uint8Array, validity? }
    * validity is one byte per row, 0 = null. Returns an image handle; pass it
@@ -515,7 +515,7 @@ export class Engine {
       if (c.kind === "num") {
         const dataP = put(c.data);
         const numKind =
-          c.temporal === "date" ? 2 : c.temporal === "timestamp" ? 3 : c.isInt ? 1 : 0;
+          c.isBool ? 4 : c.temporal === "date" ? 2 : c.temporal === "timestamp" ? 3 : c.isInt ? 1 : 0;
         this.w.compile_add_num(b, nameP, nameB.byteLength, dataP, validP, numKind);
         this.w.dealloc(dataP, c.data.byteLength);
       } else {
