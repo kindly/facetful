@@ -12,6 +12,15 @@ fn beats(x: f64, than: f64, is_min: bool) -> bool {
     if is_min { x < than || (than.is_nan() && !x.is_nan()) } else { x > than || (x.is_nan() && !than.is_nan()) }
 }
 
+/// A minimum or maximum of whole numbers, kept as a double: past 2^53 it may
+/// be a rounded one, so there is no answer here.
+fn exact_int(x: f64) -> i64 {
+    if x.abs() >= 9_007_199_254_740_992.0 {
+        crate::udf::raise("the smallest or largest of whole numbers past 2^53".into());
+    }
+    x as i64
+}
+
 #[inline(always)]
 pub(super) fn add(to: &mut i64, x: i64, over: &mut bool) {
     let (r, o) = to.overflowing_add(x);
@@ -326,7 +335,7 @@ impl AggAcc {
             }),
             (AggAcc::DistinctNum(sets), Data::F64(x)) => for_kept!(|i, g| {
                 if arg.is_valid(i) {
-                    sets.insert(g, (x[i] + 0.0).to_bits());
+                    sets.insert(g, canon(x[i]).to_bits());
                 }
             }),
             // n == 0 doubles as "no value yet", so `last` needs no flag
@@ -439,7 +448,7 @@ impl AggAcc {
                         AggAcc::DistinctNum(sets) => {
                             let bits = match lane_val(arg, i) {
                                 Val::Int(x) => x as u64,
-                                Val::Float(x) => (x + 0.0).to_bits(),
+                                Val::Float(x) => canon(x).to_bits(),
                                 Val::Bool(b) => b as u64,
                                 _ => continue,
                             };
@@ -519,7 +528,7 @@ impl AggAcc {
             AggAcc::MinMaxNum { mut v, seen, int, .. } => {
                 let valid = bools(&seen, n);
                 if int {
-                    VV { data: Data::I64(Rc::new(v[..n].iter().map(|&x| x as i64).collect())), valid }
+                    VV { data: Data::I64(Rc::new(v[..n].iter().zip(&seen).map(|(&x, &s)| if s { exact_int(x) } else { 0 }).collect())), valid }
                 } else {
                     v.truncate(n);
                     VV { data: Data::F64(Rc::new(v)), valid }
@@ -553,7 +562,7 @@ impl AggAcc {
                 if !seen[gid] {
                     Val::Null
                 } else if *int {
-                    Val::Int(v[gid] as i64)
+                    Val::Int(exact_int(v[gid]))
                 } else {
                     Val::Float(v[gid])
                 }
@@ -572,7 +581,7 @@ impl AggAcc {
                 let mut keyed: Vec<(u8, u64, u32)> = src
                     .iter()
                     .map(|x| {
-                        let b = x.to_bits();
+                        let b = canon(*x).to_bits();
                         (0u8, if b >> 63 == 1 { !b } else { b | (1u64 << 63) }, 0)
                     })
                     .collect();

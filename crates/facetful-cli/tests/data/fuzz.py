@@ -10,7 +10,7 @@ c = R.choice
 
 def num(d):
     if d <= 0 or R.random() < 0.3:
-        return c(["n", "n", "id", "mw", "2", "3", "-1", "0", "2.5", "7"])
+        return c(["n", "n", "n", "id", "mw", "mw", "2", "3", "-1", "0", "2.5", "7", "2.5e0", "1::double", "(0/0)", "100::tinyint", "7::bigint", "id::int", "null::int", "null::double"])
     a, b = num(d - 1), num(d - 1)
     return c([
         f"({a} + {b})", f"({a} - {b})", f"({a} * {c(['2', '3', '-1', '0.5'])})", f"({a} / {b})", f"({a} // {b})",

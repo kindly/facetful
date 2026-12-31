@@ -213,8 +213,8 @@ pub(super) struct GroupCtx {
 }
 
 /// A `$checked` value that is missing is an error only on a row the query
-/// uses: not one its WHERE drops, and never while the WHERE itself runs
-/// (there it is unknown, so the row is dropped).
+/// uses: not one its WHERE drops, nor, in the WHERE itself, one another
+/// condition drops.
 pub(super) enum Raise {
     No,
     All,

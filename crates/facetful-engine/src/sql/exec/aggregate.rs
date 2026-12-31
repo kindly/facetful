@@ -219,7 +219,7 @@ impl Aggregate {
                 let valid = vv.valid.as_deref().map(|v| v.as_slice());
                 let mut gids = if count_only { Vec::new() } else { vec![u32::MAX; rows] };
                 let mut local_counts: Vec<i64> = if count_only { vec![0; *n_groups] } else { Vec::new() };
-                let f64_key = |x: f64| if x == 0.0 { 0u64 } else { x.to_bits() };
+                let f64_key = |x: f64| canon(x).to_bits();
                 let const_key = match (&vv.data, ty) {
                     (Data::Const(Val::Null), _) => None,
                     (Data::Const(Val::Bool(b)), _) => Some(*b as u64),

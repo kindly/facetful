@@ -1089,7 +1089,7 @@ fn ilike_folds_unicode_case() {
         ("ilike 'm_nchen'", &["MUNCHEN", "München"]),              // general matcher: _ is one character
         ("ilike '_COLE %'", &["École Énergie", "école énergie"]),
         ("ilike 'z_r%'", &["Zürich"]),
-        ("ilike '%kelvin%'", &[]),                                 // the Kelvin sign keeps its own case
+        ("ilike '%kelvin%'", &["\u{212A}elvin"]),                    // the Kelvin sign is a K, as to DuckDB
         ("ilike '%\u{212A}elvin%'", &["\u{212A}elvin"]),
         ("like '%SÃO%'", &[]),                                    // LIKE minds case
         ("like '%São%'", &["São Paulo"]),
@@ -1098,6 +1098,7 @@ fn ilike_folds_unicode_case() {
         ("not ilike '%A%'", &["École Énergie", "école énergie", "München", "MUNCHEN", "Zürich", "\u{212A}elvin", "ΑΘΉΝΑ", "Αθήνα"]),
         ("ilike '%θήν%'", &["ΑΘΉΝΑ", "Αθήνα"]),                   // no ASCII in the needle at all
         ("ilike 'αθήνα'", &["ΑΘΉΝΑ", "Αθήνα"]),
+        ("ilike 'k%'", &["\u{212A}elvin"]),
     ];
     for col in ["d", "p"] {
         for (cond, want) in cases {

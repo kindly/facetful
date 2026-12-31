@@ -44,6 +44,7 @@ use agg::*;
 use output::*;
 use filter::*;
 use grouping::*;
+pub(crate) use value::canon;
 pub use value::{compact_dict, OutCol, QueryResult, Val};
 pub use rowset::{slice_result, RowSet};
 
@@ -259,6 +260,12 @@ fn fold_query<'a>(
     for (i, g) in q.group_by.iter().enumerate() {
         if let Cow::Owned(expr) = fold_nonnull(g, cat) {
             out.to_mut().group_by[i] = expr;
+        }
+    }
+    // (as GROUP BY is, whose keys it names)
+    if let Some(h) = &q.having {
+        if let Cow::Owned(expr) = fold_nonnull(h, cat) {
+            out.to_mut().having = Some(expr);
         }
     }
     for (i, (e, _)) in q.order_by.iter().enumerate() {

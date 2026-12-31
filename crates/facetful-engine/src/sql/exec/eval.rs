@@ -9,7 +9,7 @@ pub(super) fn eval_vec(b: &Bound, ctx: &GroupCtx) -> VV {
     match b {
         Bound::Number(n, is_float) => VV::const_val(if *is_float {
             Val::Float(*n)
-        } else if n.fract() == 0.0 && n.abs() < 9e15 {
+        } else if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 {
             Val::Int(*n as i64)
         } else {
             Val::Float(*n)
@@ -25,13 +25,17 @@ pub(super) fn eval_vec(b: &Bound, ctx: &GroupCtx) -> VV {
                 UnOp::Neg => {
                     if let Data::Const(v) = &a.data {
                         return VV::const_val(match v {
-                            Val::Int(i) => Val::Int(-i),
+                            Val::Int(i) => whole(i.checked_neg()),
                             Val::Float(f) => Val::Float(-f),
                             _ => Val::Null,
                         });
                     }
                     if matches!(ty, Ty::Int | Ty::Date | Ty::Timestamp) {
-                        let out: Vec<i64> = (0..rows).map(|i| -a.i64_at(i)).collect();
+                        let out: Vec<i64> = (0..rows).map(|i| a.i64_at(i).wrapping_neg()).collect();
+                        // the one number with no negative
+                        if out.iter().enumerate().any(|(i, &x)| x == i64::MIN && a.is_valid(i)) {
+                            overflow();
+                        }
                         VV { data: Data::I64(Rc::new(out)), valid: a.valid.clone() }
                     } else {
                         let out: Vec<f64> = (0..rows).map(|i| -a.f64_at(i)).collect();
@@ -137,7 +141,12 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
                                 }
                                 if over { overflow(); }
                             }
-                            Div => for i in 0..rows { out[i] = xs[i].wrapping_div(c); },
+                            Div => {
+                                for i in 0..rows { out[i] = xs[i].wrapping_div(c); }
+                                if c == -1 && out.iter().enumerate().any(|(i, &x)| x == i64::MIN && bit(&valid, i)) {
+                                    overflow();
+                                }
+                            }
                             Mod => for i in 0..rows { out[i] = xs[i].wrapping_rem(c); },
                             _ => unreachable!(),
                         }
@@ -173,7 +182,11 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
                             v[i / 8] &= !(1 << (i % 8));
                             0
                         } else if op == Div {
-                            a.i64_at(i).wrapping_div(y)
+                            let (r, o) = a.i64_at(i).overflowing_div(y);
+                            if o && v[i / 8] >> (i % 8) & 1 != 0 {
+                                overflow();
+                            }
+                            r
                         } else {
                             a.i64_at(i).wrapping_rem(y)
                         }
@@ -225,6 +238,11 @@ pub(super) fn eval_binary_vec(op: BinOp, a: VV, b: VV, ty: Ty, rows: usize) -> V
             }
         }
     }
+}
+
+/// A whole number, unless working it out overflowed.
+pub(super) fn whole(x: Option<i64>) -> Val {
+    x.map_or_else(|| { overflow(); Val::Null }, Val::Int)
 }
 
 #[cold]
@@ -296,15 +314,19 @@ pub(super) fn cmp_vec(op: BinOp, a: VV, b: VV, rows: usize) -> VV {
             _ => unreachable!("cmp op"),
         }
     }
-    fn cmp_f64(op: BinOp, xs: &[f64], lit: f64) -> Vec<u8> {
-        let lit = lit + 0.0; // -0.0 is 0.0
+    // NaN is above every number: so `>` is "not `<=`"
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    fn cmp_f64<T: Copy>(op: BinOp, xs: &[T], lit: f64, f: impl Fn(T) -> f64) -> Vec<u8> {
+        if lit.is_nan() {
+            return fill(xs, |x| cmp_ord(op, canon(f(x)).total_cmp(&f64::NAN)));
+        }
         match op {
-            BinOp::Eq => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_eq()),
-            BinOp::Ne => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_ne()),
-            BinOp::Lt => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_lt()),
-            BinOp::Le => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_le()),
-            BinOp::Gt => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_gt()),
-            BinOp::Ge => fill(xs, |x| (x + 0.0).total_cmp(&lit).is_ge()),
+            BinOp::Eq => fill(xs, |x| f(x) == lit),
+            BinOp::Ne => fill(xs, |x| f(x) != lit),
+            BinOp::Lt => fill(xs, |x| f(x) < lit),
+            BinOp::Le => fill(xs, |x| f(x) <= lit),
+            BinOp::Gt => fill(xs, |x| !(f(x) <= lit)),
+            BinOp::Ge => fill(xs, |x| !(f(x) < lit)),
             _ => unreachable!("cmp op"),
         }
     }
@@ -327,20 +349,9 @@ pub(super) fn cmp_vec(op: BinOp, a: VV, b: VV, rows: usize) -> VV {
             (Data::I64(xs), Val::Float(lit)) if lit.fract() == 0.0 && lit.abs() < 9e15 => {
                 Some(cmp_i64(op, xs, *lit as i64))
             }
-            (Data::I64(xs), Val::Float(lit)) => {
-                let lit = *lit;
-                Some(match op {
-                    BinOp::Eq => fill(xs, |x| (x as f64).total_cmp(&lit).is_eq()),
-                    BinOp::Ne => fill(xs, |x| (x as f64).total_cmp(&lit).is_ne()),
-                    BinOp::Lt => fill(xs, |x| (x as f64).total_cmp(&lit).is_lt()),
-                    BinOp::Le => fill(xs, |x| (x as f64).total_cmp(&lit).is_le()),
-                    BinOp::Gt => fill(xs, |x| (x as f64).total_cmp(&lit).is_gt()),
-                    BinOp::Ge => fill(xs, |x| (x as f64).total_cmp(&lit).is_ge()),
-                    _ => unreachable!("cmp op"),
-                })
-            }
-            (Data::F64(xs), Val::Int(lit)) => Some(cmp_f64(op, xs, *lit as f64)),
-            (Data::F64(xs), Val::Float(lit)) => Some(cmp_f64(op, xs, *lit)),
+            (Data::I64(xs), Val::Float(lit)) => Some(cmp_f64(op, xs, *lit, |x| x as f64)),
+            (Data::F64(xs), Val::Int(lit)) => Some(cmp_f64(op, xs, *lit as f64, |x| x)),
+            (Data::F64(xs), Val::Float(lit)) => Some(cmp_f64(op, xs, *lit, |x| x)),
             _ => None,
         };
         if let Some(out) = out {
@@ -355,8 +366,13 @@ pub(super) fn cmp_vec(op: BinOp, a: VV, b: VV, rows: usize) -> VV {
     };
     if numeric(&a.data) && numeric(&b.data) {
         let valid = valid_and(rows, &a, &b);
-        let out: Vec<u8> =
-            (0..rows).map(|i| cmp_ord(op, (a.f64_at(i) + 0.0).total_cmp(&(b.f64_at(i) + 0.0))) as u8).collect();
+        // whole numbers as such: doubles run together past 2^53
+        let ints = |d: &Data| matches!(d, Data::I64(_) | Data::Const(Val::Int(_)));
+        let out: Vec<u8> = if ints(&a.data) && ints(&b.data) {
+            (0..rows).map(|i| cmp_ord(op, a.i64_at(i).cmp(&b.i64_at(i))) as u8).collect()
+        } else {
+            (0..rows).map(|i| cmp_ord(op, canon(a.f64_at(i)).total_cmp(&canon(b.f64_at(i)))) as u8).collect()
+        };
         return VV { data: Data::Bool(Rc::new(out)), valid };
     }
     // generic (text/text, codes/codes, …)
@@ -368,7 +384,7 @@ pub(super) fn cmp_vec(op: BinOp, a: VV, b: VV, rows: usize) -> VV {
         }
         let r = match (a.text_at(i), b.text_at(i)) {
             (Some(x), Some(y)) => cmp_ord(op, x.cmp(&y)),
-            _ => cmp_ord(op, (a.f64_at(i) + 0.0).total_cmp(&(b.f64_at(i) + 0.0))),
+            _ => cmp_ord(op, canon(a.f64_at(i)).total_cmp(&canon(b.f64_at(i)))),
         };
         out[i] = r as u8;
     }
@@ -377,20 +393,38 @@ pub(super) fn cmp_vec(op: BinOp, a: VV, b: VV, rows: usize) -> VV {
 
 /// LIKE's case folding, one character to one character: ASCII folds as
 /// ASCII, anything else through its Unicode lowercase — unless that
-/// lowercase contains ASCII (the Kelvin sign, long s, dotted capital I),
-/// which keeps the character as it is. So a non-ASCII character never folds
-/// onto an ASCII one, and the byte kernels (which fold ASCII only) agree
-/// with every other path. `%` and `_` fold to themselves.
+/// lowercase contains ASCII (long s), which keeps the character as it is.
+/// Only two characters fold onto ASCII, as DuckDB has them: dotted capital I
+/// (`İzmir`) and the Kelvin sign. The byte kernels fold ASCII only, so a
+/// needle with an `i` or a `k` needs `folds_oddly` asked of what they missed.
+/// `%` and `_` fold to themselves.
 #[inline]
 pub(super) fn like_fold(c: char) -> char {
-    if c.is_ascii() {
-        return c.to_ascii_lowercase();
+    match c {
+        'İ' => return 'i',
+        '\u{212A}' => return 'k',
+        c if c.is_ascii() => return c.to_ascii_lowercase(),
+        _ => {}
     }
     let mut l = c.to_lowercase();
     match (l.next(), l.next()) {
         (Some(x), None) if !x.is_ascii() => x,
         _ => c,
     }
+}
+
+/// Whether a match of ASCII `needle` in `text` may have been missed by a byte
+/// kernel: the needle has an `i` or a `k`, the text what folds onto one.
+pub(super) fn folds_oddly(needle: &[u8], text: &[u8]) -> bool {
+    // (E2 84 also starts `™` and others, which costs a second look)
+    needle.iter().any(|c| matches!(c, b'i' | b'k'))
+        && text.windows(2).fold(false, |hit, w| hit | (w == [0xC4, 0xB0]) | (w == [0xE2, 0x84]))
+}
+
+/// ILIKE '%needle%' of bytes that are text, for an ASCII needle.
+pub(super) fn contains_folded(b: &[u8], needle: &str) -> bool {
+    crate::text::contains_ci(b, needle.as_bytes())
+        || (folds_oddly(needle.as_bytes(), b) && core::str::from_utf8(b).is_ok_and(|s| like_fold_str(s).contains(needle)))
 }
 
 pub(super) fn like_fold_str(s: &str) -> String {
@@ -599,18 +633,15 @@ pub(super) fn substr_bounds(s: &str, start: i64, len: Option<i64>) -> (usize, us
 
 /// One string against a classified pattern (needles are folded). ASCII
 /// needles run the byte kernels; a needle with non-ASCII letters folds the
-/// string first — and can never match a pure-ASCII string, since no
-/// non-ASCII character folds onto ASCII.
+/// string first — and can never match a pure-ASCII string, since a needle is
+/// folded already.
 pub(super) fn like_shape_match(shape: &LikeShape, s: &str, full_pattern: &str) -> bool {
     let b = s.as_bytes();
     let needle = match shape {
         LikeShape::Contains(n) | LikeShape::Prefix(n) | LikeShape::Suffix(n) | LikeShape::Exact(n) => n,
         LikeShape::General => return like_match(full_pattern, s),
     };
-    if !needle.is_ascii() {
-        if s.is_ascii() {
-            return false;
-        }
+    let folded = || {
         let f = like_fold_str(s);
         return match shape {
             LikeShape::Contains(n) => f.contains(n.as_str()),
@@ -618,14 +649,18 @@ pub(super) fn like_shape_match(shape: &LikeShape, s: &str, full_pattern: &str) -
             LikeShape::Suffix(n) => f.ends_with(n.as_str()),
             _ => f == *needle,
         };
+    };
+    if !needle.is_ascii() {
+        return !s.is_ascii() && folded();
     }
-    match shape {
+    let hit = match shape {
         LikeShape::Contains(n) => crate::text::contains_ci(b, n.as_bytes()),
         LikeShape::Prefix(n) => crate::text::prefix_ci(b, n.as_bytes()),
         LikeShape::Suffix(n) => crate::text::suffix_ci(b, n.as_bytes()),
         LikeShape::Exact(n) => crate::text::eq_ci(b, n.as_bytes()),
         LikeShape::General => like_match(full_pattern, s),
-    }
+    };
+    hit || (folds_oddly(needle.as_bytes(), b) && folded())
 }
 
 pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) -> VV {
@@ -673,13 +708,10 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             let lo = eval_vec(&args[1], ctx);
             let hi = eval_vec(&args[2], ctx);
             if let (Data::F64(xs), Data::Const(lo_c), Data::Const(hi_c)) = (&x.data, &lo.data, &hi.data) {
-                if let (Some(lo_f), Some(hi_f)) = (lo_c.as_f64(), hi_c.as_f64()) {
-                    let (lo_f, hi_f) = (lo_f + 0.0, hi_f + 0.0); // -0.0 is 0.0
+                if let (Some(lo_f), Some(hi_f)) = (lo_c.as_f64().filter(|x| !x.is_nan()), hi_c.as_f64().filter(|x| !x.is_nan())) {
                     let mut out = vec![0u8; rows];
                     for i in 0..rows {
-                        let v = xs[i] + 0.0;
-                        out[i] = (v.total_cmp(&lo_f) != core::cmp::Ordering::Less
-                            && v.total_cmp(&hi_f) != core::cmp::Ordering::Greater) as u8;
+                        out[i] = (xs[i] >= lo_f && xs[i] <= hi_f) as u8;
                     }
                     return VV { data: Data::Bool(Rc::new(out)), valid: x.valid.clone() };
                 }
@@ -736,7 +768,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 if let Some(lits) = lits {
                     let mut out = vec![0u8; rows];
                     for i in 0..rows {
-                        out[i] = lits.iter().any(|l| (xs[i] + 0.0).total_cmp(&(l + 0.0)).is_eq()) as u8;
+                        out[i] = lits.contains(&xs[i]) as u8; // (a literal is never NaN)
                     }
                     return VV { data: Data::Bool(Rc::new(out)), valid: needle.valid.clone() };
                 }
@@ -806,7 +838,8 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
             if (v.valid.is_none() && !matches!(v.data, Data::Const(_)) && range.is_none()) || rows == 0 {
                 return v;
             }
-            let src = eval_vec(&args[1], ctx);
+            // (its own source: only the range is asked about)
+            let src = if matches!(args[1], Bound::Null) { v.clone() } else { eval_vec(&args[1], ctx) };
             let ok = |i: usize| v.is_valid(i) && range.is_none_or(|(lo, hi)| (lo..=hi).contains(&v.i64_at(i)));
             let bad = |i: usize| src.is_valid(i) && !ok(i);
             let used = |i: usize| match &ctx.raise {
@@ -823,7 +856,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 };
                 crate::udf::raise(format!("{what} {shown}"));
             }
-            if range.is_none() {
+            if range.is_none() || matches!(v.data, Data::Const(_)) {
                 return v;
             }
             lanes_to_vv(rows, ty, &mut |i| if ok(i) { lane_val(&v, i) } else { Val::Null })
@@ -836,8 +869,8 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 if let Some((GroupCol::Text { offsets, bytes, .. }, validity)) =
                     ctx.cols.get(index)
                 {
-                    if let LikeShape::Contains(n) = classify_like(p).ascii() {
-                        let n = n.as_bytes();
+                    if let LikeShape::Contains(needle) = classify_like(p).ascii() {
+                        let n = needle.as_bytes();
                         let blob = &bytes[..offsets[rows] as usize];
                         let mut out = vec![0u8; rows];
                         let mut row = 0usize;
@@ -854,11 +887,16 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                                 pos = hit + 1; // straddles a boundary: not a match
                             }
                         }
+                        if folds_oddly(n, blob) {
+                            for (r, o) in out.iter_mut().enumerate().filter(|(_, o)| **o == 0) {
+                                *o = contains_folded(&blob[offsets[r] as usize..offsets[r + 1] as usize], &needle) as u8;
+                            }
+                        }
                         return VV { data: Data::Bool(Rc::new(out)), valid: validity.clone() };
                     }
                     // a literal needle with non-ASCII letters: every ASCII
                     // character of the folded needle must appear ASCII-folded
-                    // in a match (nothing non-ASCII folds onto ASCII), so its
+                    // in a match (`İ` and the Kelvin sign apart), so its
                     // longest ASCII run prefilters the blob scan and only the
                     // strings holding it are folded and checked
                     let shape = classify_like(p);
@@ -870,7 +908,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                                 core::str::from_utf8(&blob[offsets[r] as usize..offsets[r + 1] as usize]).unwrap_or("")
                             };
                             let mut out = vec![0u8; rows];
-                            if run.is_empty() {
+                            if run.is_empty() || folds_oddly(run.as_bytes(), blob) {
                                 for (r, o) in out.iter_mut().enumerate() {
                                     *o = like_shape_match(&shape, s_at(r), p) as u8;
                                 }
@@ -967,6 +1005,20 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                         }
                         return VV::all_valid(Data::I64(Rc::new(out)));
                     }
+                    // (whole numbers stay so: doubles run together past 2^53)
+                    if ty == Ty::Int && numeric_or_null(then_v) && numeric_or_null(else_v) {
+                        let mut out = vec![0i64; rows];
+                        let mut valid = vec![0u8; rows.div_ceil(8)];
+                        for i in 0..rows {
+                            let c_true = cb[i] != 0 && cv.map_or(true, |v| v[i / 8] >> (i % 8) & 1 != 0);
+                            let src = if c_true { then_v } else { else_v };
+                            if src.is_valid(i) {
+                                out[i] = src.i64_at(i);
+                                valid[i / 8] |= 1 << (i % 8);
+                            }
+                        }
+                        return VV { data: Data::I64(Rc::new(out)), valid: Some(Rc::new(valid)) };
+                    }
                     if numeric_or_null(then_v) && numeric_or_null(else_v) {
                         let mut out = vec![0f64; rows];
                         let mut valid = vec![0u8; (rows + 7) / 8];
@@ -1017,7 +1069,10 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                 (Data::I64(xs), "abs") => {
                     let mut out = vec![0i64; rows];
                     for i in 0..rows {
-                        out[i] = xs[i].abs();
+                        out[i] = xs[i].wrapping_abs();
+                    }
+                    if out.iter().enumerate().any(|(i, &x)| x == i64::MIN && a.is_valid(i)) {
+                        overflow();
                     }
                     VV { data: Data::I64(Rc::new(out)), valid: a.valid }
                 }
@@ -1113,7 +1168,7 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                                         outi[i] = x;
                                         valid[i / 8] |= 1 << (i % 8);
                                     }
-                                } else if let Ok(x) = piece.parse::<f64>() {
+                                } else if let Some(x) = text_float(piece) {
                                     outf[i] = x;
                                     valid[i / 8] |= 1 << (i % 8);
                                 }
@@ -1159,6 +1214,18 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                     }
                 }
                 // dictionary column: parse each distinct value once
+                Data::Codes { codes, dict } if want_int => {
+                    let table: Vec<Option<i64>> = dict.iter().map(|s| text_int(s.trim())).collect();
+                    let mut valid = vec![0u8; rows.div_ceil(8)];
+                    let mut out = vec![0i64; rows];
+                    for i in 0..rows {
+                        if let (true, Some(x)) = (a.is_valid(i), table.get(codes[i] as usize).copied().flatten()) {
+                            out[i] = x;
+                            valid[i / 8] |= 1 << (i % 8);
+                        }
+                    }
+                    VV { data: Data::I64(Rc::new(out)), valid: Some(Rc::new(valid)) }
+                }
                 Data::Codes { codes, dict } => {
                     let table: Vec<Option<f64>> =
                         dict.iter().map(|s| text_float(s)).collect();
@@ -1169,20 +1236,11 @@ pub(super) fn eval_call_vec(name: &str, args: &[Bound], ty: Ty, ctx: &GroupCtx) 
                             continue;
                         }
                         if let Some(x) = table[codes[i] as usize] {
-                            let x = if want_int { x.round() } else { x };
-                            if want_int && !fits_i64(x) {
-                                continue;
-                            }
                             outf[i] = x;
                             valid[i / 8] |= 1 << (i % 8);
                         }
                     }
-                    if want_int {
-                        let out: Vec<i64> = outf.iter().map(|&x| x as i64).collect();
-                        VV { data: Data::I64(Rc::new(out)), valid: Some(Rc::new(valid)) }
-                    } else {
-                        VV { data: Data::F64(Rc::new(outf)), valid: Some(Rc::new(valid)) }
-                    }
+                    VV { data: Data::F64(Rc::new(outf)), valid: Some(Rc::new(valid)) }
                 }
                 Data::F64(v) if want_int => {
                     // half to even, as DuckDB's cast of a double
@@ -1264,7 +1322,8 @@ pub(super) fn fits_i64(x: f64) -> bool {
 /// Text as a whole number: `'2.5'` is 3, `'1e3'` 1000.
 pub(super) fn text_int(s: &str) -> Option<i64> {
     let n = s.parse::<i64>().ok().or_else(|| s.parse::<f64>().ok().map(f64::round).filter(|x| fits_i64(*x)).map(|x| x as i64));
-    if n.is_none() && crate::sql::binder::odd_number(s) {
+    // (`9007199254740993.0`, read as a double, has been rounded)
+    if n.is_none_or(|n| n.unsigned_abs() >= 1 << 53 && s.parse::<i64>().is_err()) && (n.is_some() || crate::sql::binder::odd_number(s)) {
         odd_text(s);
     }
     n
@@ -1660,6 +1719,10 @@ pub(super) fn lanes_to_vv(rows: usize, ty: Ty, f: &mut dyn FnMut(usize) -> Val) 
 fn in_set_vec(arg: &Bound, set: &crate::sql::keyset::KeySet, exists: bool, ctx: &GroupCtx) -> VV {
     let rows = ctx.rows;
     let mut out = vec![0u8; rows];
+    // nothing is in an empty set, not even NULL
+    if set.is_empty() && !set.has_null() {
+        return VV::all_valid(Data::Bool(Rc::new(out)));
+    }
     let valid_of = |i: usize, v: &Option<Rc<Vec<u8>>>| v.as_ref().map_or(true, |b| b[i / 8] >> (i % 8) & 1 != 0);
     // a plain text column: straight off the blob, no strings built
     let raw = match arg {

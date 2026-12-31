@@ -299,10 +299,11 @@ pub(super) fn scalar_fn(name: &str, args: &[Val]) -> Val {
             _ => Val::Null,
         },
         "abs" => match &args[0] {
-            Val::Int(i) => Val::Int(i.abs()),
+            Val::Int(i) => super::eval::whole(i.checked_abs()),
             Val::Float(f) => Val::Float(f.abs()),
             _ => Val::Null,
         },
+        "round" if args.get(1).is_some_and(Val::is_null) => Val::Null,
         "floor" | "ceil" | "round" => match args[0].as_f64() {
             Some(f) => {
                 let r = match name {

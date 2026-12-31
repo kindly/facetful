@@ -152,9 +152,9 @@ fn chained_joins_and_joins_to_ctes() {
         q(&mut f, &mut cat, "select count(*) as n from t inner join (select id from dims where id >= 20) big on t.id = big.id"),
         vec![vec!["Int(5)"]]
     );
-    // select * carries every right column (renamed where it clashes)
+    // select * is every column but the second key, under its own name
     let r = run_query_with(&mut f, "select * from t left join dims d using (cat) limit 1", &mut cat).unwrap();
-    assert_eq!(r.columns, ["cat", "id", "v", "d_id", "label", "d_v"]);
+    assert_eq!(r.columns, ["cat", "id", "v", "id", "label", "v"]);
 }
 
 #[test]

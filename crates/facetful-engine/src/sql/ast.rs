@@ -77,6 +77,11 @@ impl Expr {
     }
 
     #[cfg_attr(feature = "small", optimize(size))]
+    pub fn double(n: f64, span: Span) -> Expr {
+        Expr::call("cast", vec![Expr::Number(n, true, span), Expr::Str("double".into(), span)], span)
+    }
+
+    #[cfg_attr(feature = "small", optimize(size))]
     pub fn call(name: &str, args: Vec<Expr>, span: Span) -> Expr {
         Expr::Call { name: name.into(), args, span }
     }

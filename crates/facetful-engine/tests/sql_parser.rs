@@ -179,6 +179,11 @@ fn error_position_points_at_offender() {
 fn exponent_number_literals() {
     let f = |src: &str| match parse_expr(src).unwrap() {
         Expr::Number(n, is_float, _) => (n, is_float),
+        // a DOUBLE, where `2.5` is a DECIMAL
+        Expr::Call { name, args, .. } if name == "cast" => match args[0] {
+            Expr::Number(n, is_float, _) => (n, is_float),
+            _ => panic!("a cast of something else"),
+        },
         e => panic!("not a number: {}", shape(&e)),
     };
     assert_eq!(f("1e6"), (1_000_000.0, true));

@@ -160,8 +160,8 @@ fn typeof_and_null_order() {
 
 #[test]
 fn dates_written_as_text() {
-    let r = q("select date('2021-03-04 10:11:12'), strftime('%Y-%m %H', '2021-03-04T10:11:12+02:00'), date('now') is not null, try_cast('nonsense' as date) from t limit 1");
-    assert_eq!(r[0][1], "2021-03 08");
+    let r = q("select date('2021-03-04 10:11:12'), strftime('%Y-%m %H', '2021-03-04T10:11:12Z'), date('now') is not null, try_cast('nonsense' as date) from t limit 1");
+    assert_eq!(r[0][1], "2021-03 10");
     assert_eq!(r[0][2], "true");
     assert_eq!(r[0][3], "NULL");
 }

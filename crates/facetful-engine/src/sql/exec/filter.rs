@@ -67,9 +67,11 @@ pub(super) fn group_prunable<S: ReadAt>(table: &Table<S>, g: usize, constraints:
     use crate::format::Stats;
     for (col, lo, hi) in constraints {
         let stats = &table.catalog().groups[g].cols[*col].stats;
+        // a NaN is above every number and not in the statistics: a group may
+        // hold one, which only an upper bound keeps out
         let (smin, smax) = match stats {
             Stats::Int { min, max } => (*min as f64, *max as f64),
-            Stats::Float { min, max } => (*min, *max),
+            Stats::Float { min, max } => (*min, if hi.is_some_and(|h| !h.is_nan()) { *max } else { f64::NAN }),
             Stats::None => continue,
         };
         if lo.map_or(false, |l| smax < l) || hi.map_or(false, |h| smin > h) {
@@ -521,6 +523,16 @@ enum MaskTarget<'a> {
     Words(&'a mut [u64]),
 }
 
+impl MaskTarget<'_> {
+    /// One byte per row, 1 where it is still kept.
+    fn bytes(&self, rows: usize) -> Vec<u8> {
+        match self {
+            MaskTarget::Bytes(b) => b.to_vec(),
+            MaskTarget::Words(w) => (0..rows).map(|i| (w[i / 64] >> (i % 64) & 1) as u8).collect(),
+        }
+    }
+}
+
 #[cfg_attr(feature = "facet-base", inline(never))]
 fn evaluate_pending<S: ReadAt>(
     table: &mut Table<S>,
@@ -533,9 +545,9 @@ fn evaluate_pending<S: ReadAt>(
     mut keep: MaskTarget,
 ) -> Result<(), FormatError> {
     let n_groups = table.group_count();
-    let mut store = |table: &mut Table<S>, c: &Conjunct, m: &[u8]| {
+    let store = |table: &mut Table<S>, c: &Conjunct, m: &[u8], reuse: bool, keep: &mut MaskTarget| {
         let bits = pack_bits(m);
-        match &mut keep {
+        match keep {
             MaskTarget::Words(words) => and_words(words, &bits),
             MaskTarget::Bytes(bytes) => {
                 for (k, &b) in bytes.iter_mut().zip(m) {
@@ -543,7 +555,9 @@ fn evaluate_pending<S: ReadAt>(
                 }
             }
         }
-        table.masks().put(&c.key, g, n_groups, Rc::new(bits), c.like.clone());
+        if reuse {
+            table.masks().put(&c.key, g, n_groups, Rc::new(bits), c.like.clone());
+        }
     };
     // contains-LIKE extending a cached needle: verify only the rows the
     // superset admits, straight off the image — no blob scan, no column copy
@@ -552,12 +566,11 @@ fn evaluate_pending<S: ReadAt>(
         #[cfg(feature = "search")]
         if let Some(spec) = &c.search {
             let m = super::search::group_mask(table, g, rows, spec, dicts)?;
-            store(table, c, &m);
+            store(table, c, &m, true, &mut keep);
             continue;
         }
         let narrowed = c.like.as_ref().and_then(|lk| {
             let sup = table.masks().like_superset(lk.col, &lk.needle, g)?;
-            let needle = lk.needle.as_bytes();
             table
                 .with_text_segments(g, lk.col, |offs, blob, valid| {
                     let off = |i: usize| {
@@ -571,7 +584,7 @@ fn evaluate_pending<S: ReadAt>(
                             continue;
                         }
                         let s = &blob[off(i)..off(i + 1)];
-                        *mi = crate::text::contains_ci(s, needle) as u8;
+                        *mi = contains_folded(s, &lk.needle) as u8;
                     }
                     m
                 })
@@ -579,7 +592,7 @@ fn evaluate_pending<S: ReadAt>(
                 .flatten()
         });
         if let Some(m) = narrowed {
-            store(table, c, &m);
+            store(table, c, &m, true, &mut keep);
             continue;
         }
         // integer comparison straight off the raw narrow segment — widening
@@ -653,7 +666,7 @@ fn evaluate_pending<S: ReadAt>(
                 .flatten()
         });
         match int_fast {
-            Some(m) => store(table, c, &m),
+            Some(m) => store(table, c, &m, true, &mut keep),
             None => full.push(c),
         }
     }
@@ -662,8 +675,18 @@ fn evaluate_pending<S: ReadAt>(
         crate::sort_small(&mut full_cols);
         full_cols.dedup();
         load_columns(table, g, dicts, cols, &full_cols, usize::MAX)?;
-        for c in full {
-            let fctx = GroupCtx { cols: core::mem::take(cols), rows, search: search.in_group(g, None), raise: Raise::No };
+        // a condition that may fail (a cast, ln()) comes last, and fails only
+        // on a row the others keep: `x > 0 and ln(x) > 1`
+        let (sure, may_fail): (Vec<_>, Vec<_>) = full.into_iter().partition(|c| !can_fail(&c.expr));
+        for (c, fails) in sure.into_iter().map(|c| (c, false)).chain(may_fail.into_iter().map(|c| (c, true))) {
+            let mut raise = Raise::No;
+            let mut whole = true;
+            if fails {
+                let kept: Vec<u8> = keep.bytes(rows);
+                whole = kept.iter().all(|&k| k != 0);
+                raise = Raise::Kept(Rc::new(kept));
+            }
+            let fctx = GroupCtx { cols: core::mem::take(cols), rows, search: search.in_group(g, None), raise };
             let v = eval_vec(&c.expr, &fctx);
             *cols = fctx.cols;
             let m: Vec<u8> = match v.data {
@@ -679,8 +702,19 @@ fn evaluate_pending<S: ReadAt>(
                 }
                 _ => (0..rows).map(|i| (v.bool3_at(i) == Some(true)) as u8).collect(),
             };
-            store(table, c, &m);
+            // (one that looked at some of the rows only is no mask to reuse)
+            store(table, c, &m, whole, &mut keep);
         }
     }
     Ok(())
+}
+
+/// Whether evaluating this may raise an error: `$checked` is what does.
+fn can_fail(b: &Bound) -> bool {
+    match b {
+        Bound::Call { func, args, .. } => func.name == "$checked" || args.iter().any(can_fail),
+        Bound::Unary { expr, .. } => can_fail(expr),
+        Bound::Binary { lhs, rhs, .. } => can_fail(lhs) || can_fail(rhs),
+        _ => false,
+    }
 }

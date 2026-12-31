@@ -357,7 +357,7 @@ pub(super) fn dict_ranks(dict: &[VStr]) -> Vec<u32> {
 
 #[inline]
 pub(super) fn encode_f64_bits(x: f64) -> u64 {
-    let b = (x + 0.0).to_bits(); // -0.0 sorts, and groups, as 0.0
+    let b = canon(x).to_bits();
     if b >> 63 == 1 { !b } else { b | (1u64 << 63) }
 }
 

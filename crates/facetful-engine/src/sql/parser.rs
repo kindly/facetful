@@ -654,6 +654,7 @@ impl Parser {
         let t = self.next();
         match t.tok {
             Tok::Number(n, f) => Ok(Expr::Number(n, f, t.span)),
+            Tok::Double(n) => Ok(Expr::double(n, t.span)),
             Tok::Str(s) => Ok(Expr::Str(s, t.span)),
             Tok::Null => Ok(Expr::Null(t.span)),
             Tok::True => Ok(Expr::Bool(true, t.span)),
@@ -887,7 +888,7 @@ impl Parser {
 #[cfg_attr(feature = "small", optimize(size))]
 fn describe(t: &Tok) -> String {
     match t {
-        Tok::Number(n, _) => format!("the number {n}"),
+        Tok::Number(n, _) | Tok::Double(n) => format!("the number {n}"),
         Tok::Str(s) => format!("the string '{s}'"),
         Tok::Ident(s) => format!("'{s}'"),
         Tok::QuotedIdent(s) => format!("\"{s}\""),

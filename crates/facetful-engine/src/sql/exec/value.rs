@@ -4,6 +4,13 @@ use super::*;
 
 // ---------------- values (output + group keys only) ----------------
 
+/// A double as it compares, sorts and groups: -0.0 is 0.0, and every NaN is
+/// the one NaN, which is above every number.
+#[inline(always)]
+pub(crate) fn canon(x: f64) -> f64 {
+    if x.is_nan() { f64::NAN } else { x + 0.0 }
+}
+
 #[derive(Debug, Clone)]
 pub enum Val {
     Null,
@@ -38,7 +45,7 @@ impl Val {
             (Int(a), Int(b)) => a.cmp(b),
             (Text(a), Text(b)) => a.cmp(b),
             (a, b) => match (a.as_f64(), b.as_f64()) {
-                (Some(x), Some(y)) => (x + 0.0).total_cmp(&(y + 0.0)), // -0.0 is 0.0
+                (Some(x), Some(y)) => canon(x).total_cmp(&canon(y)),
                 _ => Equal,
             },
         }
@@ -72,7 +79,7 @@ impl core::hash::Hash for Val {
             }
             Val::Float(f) => {
                 2u8.hash(h);
-                (f + 0.0).to_bits().hash(h);
+                canon(*f).to_bits().hash(h);
             }
             Val::Text(s) => (3u8, s).hash(h),
         }

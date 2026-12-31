@@ -432,6 +432,7 @@ impl<'a> Binder<'a> {
 
         let mut select = Vec::new();
         let mut select_spans = Vec::new(); // parallel to `select` (star expands 1 -> N)
+        let mut starred = Vec::new(); // what `*` stands for
         for (i, item) in q.select.iter().enumerate() {
             // `*` expands to every table column, in schema order
             if let Expr::Star(sp) = &item.expr {
@@ -446,6 +447,7 @@ impl<'a> Binder<'a> {
                     }
                     let e = Expr::Column(c.name.clone(), *sp);
                     let b = self.bind(&e, true)?;
+                    starred.push(b.clone());
                     select.push(BoundSelect { expr: b, name: c.name.clone(), aggregated: false });
                     select_spans.push(*sp);
                 }
@@ -466,19 +468,17 @@ impl<'a> Binder<'a> {
         // expression. Bound after the select list so aliases are known.
         let mut group_by = Vec::new();
         for e in &q.group_by {
-            // `select distinct *`: every column
-            if let Expr::Star(sp) = e {
-                for c in &self.schema.columns {
-                    group_by.push(self.bind(&Expr::Column(c.name.clone(), *sp), false)?);
-                }
+            // `select distinct *`: every column it selects
+            if let Expr::Star(_) = e {
+                group_by.append(&mut starred);
                 continue;
             }
             let b = match e {
                 Expr::Column(name, span)
-                    if !self.schema.columns.iter().any(|c| &c.name == name)
-                        && select.iter().any(|s| &s.name == name) =>
+                    if !self.schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+                        && select.iter().any(|s| s.name.eq_ignore_ascii_case(name)) =>
                 {
-                    let item = select.iter().find(|s| &s.name == name).unwrap();
+                    let item = select.iter().find(|s| s.name.eq_ignore_ascii_case(name)).unwrap();
                     if item.aggregated {
                         return Err(Diagnostic::new(
                             format!("cannot GROUP BY '{name}': it is an aggregate"),
@@ -516,7 +516,9 @@ impl<'a> Binder<'a> {
                     let i = self.schema.columns.iter().position(|c| c.name.eq_ignore_ascii_case(n));
                     group_by.iter().any(|g| matches!(g, Bound::Column { index, .. } if Some(*index) == i))
                 };
-                let b = self.bind(&having_aliases(h, &q.select, &grouped), true)?;
+                // (an alias may read the aliases before it)
+                let item = |i: usize| self.where_aliases(&q.select[i].expr, &q.select[..i]);
+                let b = self.bind(&having_aliases(h, &q.select, &grouped, &item), true)?;
                 if !matches!(b.ty(), Ty::Bool | Ty::Null) {
                     return Err(Diagnostic::new(format!("HAVING needs a boolean condition, this is {}", b.ty().name()), h.span()));
                 }
@@ -548,10 +550,10 @@ impl<'a> Binder<'a> {
         for o in &q.order_by {
             // ORDER BY may reference select aliases or positions (1-based), like SQL
             let b = match &o.expr {
-                Expr::Column(name, sp) if select.iter().any(|s| &s.name == name) => {
+                Expr::Column(name, sp) if select.iter().any(|s| s.name.eq_ignore_ascii_case(name)) => {
                     // an alias before a column of its name (`n * 2 as n, n`)
-                    let of = |b: &Bound| matches!(b, Bound::Column { index, .. } if &self.schema.columns[*index].name == name);
-                    let named = || select.iter().filter(|s| &s.name == name).map(|s| &s.expr);
+                    let of = |b: &Bound| matches!(b, Bound::Column { index, .. } if self.schema.columns[*index].name.eq_ignore_ascii_case(name));
+                    let named = || select.iter().filter(|s| s.name.eq_ignore_ascii_case(name)).map(|s| &s.expr);
                     let mut aliased = named().filter(|e| !of(e));
                     let first = aliased.next();
                     if aliased.any(|e| Some(e) != first) {
@@ -619,39 +621,17 @@ impl<'a> Binder<'a> {
                 *span,
             )
             .with_hint("write the subquery as a CTE or JOIN to use it elsewhere")),
-            Expr::Unary { op, expr, span } => {
-                let b = self.bind(expr, allow_aggregate)?;
-                // `-5` is a literal: it folds, types and compares as one
-                if let (UnOp::Neg, Bound::Number(n, f)) = (op, &b) {
-                    return Ok(Bound::Number(-n, *f));
-                }
-                let ty = match op {
-                    UnOp::Neg => {
-                        if !b.ty().numeric() {
-                            return Err(Diagnostic::new(
-                                format!("'-' needs a number, this is {}", b.ty().name()),
-                                *span,
-                            ));
-                        }
-                        b.ty()
-                    }
-                    UnOp::Not => {
-                        if !matches!(b.ty(), Ty::Bool | Ty::Null) {
-                            return Err(Diagnostic::new(
-                                format!("'not' needs a boolean, this is {}", b.ty().name()),
-                                *span,
-                            ));
-                        }
-                        Ty::Bool
-                    }
-                };
-                Ok(Bound::Unary { op: *op, expr: Box::new(b), ty })
-            }
-            Expr::Binary { op, lhs, rhs, span } => {
+            // `-5` is a literal: it folds, types and compares as one
+            Expr::Unary { op: UnOp::Neg, expr, .. } if matches!(**expr, Expr::Number(..)) => match **expr {
+                Expr::Number(n, f, _) => Ok(Bound::Number(-n, f)),
+                _ => unreachable!(),
+            },
+            Expr::Binary { op, lhs, rhs, span } if op.is_cmp() || matches!(op, BinOp::And | BinOp::Or) => {
                 let mut l = self.bind(lhs, allow_aggregate)?;
                 let mut r = self.bind(rhs, allow_aggregate)?;
                 // a date beside a timestamp is its midnight
                 if op.is_cmp() {
+                    (l, r) = (plain_number(l), plain_number(r));
                     match (l.ty(), r.ty()) {
                         (Ty::Date, Ty::Timestamp) => l = call("timestamp", vec![l], Ty::Timestamp),
                         (Ty::Timestamp, Ty::Date) => r = call("timestamp", vec![r], Ty::Timestamp),
@@ -679,6 +659,66 @@ impl<'a> Binder<'a> {
                     }
                 }
                 let ty = self.binary_type(*op, &l, &r, *span)?;
+                Ok(Bound::Binary { op: *op, lhs: Box::new(l), rhs: Box::new(r), ty })
+            }
+            #[cfg(feature = "facet-base")]
+            Expr::Unary { .. } | Expr::Binary { .. } if self.facets_only => Err(Diagnostic::new("needs general binding", e.span())),
+            Expr::Unary { .. } | Expr::Binary { .. } => self.bind_general(e, allow_aggregate),
+            Expr::Call { name, args, .. } if matches!(name.as_str(), "cast" | "try_cast") && args.len() == 2 => {
+                #[cfg(feature = "facet-base")]
+                if self.facets_only {
+                    return Err(Diagnostic::new("cast needs general binding", e.span()));
+                }
+                self.bind_general(e, allow_aggregate)
+            }
+            Expr::Call { name, args, span } => match other_spelling(name, args, *span) {
+                Some(e) => self.bind(&e, allow_aggregate),
+                None => self.bind_call(name, args, *span, allow_aggregate),
+            },
+        }
+    }
+
+    /// Arithmetic, NOT and casts: what no facet needs, so not in Base.
+    #[cfg_attr(feature = "facet-base", inline(never))]
+    #[cfg_attr(feature = "small", optimize(size))]
+    fn bind_general(&self, e: &Expr, allow_aggregate: bool) -> Result<Bound, Diagnostic> {
+        match e {
+            Expr::Unary { op, expr, span } => {
+                let b = self.bind(expr, allow_aggregate)?;
+                // `-5` is a literal: it folds, types and compares as one
+                if let (UnOp::Neg, Bound::Number(n, f)) = (op, &b) {
+                    return Ok(Bound::Number(-n, *f));
+                }
+                if let (UnOp::Neg, Some(Bound::Number(n, _))) = (op, double_literal(&b)) {
+                    return Ok(double(-n));
+                }
+                let ty = match op {
+                    UnOp::Neg => {
+                        if !b.ty().numeric() {
+                            return Err(Diagnostic::new(
+                                format!("'-' needs a number, this is {}", b.ty().name()),
+                                *span,
+                            ));
+                        }
+                        b.ty()
+                    }
+                    UnOp::Not => {
+                        if !matches!(b.ty(), Ty::Bool | Ty::Null) {
+                            return Err(Diagnostic::new(
+                                format!("'not' needs a boolean, this is {}", b.ty().name()),
+                                *span,
+                            ));
+                        }
+                        Ty::Bool
+                    }
+                };
+                let small = if *op == UnOp::Neg { widest(&[&b]) } else { f64::INFINITY };
+                Ok(in_type(Bound::Unary { op: *op, expr: Box::new(b), ty }, small))
+            }
+            Expr::Binary { op, lhs, rhs, span } => {
+                let l = self.bind(lhs, allow_aggregate)?;
+                let r = self.bind(rhs, allow_aggregate)?;
+                let ty = self.binary_type(*op, &l, &r, *span)?;
                 // `//` divides whole numbers; with a float on either side it is
                 // `/`, but still NULL over zero
                 // (and so is a decimal, `2.5 % n`; a double's `%` is NaN)
@@ -691,14 +731,20 @@ impl<'a> Binder<'a> {
                     },
                     _ => r,
                 };
+                let small = if ty == Ty::Int && !l.ty().temporal() { widest(&[&l, &r]) } else { f64::INFINITY };
+                if small.is_finite() {
+                    if let Some(sum) = literal_sum(*op, &l, &r) {
+                        return if sum.abs() <= INT32 {
+                            Ok(Bound::Number(sum, false))
+                        } else {
+                            Err(Diagnostic::new("whole-number arithmetic went past 32 bits", *span))
+                        };
+                    }
+                }
                 let op = if *op == BinOp::IntDiv { BinOp::Div } else { *op };
-                Ok(Bound::Binary { op, lhs: Box::new(l), rhs: Box::new(r), ty })
+                Ok(in_type(Bound::Binary { op, lhs: Box::new(l), rhs: Box::new(r), ty }, small))
             }
             Expr::Call { name, args, span } if matches!(name.as_str(), "cast" | "try_cast") && args.len() == 2 => {
-                #[cfg(feature = "facet-base")]
-                if self.facets_only {
-                    return Err(Diagnostic::new("cast needs general binding", *span));
-                }
                 let x = self.bind(&args[0], allow_aggregate)?;
                 let Expr::Str(ty, _) = &args[1] else { return Err(Diagnostic::new("cast needs a type", *span)) };
                 bind_cast(x, ty, name == "cast").map_err(|(e, users)| {
@@ -706,10 +752,7 @@ impl<'a> Binder<'a> {
                     if users { d.users() } else { d }
                 })
             }
-            Expr::Call { name, args, span } => match other_spelling(name, args, *span) {
-                Some(e) => self.bind(&e, allow_aggregate),
-                None => self.bind_call(name, args, *span, allow_aggregate),
-            },
+            _ => unreachable!("bind() sends nothing else here"),
         }
     }
 
@@ -723,7 +766,7 @@ impl<'a> Binder<'a> {
                 if !self.schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)) && name != "rowid" =>
             {
                 // of two alike, the last
-                match select.iter().rposition(|i| i.alias.as_ref() == Some(name)) {
+                match select.iter().rposition(|i| i.alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(name))) {
                     // which may read the aliases before it in turn
                     Some(i) => self.where_aliases(&select[i].expr, &select[..i]),
                     None => e.clone(),
@@ -826,6 +869,10 @@ impl<'a> Binder<'a> {
     fn unknown_column(&self, name: &str, span: Span) -> Diagnostic {
         let d = Diagnostic::new(format!("unknown column '{name}'"), span);
         if matches!(name, "current_date" | "current_timestamp" | "current_time" | "localtime" | "localtimestamp") {
+            return d;
+        }
+        // (a qualified name left as it was: DuckDB knows what it means)
+        if name.contains('.') {
             return d;
         }
         let d = d.users();
@@ -1004,6 +1051,10 @@ impl<'a> Binder<'a> {
         let what = match func.name {
             "sqrt" | "ln" => format!("{name}() has no value for"),
             "date" | "timestamp" if bound_args[0].ty() == Ty::Text => format!("cannot read as a {name}:"),
+            "abs" if ty == Ty::Int => {
+                let small = widest(&[&bound_args[0]]);
+                return Ok(in_type(Bound::Call { func, args: bound_args, ty }, small));
+            }
             _ => return Ok(Bound::Call { func, args: bound_args, ty }),
         };
         let source = bound_args[0].clone();
@@ -1292,13 +1343,13 @@ fn of_groups(b: &Bound, group_by: &[Bound]) -> bool {
 /// HAVING with each select alias outside an aggregate call replaced by its
 /// expression, except a name the groups have as a column.
 #[cfg_attr(feature = "small", optimize(size))]
-fn having_aliases(e: &Expr, select: &[crate::sql::ast::SelectItem], grouped: &dyn Fn(&str) -> bool) -> Expr {
-    let map = |x: &Expr| having_aliases(x, select, grouped);
+fn having_aliases(e: &Expr, select: &[crate::sql::ast::SelectItem], grouped: &dyn Fn(&str) -> bool, item: &dyn Fn(usize) -> Expr) -> Expr {
+    let map = |x: &Expr| having_aliases(x, select, grouped, item);
     match e {
         Expr::Column(name, _) if !grouped(name) => select
             .iter()
-            .rfind(|i| i.alias.as_ref() == Some(name))
-            .map_or_else(|| e.clone(), |i| i.expr.clone()),
+            .rposition(|i| i.alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
+            .map_or_else(|| e.clone(), item),
         Expr::Call { name, .. } if FUNCS.iter().any(|f| f.name == name && f.kind == FuncKind::Aggregate) => e.clone(),
         Expr::Call { name, args, span } => Expr::Call { name: name.clone(), args: args.iter().map(map).collect(), span: *span },
         Expr::Unary { op, expr, span } => Expr::Unary { op: *op, expr: Box::new(map(expr)), span: *span },
@@ -1354,10 +1405,11 @@ fn bind_cast(x: Bound, ty: &str, strict: bool) -> Result<Bound, (String, bool)> 
     let (func, to) = match ty {
         "bigint" | "integer" | "smallint" | "tinyint" => ("int", Ty::Int),
         "double" => ("float", Ty::Float),
-        "varchar" => return if decimal_text(&x) { Err((DECIMAL_TEXT.into(), false)) } else { Ok(as_text(x)) },
+        "varchar" => return if decimal_text(&x) { Err((DECIMAL_TEXT.into(), false)) } else if from == Ty::Null { Ok(call("text", vec![x], Ty::Text)) } else { Ok(as_text(x)) },
         "boolean" => {
             return match from {
-                Ty::Bool | Ty::Null => Ok(x),
+                Ty::Bool => Ok(x),
+                Ty::Null => Ok(Bound::Unary { op: UnOp::Not, expr: Box::new(Bound::Null), ty: Ty::Bool }),
                 Ty::Int => Ok(Bound::Binary { op: BinOp::Ne, lhs: Box::new(x), rhs: Box::new(Bound::Number(0.0, false)), ty: Ty::Bool }),
                 _ => no(),
             }
@@ -1365,8 +1417,14 @@ fn bind_cast(x: Bound, ty: &str, strict: bool) -> Result<Bound, (String, bool)> 
         "date" => ("date", Ty::Date),
         _ => ("timestamp", Ty::Timestamp),
     };
+    let what = format!("cannot cast to {ty}:");
+    // NULL, with the type it was given
+    let null = || {
+        let v = call(func, vec![Bound::Null], to);
+        if range.is_some() { checked(v, Bound::Null, &what, range) } else { v }
+    };
     if from == Ty::Null {
-        return Ok(Bound::Null);
+        return Ok(null());
     }
     if matches!(to, Ty::Date | Ty::Timestamp) {
         if from == to {
@@ -1378,7 +1436,6 @@ fn bind_cast(x: Bound, ty: &str, strict: bool) -> Result<Bound, (String, bool)> 
     } else if matches!(from, Ty::Date | Ty::Timestamp) {
         return no();
     }
-    let what = format!("cannot cast to {ty}:");
     // a literal: now
     let folded = match (&x, to) {
         (Bound::Number(n, _), Ty::Int) => Some(Some(n.round())),
@@ -1406,10 +1463,18 @@ fn bind_cast(x: Bound, ty: &str, strict: bool) -> Result<Bound, (String, bool)> 
     if to == Ty::Timestamp && matches!(&x, Bound::Str(s) if finer_than_ms(s)) {
         return Err(("timestamps are held to the millisecond here".into(), false));
     }
+    // held as a double: from 2^53 it may be a rounded one
+    if to == Ty::Int && folded.flatten().is_some_and(|n| n.abs() >= TWO53) && !matches!(x, Bound::Number(n, false) if n.abs() == TWO53) {
+        return Err(("whole numbers past 2^53 are not supported as literals here".into(), false));
+    }
     if let Some(v) = folded {
-        return match v.filter(|n| range.is_none_or(|(lo, hi)| (lo..=hi).contains(n)) && (to != Ty::Int || n.abs() <= 9_007_199_254_740_992.0)) {
-            Some(n) if to == Ty::Float && n.fract().abs() == 0.5 => Ok(call(func, vec![Bound::Number(n, true)], to)),
-            Some(n) if to == Ty::Int || to == Ty::Float => Ok(Bound::Number(n, to == Ty::Float)),
+        return match v.filter(|n| range.is_none_or(|(lo, hi)| (lo..=hi).contains(n))) {
+            Some(n) if to == Ty::Float => Ok(double(n)),
+            // the call says which type it is, where a bare number is a literal
+            Some(n) if to == Ty::Int => Ok(match range {
+                Some(_) => checked(Bound::Number(n, false), Bound::Null, &what, range),
+                None => call(func, vec![Bound::Number(n, false)], to),
+            }),
             Some(n) => Ok(call(func, vec![Bound::Number(n, false)], to)),
             None if strict => Err((
                 format!("{what} {}", match &x {
@@ -1419,7 +1484,7 @@ fn bind_cast(x: Bound, ty: &str, strict: bool) -> Result<Bound, (String, bool)> 
                 }),
                 false,
             )),
-            None => Ok(Bound::Null),
+            None => Ok(null()),
         };
     }
     // a decimal rounds half away from zero, where a double goes to even
@@ -1431,6 +1496,9 @@ fn bind_cast(x: Bound, ty: &str, strict: bool) -> Result<Bound, (String, bool)> 
     let plain = (from == to || (from == Ty::Int && to == Ty::Float) || (from == Ty::Bool)) && range.is_none();
     let v = if from == to { x.clone() } else { call(func, vec![x.clone()], to) };
     if plain || !matches!(from, Ty::Text | Ty::Int | Ty::Float) {
+        if let Some((_, hi)) = range.filter(|(_, hi)| *hi < INT32) {
+            return Ok(in_type(v, hi)); // a boolean as a TINYINT
+        }
         return Ok(v);
     }
     if !strict {
@@ -1438,7 +1506,7 @@ fn bind_cast(x: Bound, ty: &str, strict: bool) -> Result<Bound, (String, bool)> 
         return Ok(match range {
             Some((lo, hi)) => {
                 let within = call("between", vec![v.clone(), Bound::Number(lo, false), Bound::Number(hi, false)], Ty::Bool);
-                call("case", vec![within, v], to)
+                checked(call("case", vec![within, v], to), Bound::Null, &what, range)
             }
             None => v,
         });
@@ -1466,6 +1534,94 @@ fn call(name: &str, args: Vec<Bound>, ty: Ty) -> Bound {
     Bound::Call { func: lookup_func(name).expect("registered"), args, ty }
 }
 
+const TWO53: f64 = 9_007_199_254_740_992.0;
+/// The most an INTEGER holds.
+const INT32: f64 = i32::MAX as f64;
+
+/// A double, where a bare `Number` with a fraction is a DECIMAL literal.
+#[cfg_attr(feature = "small", optimize(size))]
+fn double(n: f64) -> Bound {
+    call("float", vec![Bound::Number(n, true)], Ty::Float)
+}
+
+#[cfg_attr(feature = "small", optimize(size))]
+fn double_literal(b: &Bound) -> Option<&Bound> {
+    match b {
+        Bound::Call { func, args, .. } if func.name == "float" => args.first().filter(|a| matches!(a, Bound::Number(_, true))),
+        _ => None,
+    }
+}
+
+/// A cast of a number as the number, for where only its value counts: in a
+/// comparison, whose fast paths know literals.
+#[cfg_attr(feature = "small", optimize(size))]
+fn plain_number(b: Bound) -> Bound {
+    match &b {
+        Bound::Call { func, args, ty: Ty::Int | Ty::Float } if matches!(func.name, "float" | "int" | "$checked") => match args.first() {
+            Some(Bound::Number(n, f)) => Bound::Number(*n, *f),
+            _ => b,
+        },
+        _ => b,
+    }
+}
+
+/// The largest number of the type DuckDB gives whole numbers worked out
+/// together, infinity for a BIGINT: arithmetic on narrower ones fails where
+/// this engine's 64 bits carry on. A literal takes the type of what it is
+/// beside when it fits. In doubt, the narrower.
+#[cfg_attr(feature = "facet-base", inline(never))]
+#[cfg_attr(feature = "small", optimize(size))]
+fn widest(of: &[&Bound]) -> f64 {
+    let (mut typed, mut literal) = (0f64, 0f64);
+    for b in of {
+        match b {
+            Bound::Number(n, _) => literal = literal.max(if *n < 0.0 { -n - 1.0 } else { *n }),
+            Bound::Null => {}
+            Bound::Unary { expr, .. } => typed = typed.max(widest(&[expr])),
+            Bound::Binary { lhs, rhs, .. } => typed = typed.max(widest(&[lhs, rhs])),
+            Bound::Call { func, args, .. } => {
+                typed = typed.max(match (func.name, args.as_slice()) {
+                    ("$checked", [.., Bound::Number(hi, _)]) => *hi,
+                    ("$checked" | "abs" | "round" | "min" | "max" | "any_value" | "nullif", [x, ..]) => widest(&[x]),
+                    ("sign", _) => i8::MAX as f64,
+                    ("int", [x]) if x.ty() == Ty::Bool => INT32,
+                    ("case" | "if" | "coalesce" | "ifnull" | "greatest" | "least", _) => {
+                        let n = args.len();
+                        widest(&args.iter().enumerate().filter(|(i, _)| is_value_arg(func.name, *i, n)).map(|(_, a)| a).collect::<Vec<_>>())
+                    }
+                    _ => f64::INFINITY,
+                })
+            }
+            _ => return f64::INFINITY,
+        }
+    }
+    if typed > 0.0 && literal <= typed {
+        typed
+    } else if typed.max(literal) <= INT32 {
+        INT32
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// `b`, with an error where it is past the type whose largest number is `hi`.
+#[cfg_attr(feature = "small", optimize(size))]
+fn in_type(b: Bound, hi: f64) -> Bound {
+    if hi.is_finite() { checked(b, Bound::Null, "whole-number arithmetic went past its type:", Some((-hi - 1.0, hi))) } else { b }
+}
+
+/// `1 + 2` of two literals.
+#[cfg_attr(feature = "small", optimize(size))]
+fn literal_sum(op: BinOp, l: &Bound, r: &Bound) -> Option<f64> {
+    let (Bound::Number(a, _), Bound::Number(b, _)) = (l, r) else { return None };
+    match op {
+        BinOp::Add => Some(a + b),
+        BinOp::Sub => Some(a - b),
+        BinOp::Mul => Some(a * b),
+        _ => None,
+    }
+}
+
 /// Whole numbers and decimal literals only: a DECIMAL in DuckDB, held as a
 /// float here. `None` when it may be one: a whole number beside a decimal in
 /// `greatest(n, 2.5)` looks here like one cast to double.
@@ -1489,7 +1645,7 @@ fn is_decimal(b: &Bound) -> Option<bool> {
         Bound::Unary { expr, .. } => is_decimal(expr),
         Bound::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod, lhs, rhs, .. } => all(&mut [&**lhs, &**rhs].into_iter(), false),
         Bound::Call { func, args, .. }
-            if matches!(func.name, "coalesce" | "ifnull" | "nullif" | "greatest" | "least" | "abs" | "case" | "if" | "round") =>
+            if matches!(func.name, "coalesce" | "ifnull" | "nullif" | "greatest" | "least" | "abs" | "case" | "if" | "round" | "floor" | "ceil") =>
         {
             all(&mut args.iter().filter(|a| !matches!(a.ty(), Ty::Bool | Ty::Null)), true)
         }
@@ -1502,7 +1658,8 @@ fn is_decimal(b: &Bound) -> Option<bool> {
 fn full_width(b: &Bound) -> bool {
     match b {
         Bound::Column { .. } => true,
-        Bound::Binary { op: BinOp::Div, .. } => true,
+        Bound::Call { func, args, .. } if matches!(func.name, "int" | "float") => matches!(args[0], Bound::Number(..) | Bound::Null),
+        Bound::Binary { op: BinOp::Div, ty: Ty::Float, .. } => true,
         Bound::Binary { lhs, rhs, .. } => lhs.ty().temporal() || ((full_width(lhs) || full_width(rhs)) && is_decimal(b) != None),
         Bound::Unary { expr, .. } => full_width(expr),
         _ => false,
@@ -1515,7 +1672,7 @@ fn other_spelling(name: &str, args: &[Expr], span: Span) -> Option<Expr> {
     let num = |n: f64| Expr::Number(n, false, span);
     let bin = |op, l: Expr, r: Expr| Expr::Binary { op, lhs: Box::new(l), rhs: Box::new(r), span };
     Some(match (name, args) {
-        ("pi", []) => Expr::Number(core::f64::consts::PI, true, span),
+        ("pi", []) => Expr::double(core::f64::consts::PI, span),
         ("mod", [a, b]) => bin(BinOp::Mod, a.clone(), b.clone()),
         ("contains", [a, b]) => bin(BinOp::Gt, Expr::call("instr", vec![a.clone(), b.clone()], span), num(0.0)),
         ("starts_with", [a, b]) => {
@@ -1596,7 +1753,7 @@ pub(crate) fn odd_number(s: &str) -> bool {
 }
 
 /// Text that is no date here and is one to DuckDB: `infinity`, `epoch`, a
-/// year BC or past 9999.
+/// year BC or past 9999, or a date with more after it than is read here.
 #[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn odd_when(s: &str) -> bool {
     let s = s.trim().to_ascii_lowercase();
@@ -1604,6 +1761,10 @@ pub(crate) fn odd_when(s: &str) -> bool {
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();
     matches!(t, "infinity" | "inf" | "epoch")
         || (digits > 0 && matches!(t.as_bytes().get(digits), Some(b'-' | b'/' | b' ' | b'\\')) && (digits > 4 || t[..digits].bytes().all(|c| c == b'0') || s.starts_with('-') || s.contains("(bc)")))
+        || {
+            let whole = whole_date(t);
+            whole.as_deref().unwrap_or(t).get(..10).is_some_and(|day| parse_when(day).is_some())
+        }
 }
 
 /// More than milliseconds: `… 12:00:00.123456`.
@@ -1618,7 +1779,7 @@ fn finer_than_ms(s: &str) -> bool {
 fn loosen(want: Ty, lit: &Bound) -> Result<Bound, String> {
     match (want, lit) {
         (Ty::Int, Bound::Str(s)) => match sql_number(s) {
-            Some(Bound::Number(n, _)) if n.fract() == 0.0 => Ok(Bound::Number(n, false)),
+            Some(Bound::Number(n, _)) if n.fract() == 0.0 && n.abs() < TWO53 => Ok(Bound::Number(n, false)),
             _ => Err(format!("cannot compare a whole number with the text '{s}'")),
         },
         (Ty::Float, Bound::Str(s)) => sql_number(s).ok_or_else(|| format!("cannot compare a number with the text '{s}'")),
@@ -1692,7 +1853,8 @@ fn whole_date(s: &str) -> Option<String> {
 }
 
 /// Date-time text: `YYYY-MM-DD`, optionally `[ T]HH:MM[:SS[.f…]]`
-/// and `Z` or `±HH:MM`, as ms since the epoch (UTC).
+/// and `Z`, as ms since the epoch (UTC). Not `±HH:MM`, which DuckDB
+/// passes over or refuses by how it is written.
 #[cfg_attr(feature = "small", optimize(size))]
 pub(crate) fn parse_when(s: &str) -> Option<i64> {
     let s = s.trim();
@@ -1705,14 +1867,6 @@ pub(crate) fn parse_when(s: &str) -> Option<i64> {
     if s.starts_with("0000") {
         return None; // 1 BC
     }
-    let (s, off) = match s.len().checked_sub(6).filter(|&i| i > 10) {
-        Some(i) if matches!(s.as_bytes()[i], b'+' | b'-') && s.as_bytes()[i + 3] == b':' => {
-            let (h, m): (i64, i64) = (s[i + 1..i + 3].parse().ok()?, s[i + 4..].parse().ok()?);
-            let sign = if s.as_bytes()[i] == b'-' { -1 } else { 1 };
-            (&s[..i], sign * (h * 60 + m) * 60_000)
-        }
-        _ => (s, 0),
-    };
     let (s, frac) = if s.len() > 19 && s.as_bytes()[19] == b'.' {
         let f = &s[20..];
         if f.is_empty() || !f.bytes().all(|c| c.is_ascii_digit()) {
@@ -1722,7 +1876,7 @@ pub(crate) fn parse_when(s: &str) -> Option<i64> {
     } else {
         (s, 0)
     };
-    Some(facetful_format::time::parse_timestamp(s)? + frac - off)
+    Some(facetful_format::time::parse_timestamp(s)? + frac)
 }
 
 /// `'now'` or date-time text, as ms since the epoch.
@@ -1749,6 +1903,9 @@ fn rewrite_call(
         if let Some(i) = args.iter().position(decimal_text) {
             return Err(Diagnostic::new(DECIMAL_TEXT, exprs.get(i).map_or(span, |e| e.span())));
         }
+    }
+    if matches!(func.name, "in" | "between") {
+        args = args.into_iter().map(plain_number).collect();
     }
     match func.name {
         // x IN (literals of other types): each converted
@@ -1840,6 +1997,17 @@ fn rewrite_call(
             let name = match (&args[0], args[0].ty()) {
                 (Bound::Number(n, _), Ty::Int) if n.abs() <= i32::MAX as f64 => "INTEGER",
                 (Bound::Number(..), Ty::Int) | (Bound::Column { .. }, _) if args[0].ty() == Ty::Int => "BIGINT",
+                // a cast, by its range
+                (Bound::Call { func, args: a, .. }, Ty::Int)
+                    if func.name == "$checked" && a.len() == 5
+                        && matches!(&a[0], Bound::Number(..) | Bound::Column { .. } | Bound::Call { .. }) =>
+                {
+                    match a[4] {
+                        Bound::Number(127.0, _) => "TINYINT",
+                        Bound::Number(32767.0, _) => "SMALLINT",
+                        _ => "INTEGER",
+                    }
+                }
                 // SUM is a HUGEINT, `1::tinyint + 1` a TINYINT
                 (b, Ty::Int | Ty::Float) if !full_width(b) => {
                     return Err(arg_err(0, "of a number with no column in it is not known here"))

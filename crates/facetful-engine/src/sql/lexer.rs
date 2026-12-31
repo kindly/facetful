@@ -17,6 +17,8 @@ pub enum Tok {
     /// after the highest so far), by its name without the sigil; replaced by
     /// a literal before parsing (`bind_params`)
     Param(String),
+    /// a number with an exponent, which is a DOUBLE: `1e6`
+    Double(f64),
     // punctuation / operators
     LParen,
     RParen,
@@ -324,7 +326,7 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                 while j < b.len() && (b[j].is_ascii_digit() || (b[j] == b'_' && j > i && b.get(j + 1).is_some_and(u8::is_ascii_digit))) {
                     j += 1;
                 }
-                let mut is_float = false;
+                let (mut is_float, mut exponent) = (false, false);
                 if b.get(j) == Some(&b'.') {
                     is_float = true;
                     j += 1;
@@ -340,7 +342,7 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                         k += 1;
                     }
                     if b.get(k).is_some_and(|c| c.is_ascii_digit()) {
-                        is_float = true;
+                        exponent = true;
                         j = k;
                         while j < b.len() && b[j].is_ascii_digit() {
                             j += 1;
@@ -356,10 +358,10 @@ pub fn lex(src: &str) -> Result<Vec<SpannedTok>, Diagnostic> {
                     Diagnostic::new(format!("'{text}' is not a number"), Span::new(i, j))
                 })?;
                 // whole numbers are held as f64: past 2^53 one would be rounded
-                if !is_float && n > 9_007_199_254_740_992.0 {
+                if !is_float && !exponent && text.parse::<u64>().map_or(true, |n| n > 1 << 53) {
                     return Err(Diagnostic::new(format!("{text} is too big for a whole-number literal here"), Span::new(i, j)));
                 }
-                out.push(SpannedTok { tok: Tok::Number(n, is_float), span: Span::new(i, j) });
+                out.push(SpannedTok { tok: if exponent { Tok::Double(n) } else { Tok::Number(n, is_float) }, span: Span::new(i, j) });
                 i = j;
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {

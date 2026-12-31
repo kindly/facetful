@@ -14,24 +14,31 @@ pub use parser::{parse_expr, parse_query};
 /// The statement with each parameter (`:name`, `@name`, `$name`, `?NNN`,
 /// `?`) replaced by the SQL literal its name maps to in `values` (bare `?`s
 /// are numbered from 1). The literal is SQL text the caller formats —
-/// `'it''s'`, `42`, `(-1.5)`, `null` — so a parameter is exactly the literal
-/// written in its place: it types, folds and caches like one.
+/// `'it''s'`, `42`, `(-1.5)`, `true`, `null` — so a parameter is exactly the
+/// literal written in its place: it types, folds and caches like one. The
+/// statement may be one only DuckDB reads (`[1, ?]`): what is no token here
+/// is passed over.
 #[cfg_attr(feature = "small", optimize(size))]
 pub fn bind_params(src: &str, values: &[(&str, &str)]) -> Result<String, Diagnostic> {
-    let toks = lexer::lex(src)?;
+    let (toks, all) = param_tokens(src)?;
     let mut out = String::with_capacity(src.len());
     let mut at = 0;
     for t in &toks {
         if let lexer::Tok::Param(name) = &t.tok {
-            let Some((_, lit)) = values.iter().find(|(n, _)| n == name) else {
+            let value = values.iter().find(|(n, _)| n == name);
+            // `a[1:2]` and `a[1:n]` are DuckDB's slices, not `:2` and `:n`
+            if !all && src[t.span.start..].starts_with(':') && (value.is_none() || name.bytes().all(|c| c.is_ascii_digit())) {
+                continue;
+            }
+            let Some((_, lit)) = value else {
                 return Err(Diagnostic::new(format!("no value for the parameter '{}'", &src[t.span.start..t.span.end]), t.span).users());
             };
             // one literal and nothing else: a value never becomes SQL
             let lit_toks = lexer::lex(lit).map(|v| v.into_iter().map(|t| t.tok).collect::<Vec<_>>());
             use lexer::Tok as T;
             let one_literal = match lit_toks.as_deref() {
-                Ok([T::Number(..) | T::Str(_) | T::Null, T::Eof]) => true,
-                Ok([T::LParen, T::Minus, T::Number(..), T::RParen, T::Eof]) => true,
+                Ok([T::Number(..) | T::Double(_) | T::Str(_) | T::Null | T::True | T::False, T::Eof]) => true,
+                Ok([T::LParen, T::Minus, T::Number(..) | T::Double(_), T::RParen, T::Eof]) => true,
                 _ => false,
             };
             if !one_literal {
@@ -44,6 +51,53 @@ pub fn bind_params(src: &str, values: &[(&str, &str)]) -> Result<String, Diagnos
     }
     out.push_str(&src[at..]);
     Ok(out)
+}
+
+/// The statement's tokens, and whether that is all of it: a character that
+/// starts none here is skipped, and the count of bare `?`s carried over it.
+#[cfg_attr(feature = "small", optimize(size))]
+fn param_tokens(src: &str) -> Result<(Vec<lexer::SpannedTok>, bool), Diagnostic> {
+    let first = match lexer::lex(src) {
+        Ok(toks) => return Ok((toks, true)),
+        Err(d) if !d.unsupported || src.contains("$$") => return Err(d),
+        Err(d) => d,
+    };
+    let (mut toks, mut from, mut end, mut last) = (Vec::new(), 0, first.span, 0u32);
+    loop {
+        // up to what could not be read, which is then left out
+        let stop = from + end.start.min(src.len() - from);
+        let mut some = lexer::lex(&src[from..stop]).unwrap_or_default();
+        let mut skip = (from + end.end).max(stop + 1).min(src.len());
+        while !src.is_char_boundary(skip) {
+            skip += 1;
+        }
+        let rest = lexer::lex(&src[skip..]);
+        let (offset, next) = match rest {
+            Ok(more) => {
+                push_tokens(&mut toks, core::mem::take(&mut some), from, src, &mut last);
+                push_tokens(&mut toks, more, skip, src, &mut last);
+                return Ok((toks, false));
+            }
+            Err(d) if !d.unsupported => return Err(d),
+            Err(d) => (skip, d.span),
+        };
+        push_tokens(&mut toks, some, from, src, &mut last);
+        (from, end) = (offset, next);
+    }
+}
+
+#[cfg_attr(feature = "small", optimize(size))]
+fn push_tokens(to: &mut Vec<lexer::SpannedTok>, toks: Vec<lexer::SpannedTok>, by: usize, src: &str, last: &mut u32) {
+    for mut t in toks {
+        t.span = span::Span::new(t.span.start + by, t.span.end + by);
+        if let (lexer::Tok::Param(name), true) = (&mut t.tok, src[t.span.start..].starts_with('?')) {
+            if t.span.end == t.span.start + 1 {
+                *name = (*last + 1).to_string();
+            }
+            *last = (*last).max(name.parse().unwrap_or(u32::MAX));
+        }
+        to.push(t);
+    }
 }
 
 use crate::format::read::ReadAt;
@@ -131,14 +185,21 @@ pub fn try_facets<S: ReadAt>(
     let mut bound = Vec::with_capacity(srcs.len());
     for src in srcs {
         let q = parse_query(src).ok()?;
-        if !q.with.is_empty() || q.from_subquery.is_some() || !q.joins.is_empty()
+        if !q.with.is_empty() || q.from_subquery.is_some() || !q.joins.is_empty() || q.no_from
             || resolve_name(&q.from, &[], cat) != Some(Target::Base)
         {
             return None;
         }
         bound.push(binder::Binder::for_facets(&schema).bind_query(&q).ok()?);
     }
-    exec::try_family(table, &bound, single)
+    crate::udf::take_error();
+    let done = exec::try_family(table, &bound, single);
+    // a sum went past 64 bits: run again the ordinary way, it says so
+    if crate::udf::take_error().is_some() {
+        table.masks().clear();
+        return None;
+    }
+    done
 }
 
 /// Several statements at once (design.sv d59): the ones the fused kernel can
@@ -168,7 +229,7 @@ pub fn run_batch_with<S: ReadAt>(
     let mut bound: Vec<(usize, binder::BoundQuery, span::Span)> = Vec::new();
     for (i, src) in srcs.iter().enumerate() {
         let q = match parse_query(src) {
-            Ok(q) => flatten_from(&q).unwrap_or(q),
+            Ok(q) => flatten_from(&q, &mut hidden_in(table, &[], cat)).unwrap_or(q),
             Err(d) => {
                 out[i] = Some(Err(d));
                 continue;
@@ -179,21 +240,18 @@ pub fn run_batch_with<S: ReadAt>(
         // which fuses like any other; one that needs a join runs alone
         let q = if base && q.filter.as_ref().is_some_and(has_in) {
             match expand_in_subqueries(table, &q, src, &mut Vec::new(), cat) {
-                Ok(Some(rq)) if rq.joins.is_empty() => strip_own_alias(&rq).unwrap_or(rq),
-                Ok(_) => continue,
-                Err(d) => {
-                    out[i] = Some(Err(d));
-                    continue;
-                }
+                Ok(Some(rq)) if rq.joins.is_empty() => rq,
+                _ => continue,
             }
         } else {
             q
         };
-        let simple = base && !q.filter.as_ref().is_some_and(has_in);
+        let simple = base && !q.no_from && !q.filter.as_ref().is_some_and(has_in);
         if simple {
-            match binder::Binder::new(&schema).bind_query(&q) {
-                Ok(b) => bound.push((i, b, q.span)),
-                Err(d) => out[i] = Some(Err(d)),
+            // (one that does not bind runs alone, and says what is wrong)
+            let q = strip_own_alias(&q).unwrap_or(q);
+            if let Ok(b) = binder::Binder::new(&schema).bind_query(&q) {
+                bound.push((i, b, q.span));
             }
         }
     }
@@ -241,7 +299,13 @@ pub fn search_suggest<S: ReadAt>(
             let q = parse_query(&src)?;
             let schema = table.catalog().schema.clone();
             let b = binder::Binder::new(&schema).bind_query(&q)?;
-            Some(exec::filter_rows(table, &b).map_err(|e| Diagnostic::new(format!("execution error: {e}"), q.span))?)
+            crate::udf::take_error();
+            let rows = exec::filter_rows(table, &b).map_err(|e| Diagnostic::new(format!("execution error: {e}"), q.span))?;
+            if let Some(e) = crate::udf::take_error() {
+                table.masks().clear();
+                return Err(raised(e, q.span));
+            }
+            Some(rows)
         }
         None => None,
     };
@@ -352,7 +416,11 @@ fn resolve<S: ReadAt>(
     scope: &Scope,
     cat: &mut dyn Catalog<S>,
 ) -> Result<(Target, ast::Query), Diagnostic> {
-    let flat = flatten_from(q);
+    // its one row is the table's first
+    if q.no_from && table.catalog().total_rows == 0 {
+        return Err(Diagnostic::new("a query with no FROM reads the table's first row, and this one is empty", q.span));
+    }
+    let flat = flatten_from(q, &mut hidden_in(table, scope, cat));
     let q = flat.as_ref().unwrap_or(q);
     let mut scope: Vec<(String, String)> = scope.to_vec();
     for cte in &q.with {
@@ -623,6 +691,8 @@ fn resolve_joins<S: ReadAt>(
     let base_alias = q.from_alias.clone().unwrap_or_else(|| q.from.clone());
     aliases.push((base_alias, cur_names.iter().map(|n| (n.clone(), n.clone())).collect()));
     let mut left = from;
+    // what `*` stands for: each column as the joined table has it, and its name
+    let mut starred: Vec<(String, String)> = cur_names.iter().map(|n| (n.clone(), n.clone())).collect();
 
     // every column the query itself references (not the ON clauses); a
     // top-level `select *` carries everything — `count(*)` does not
@@ -659,6 +729,7 @@ fn resolve_joins<S: ReadAt>(
             ast::JoinSource::Subquery(..) => "subquery".to_string(),
         });
         let right_names = schema_names(table, &right, cat);
+        let synthetic = right_alias.starts_with("__in");
 
         // key pairs: each side a plain or qualified column; either order
         let mut keys: Vec<(String, String)> = Vec::new();
@@ -688,6 +759,12 @@ fn resolve_joins<S: ReadAt>(
             keys.push(pair);
         }
 
+        // a bare name that both sides have, and are not joined on, is
+        // DuckDB's to complain of (an alias may have the name too)
+        let one = |n: &String| keys.iter().any(|(l, r)| l == n && r == n) || q.select.iter().any(|s| s.alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n)));
+        if let Some(n) = referenced.iter().find(|n| !synthetic && cur_names.contains(n) && right_names.contains(n) && !one(n)) {
+            return Err(Diagnostic::new(format!("'{n}' is a column of both sides of the join: qualify it"), j.span));
+        }
         // right columns the query touches: `alias.col`, or a bare name the
         // left side doesn't have; `*` carries every non-key right column
         let mut carried: Vec<String> = Vec::new();
@@ -701,7 +778,7 @@ fn resolve_joins<S: ReadAt>(
                 carried.push(col.to_string());
             }
         }
-        if star {
+        if star && !synthetic {
             for c in &right_names {
                 if !keys.iter().any(|(_, r)| r == c) && !carried.contains(c) {
                     carried.push(c.clone());
@@ -781,6 +858,12 @@ fn resolve_joins<S: ReadAt>(
             .iter()
             .map(|c| (c.clone(), renames.iter().find(|(o, _)| o == c).map(|(_, r)| r.clone()).unwrap_or_else(|| c.clone())))
             .collect();
+        if star && !synthetic {
+            for c in right_names.iter().filter(|c| !keys.iter().any(|(_, r)| r == *c)) {
+                let stored = joined.iter().find(|(o, _)| o == c).map_or(c, |(_, s)| s);
+                starred.push((stored.clone(), c.clone()));
+            }
+        }
         // the running table now holds the carried left columns
         if let Some(lc) = &left_carried {
             cur_names.retain(|n| lc.contains(n));
@@ -799,6 +882,29 @@ fn resolve_joins<S: ReadAt>(
     rq.joins.clear();
     rq.from_subquery = None;
     rq.from_alias = None;
+    if star {
+        let mut select = Vec::new();
+        for s in core::mem::take(&mut rq.select) {
+            let ast::Expr::Star(sp) = s.expr else {
+                select.push(s);
+                continue;
+            };
+            let is = |n: &str, c: &str| n.eq_ignore_ascii_case(c);
+            if let Some((n, sp)) = s.exclude.iter().find(|(n, _)| !starred.iter().any(|(_, c)| is(n, c))) {
+                return Err(Diagnostic::new(format!("unknown column '{n}'"), *sp).users());
+            }
+            select.extend(starred.iter().filter(|(_, c)| !s.exclude.iter().any(|(n, _)| is(n, c))).map(|(stored, c)| ast::SelectItem {
+                expr: ast::Expr::Column(stored.clone(), sp),
+                alias: Some(c.clone()),
+                exclude: Vec::new(),
+            }));
+        }
+        rq.select = select;
+        // (GROUP BY `*`, which is how DISTINCT and GROUP BY ALL say it)
+        if rq.group_by.iter().any(|g| matches!(g, ast::Expr::Star(_))) {
+            return Err(Diagnostic::new("DISTINCT or GROUP BY ALL of a joined '*' is not supported", q.span));
+        }
+    }
     let fix = |e: &mut ast::Expr| -> Result<(), Diagnostic> { rewrite_names(e, &aliases, &cur_names) };
     for s in &mut rq.select {
         fix(&mut s.expr)?;
@@ -1140,7 +1246,19 @@ fn expand_in_expr<S: ReadAt>(
                     };
                     return Ok(());
                 }
-                rewritten_inner = (**query).clone();
+                // whether there is a row, which LIMIT may change, as may an
+                // aggregate, which gives one from none
+                let inner = &**query;
+                if inner.having.is_some() || inner.limit == Some(0) || inner.offset.is_some_and(|o| o > 0)
+                    || (inner.group_by.is_empty() && inner.select.iter().any(|s| calls_aggregate(&s.expr)))
+                {
+                    return Err(Diagnostic::new("a correlated EXISTS of an aggregate, or with HAVING or OFFSET, is not supported", span));
+                }
+                rewritten_inner = inner.clone();
+                rewritten_inner.limit = None;
+                rewritten_inner.offset = None;
+                rewritten_inner.group_by.clear();
+                rewritten_inner.order_by.clear();
                 rewritten_inner.select = pairs.iter().map(|(_, i)| ast::SelectItem { expr: i.clone(), alias: None, exclude: Vec::new() }).collect();
                 rewritten_inner.filter = rest;
                 *cols = pairs.into_iter().map(|(o, _)| o).collect();
@@ -1264,6 +1382,7 @@ fn expand_in_expr<S: ReadAt>(
 fn key_set_of<S: ReadAt>(table: &mut Table<S>, key: &str, span: span::Span) -> Result<Option<keyset::KeySet>, Diagnostic> {
     use crate::format::ColumnType;
     let err = |e: crate::format::FormatError| Diagnostic::new(format!("execution error: {e}"), span);
+    let mut too_big = false;
     let t = table.derived_table(key).expect("a derived table was just materialized or found");
     let def = t.catalog().schema.columns[0].clone();
     let ty = match def.ty {
@@ -1297,8 +1416,15 @@ fn key_set_of<S: ReadAt>(table: &mut Table<S>, key: &str, span: span::Span) -> R
         } else if def.ty == ColumnType::Float64 {
             nums.extend(t.f64s(g, 0, rows).map_err(err)?.into_iter().enumerate().filter(|&(i, _)| ok(i)).map(|(_, x)| x));
         } else {
-            nums.extend(t.i64s(g, 0, rows).map_err(err)?.into_iter().enumerate().filter(|&(i, _)| ok(i)).map(|(_, x)| x as f64));
+            nums.extend(t.i64s(g, 0, rows).map_err(err)?.into_iter().enumerate().filter(|&(i, _)| ok(i)).map(|(_, x)| {
+                too_big |= x.unsigned_abs() >= 1 << 53;
+                x as f64
+            }));
         }
+    }
+    // (a set holds numbers as doubles)
+    if too_big {
+        return Err(Diagnostic::new("IN (select …) of whole numbers past 2^53 is not supported", span));
     }
     if let Some(d) = dict {
         texts.extend(d.into_iter().zip(used).filter(|(_, u)| *u).map(|(s, _)| s.into_bytes()));
@@ -1341,11 +1467,25 @@ fn strip_own_alias(q: &ast::Query) -> Option<ast::Query> {
             _ => {}
         }
     }
+    // `a.x` where HAVING and ORDER BY would take a bare `x` for an alias
+    // (`select -x as x from a order by a.x`) stays as it is, and is refused
+    let other = |e: &ast::Expr| {
+        let mut names = Vec::new();
+        collect_names(e, &mut names);
+        names.iter().any(|n| {
+            let col = split_qualified(n).1;
+            n.contains('.') && q.select.iter().any(|s| {
+                s.alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(col))
+                    && !matches!(&s.expr, ast::Expr::Column(c, _) if split_qualified(c).1.eq_ignore_ascii_case(col))
+            })
+        })
+    };
     let mut rq = q.clone();
     for s in &mut rq.select {
         strip(&mut s.expr, &own);
     }
-    rq.filter.iter_mut().chain(rq.group_by.iter_mut()).chain(rq.having.iter_mut()).chain(rq.order_by.iter_mut().map(|o| &mut o.expr)).for_each(|e| strip(e, &own));
+    rq.filter.iter_mut().chain(rq.group_by.iter_mut()).for_each(|e| strip(e, &own));
+    rq.having.iter_mut().chain(rq.order_by.iter_mut().map(|o| &mut o.expr)).filter(|e| !other(e)).for_each(|e| strip(e, &own));
     Some(rq)
 }
 
@@ -1355,12 +1495,13 @@ fn strip_own_alias(q: &ast::Query) -> Option<ast::Query> {
 /// queries over a filtered table need). Only for a subquery that
 /// is a plain filter: its own columns or `*`, no grouping, joins, CTEs,
 /// LIMIT or OFFSET. Its ORDER BY carries over when the outer query is a
-/// plain select of its own. None when it does not apply.
+/// plain select of its own. `hidden(t, c)`: whether `c` may be a column of
+/// `t`. None when it does not apply.
 #[cfg_attr(feature = "small", optimize(size))]
-fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
+fn flatten_from(q: &ast::Query, hidden: &mut dyn FnMut(&str, &str) -> bool) -> Option<ast::Query> {
     use ast::Expr;
     let sub = q.from_subquery.as_deref()?;
-    let nested = flatten_from(sub);
+    let nested = flatten_from(sub, hidden);
     let sub = nested.as_ref().unwrap_or(sub);
     let stripped = strip_own_alias(sub);
     let sub = stripped.as_ref().unwrap_or(sub);
@@ -1402,6 +1543,10 @@ fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
         if !star && !names.iter().any(|x| x == col) && !own.contains(&col) {
             return None;
         }
+        // an alias, unless t has a column of the name, which would win
+        if !star && !names.iter().any(|x| x.eq_ignore_ascii_case(col)) && hidden(&sub.from, col) {
+            return None;
+        }
     }
     let mut out = q.clone();
     // the outer `*` is the subquery's columns
@@ -1423,30 +1568,37 @@ fn flatten_from(q: &ast::Query) -> Option<ast::Query> {
         (Some(a), Some(b)) => Some(Expr::Binary { op: ast::BinOp::And, lhs: Box::new(a), rhs: Box::new(b), span: q.span }),
         (a, b) => a.or(b),
     };
-    let aggregates = q.select.iter().any(|s| {
-        let mut calls = false;
-        #[cfg_attr(feature = "small", optimize(size))]
-        fn walk(e: &Expr, hit: &mut bool) {
-            match e {
-                Expr::Call { name, args, .. } => {
-                    *hit |= binder::FUNCS.iter().any(|f| f.name == name && f.kind == binder::FuncKind::Aggregate);
-                    args.iter().for_each(|a| walk(a, hit));
-                }
-                Expr::Unary { expr, .. } => walk(expr, hit),
-                Expr::Binary { lhs, rhs, .. } => {
-                    walk(lhs, hit);
-                    walk(rhs, hit);
-                }
-                _ => {}
-            }
-        }
-        walk(&s.expr, &mut calls);
-        calls
-    });
+    let aggregates = q.select.iter().any(|s| calls_aggregate(&s.expr));
     if q.order_by.is_empty() && q.group_by.is_empty() && !aggregates {
         out.order_by = sub.order_by.clone();
+    } else if aggregates && !sub.order_by.is_empty() {
+        // any_value() and string_agg() read the rows in that order
+        return None;
     }
     Some(out)
+}
+
+#[cfg_attr(feature = "small", optimize(size))]
+fn calls_aggregate(e: &ast::Expr) -> bool {
+    use ast::Expr;
+    match e {
+        Expr::Call { name, args, .. } => {
+            binder::FUNCS.iter().any(|f| f.name == name && f.kind == binder::FuncKind::Aggregate) || args.iter().any(calls_aggregate)
+        }
+        Expr::Unary { expr, .. } => calls_aggregate(expr),
+        Expr::Binary { lhs, rhs, .. } => calls_aggregate(lhs) || calls_aggregate(rhs),
+        _ => false,
+    }
+}
+
+/// `flatten_from`'s question, for the names in scope: only the query's own
+/// table is looked into, another may have the column.
+#[cfg_attr(feature = "small", optimize(size))]
+fn hidden_in<'a, S: ReadAt>(table: &'a Table<S>, scope: &'a Scope, cat: &'a mut dyn Catalog<S>) -> impl FnMut(&str, &str) -> bool + 'a {
+    move |from, col| {
+        resolve_name(from, scope, cat) != Some(Target::Base)
+            || table.catalog().schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(col))
+    }
 }
 
 #[cfg_attr(feature = "small", optimize(size))]

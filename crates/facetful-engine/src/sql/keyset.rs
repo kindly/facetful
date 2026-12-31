@@ -27,6 +27,7 @@
 //! search) would cover search without SQL `IN` at all.
 
 use super::binder::Ty;
+use super::exec::canon;
 use crate::format::fxhash::HashSet;
 
 /// Members as a bitmap when every one is an integer and the range is at most
@@ -54,7 +55,7 @@ impl KeySet {
     /// Text; `ty` the members' type (Null when both are empty).
     #[cfg_attr(feature = "small", optimize(size))]
     pub fn new(ty: Ty, mut nums: Vec<f64>, mut texts: Vec<Vec<u8>>, has_null: bool) -> KeySet {
-        let mut bits: Vec<u64> = nums.iter().map(|x| (x + 0.0).to_bits()).collect(); // -0.0 is 0.0
+        let mut bits: Vec<u64> = nums.iter().map(|&x| canon(x).to_bits()).collect();
         crate::format::sort::sort(&mut bits);
         bits.dedup();
         crate::format::sort::sort(&mut texts);
@@ -73,7 +74,10 @@ impl KeySet {
                 h.bytes(t);
             }
         }
-        nums.retain(|x| !x.is_nan());
+        // no range, nor a bitmap, with a NaN: it is above every number
+        if nums.iter().any(|x| x.is_nan()) {
+            nums.clear();
+        }
         let range = nums.iter().fold(None, |acc: Option<(f64, f64)>, &x| match acc {
             None => Some((x, x)),
             Some((lo, hi)) => Some((lo.min(x), hi.max(x))),
@@ -143,7 +147,8 @@ impl KeySet {
                 let o = x.wrapping_sub(*lo) as u64;
                 o < words.len() as u64 * 64 && words[(o / 64) as usize] >> (o % 64) & 1 != 0
             }
-            None => self.nums.contains(&(x as f64).to_bits()),
+            // (whole members are all below 2^53, where doubles are exact)
+            None => (self.ty != Ty::Int || x.unsigned_abs() < 1 << 53) && self.nums.contains(&(x as f64).to_bits()),
         }
     }
     #[inline]
@@ -152,7 +157,7 @@ impl KeySet {
         match &self.dense {
             // the dense members are exact integers
             Some(_) => x.fract() == 0.0 && x.abs() < 9e15 && self.contains_i64(x as i64),
-            None => self.nums.contains(&(x + 0.0).to_bits()),
+            None => self.nums.contains(&canon(x).to_bits()),
         }
     }
     #[inline]

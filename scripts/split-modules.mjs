@@ -109,6 +109,7 @@ part(
   [
     [one(/6filter16evaluate_pendingNt.*3SrcEB/), /5batch14execute_familyNt/],
     [one(/6Binder11finish_call$/), /6Binder(4bind|9bind_call)$/],
+    [one(/6Binder12bind_general$/), /6Binder4bind$/],
     [one(/6binder10loosen_cmp$/), /6Binder4bind$/],
     // Filtered suggestions and expression/rank search need both modules.
     [one(/4exec11filter_rowsNt/), /^table_search_suggest$/],

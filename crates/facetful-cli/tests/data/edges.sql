@@ -37,7 +37,6 @@ select count(*) from t where id = 1.5
 select /* hi */ 1 == 1
 select id from t limit 2 offset 1
 select id from t offset 4
-select 9007199254740993
 select nullif(1,2.5), ifnull(n,2.5) from t limit 1
 select date_part('dow', d), 5 between 1 and 10 from t limit 1
 select id from t where kind is distinct from 'coal' order by id
@@ -270,10 +269,73 @@ select kind, any_value(name) filter (where n > 2) as x, any_value(name || '!') f
 select any_value(n), any_value(name) from t where id < 0
 select any_value(5), any_value('x'), any_value(null), any_value(1.5) from t
 select any_value(n * 9007199254740991) from t
-select any_value(9007199254740993 + id) from t where id = 1
 select kind, any_value(x) from (select kind, name as x from t order by id desc) group by kind order by kind
 select round(any_value(mw), 1), upper(any_value(name)), any_value(n) + 1 from t where mw < 1e9
+select 1e3, typeof(1e3), 1e3::text, 100::double::text, 0.1::double::text, 123456.789::double::text
+select count(*) from (select case when id < 4 then 0/0 else mw end as x from t) where x > 1e300
+select count(*) from (select case when id < 4 then 0/0 else mw end as x from t) where x >= 0 and x < 1e300
+select count(*) from (select case when id < 4 then 0/0 else mw end as x from t) where x between 0 and 100
+select count(*) from (select case when id < 4 then 0/0 else mw end as x from t) where x not in (3.5, 20)
+select count(*) from (select case when id < 4 then 0/0 when id < 8 then -(0/0) end as x from t) where x is not null group by x
+select count(distinct x), median(x), max(x), min(x) from (select case when id < 8 then 0/0 when id < 16 then -(0/0) end as x from t)
+select -(0/0) = 0/0, 0/0 > 1, -(0/0) > 1/0, 0/0 <= 0/0, 1 < -(0/0)
+select id from (select id, case when id < 3 then -(0/0) else mw end as x from t) where x is not null order by x desc, id limit 5
+with nan as (select id, case when id < 4 then 0/0 when id < 9 then id else 2.5 end as x from t) select count(*) from nan where x in (select x from nan where id < 6)
+with nan as (select id, case when id < 4 then 0/0 when id < 9 then id end as x from t) select count(*) from nan where x not in (select -x from nan where id = 1)
+select coalesce(null::double, 1) // 2, null::double / 2, coalesce(null::int, 7) // 2
+select null::date, try_cast('a' as integer), try_cast('a' as date), null::varchar, null::boolean, null::timestamp, null::tinyint
+select typeof(null::int), typeof(null::bigint), typeof(null::double), typeof(null::date), typeof(null::varchar), typeof(null::boolean), typeof(try_cast('x' as smallint))
+select 2.5e0::int, 3.5e0::int, 2.5::int, '2.5'::double::int, -2.5e0::int, 25e-1::bigint
+select 1::double % 0, 2.5e0 % 0, pi() % 0, 2.5 % 0, '1'::double % 0
+select typeof(1::bigint), typeof(1::int), typeof(1::smallint), typeof(1::tinyint), typeof(1), typeof(pi()), typeof(1e0), typeof(n::int), typeof(n::bigint) from t limit 1
+select 1::tinyint + 100::tinyint, 1::tinyint + 1000, 2147483647::int + 3000000000, 1 + 2 * 3 - 4
+select sum(case when n > 5 then 1 else 0 end * 1000), max(coalesce(n, 0)::int + 1), sum(year(d) * 100000000) from t
+select id from t where n::int + 1 > 1::tinyint and id::smallint = 9::bigint or id = 3e0
+select try_cast('300' as tinyint), try_cast('30' as tinyint) + 1
+select count(*) from t where mw > 0 and ln(mw) > 1
+select id from t where id < 10 and mw >= 0 and sqrt(mw) > 2 and ln(mw + 1) < 5 order by id
+select coalesce(id, 0) + 1 as k, count(*) from t group by k having k > 58 order by k
+select distinct * exclude (id, name, mw, d, ts) from t order by kind, n
+select * exclude (id, name, mw, d, ts), count(*) from t group by all order by kind, n
+select -n as "X" from t where id < 9 order by x, id
+select id + 1 as "K", count(*) from t group by k order by K limit 3
+select id as "Big" from t where big > 57 order by BIG desc
+select kind, count(*) as c, c * 2 as m from t group by kind having m > 10 order by kind
+select any_value(id) from (select id from t order by id desc)
+select string_agg(name, ',') from (select name from t where id < 6 order by id desc)
+select id as n from (select id from t) where id > 57 order by n
+select id as n from (select id from t) where n > 57 order by id
+select id from t where exists (select 1 from t b where b.id = t.id and b.n > 7 limit 1) order by id
+select count(*) from t where n not in (select n from t where false)
+select count(*) from t where n in (select n from t where false) is false
+select count(*) from t where not (n in (select n from t where id < 0)) and n is null
+select * from (select id, name from t) l join (select id, n as z, kind as b from t) r using (id) order by r.id limit 4
+select * from (select id, name from t) l join (select id, name, n from t) r using (id) order by l.id limit 4
+select * exclude (name) from (select id, name from t) l join (select id, name, n from t) r using (id) order by l.id limit 4
+select 'İ' ilike 'i', 'K' ilike 'k', 'k' ilike 'K', 'ſ' ilike 's', 'İstanbul' ilike 'i%', '™k' ilike '%K'
+select id from t where name ilike '%i%' order by id
+select id from t where name ilike 'iz%' order by id
+select id from t where name ilike '%zmir' or name ilike 'İZMIR' order by id
+select id from t where name ilike '%izm_r%' order by id
+select round(1.5, null), round(mw, null) from t limit 2
+select count(*) from t where id * 9007199254740991 = id * 9007199254740991 + 1
+select case when id > 1 then id * 9007199254740991 + 1 end from t order by id limit 3
+select cast(x as bigint) from (select '900719925474099' || n as x from t where n > 0) order by 1 limit 3
+select min(kind), max(name) from t where id between 3e0 and 9::bigint
+select floor(2.5) % 0, ceil(2.5) % 0, floor(2.5e0) % 0, floor(3) % 0
 -- refused
+select try_cast('9007199254740994' as bigint) is null
+select n from t where n = '9007199254740993'
+select 9007199254740993 - 9007199254740992
+select timestamp '2020-01-01 00:00:00+02:00'
+select date '2020-01-01 00:00:00+02:00', '2020-01-01 junk'::date
+select id from t where ts > '2020-01-01 00:00:00+02:00'
+select -a.n as n from t a order by a.n, id limit 3
+select max(n * 9007199254740991) from t
+select count(*) from t a where exists (select count(*) from t b where b.id = a.id + 1000)
+select count(*) from t a where exists (select 1 from t b where b.kind = a.kind limit 5 offset 5)
+select any_value(9007199254740993 + id) from t where id = 1
+select 9007199254740993
 select typeof(any_value(n)), typeof(any_value(mw)), typeof(any_value(d)), typeof(any_value(n > 1)) from t
 select a.kind, any_value(b.name), any_value(a.name) from t a join t b on a.id = b.id group by a.kind order by a.kind
 select any_value(distinct kind) from t
@@ -297,7 +359,6 @@ select distinct kind, count(*) from t group by kind
 select distinct on (kind) kind from t
 select cast('true' as boolean), cast(1 as boolean), cast(2.6 as bigint)
 select sum(9223372036854775807::bigint + 0) + sum(1) from t
-select 1e3, typeof(1e3), 1e3::text, 100::double::text, 0.1::double::text, 123456.789::double::text
 select * from t order by all limit 3
 select t.* from t order by id limit 2
 select id, substring(name, 1, 3), left(name, 2), right(name, 2) from t order by id
@@ -351,6 +412,16 @@ select kind, n from t group by *
 select typeof(1::tinyint + 1)
 select timestamp '2020-01-01 00:00:00.123456'
 -- refused, and wrong in DuckDB too
+select 1::tinyint + 127::tinyint
+select 2147483647 + 1
+select 100000 * 100000
+select n::tinyint + 127::tinyint from t where n = 7
+select abs((-128)::tinyint)
+select -((-128)::tinyint)
+select count(*) from t where cast(name as int) > 0
+select id from t where ln(mw) > 1 order by id
+select -n from (select n * 0 - 9007199254740991 * 1024 - 1024 as n from t)
+select id from t a join (select id from t) b on a.n = b.id where id > 1
 select any_value(min(n)) from t
 select kind, sum(mw) as s from t group by kind order by sum(s)
 select sqrt(-1)
