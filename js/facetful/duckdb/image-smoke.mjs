@@ -109,6 +109,33 @@ function same(sql) {
   assert.equal(read.query("select count(*) from big").columns[0].values[0], 200000, "another table after a failed read");
   read.closeImage("big");
   assert.throws(() => read.query("from big"), /big does not exist/);
+
+  // two groups told to be at one place, of one row and of two: what is held
+  // for the first is too short for the second
+  const small = facetful.imageBytes(facetful.compileTable(3, [{ name: "x", kind: "num", data: Float64Array.of(2 ** 40, 2 ** 41, 2 ** 42), isInt: true }], { groupTarget: 2 })).slice();
+  const view = (b) => new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const footer = small.length - 8 - view(small).getUint32(small.length - 8, true);
+  assert.equal(view(small).getUint32(footer + 8, true), 2, "groups");
+  const entry = (g) => footer + 12 + g * 45; // offset u64, rows u32, then the column's
+  read.openImage("small", small);
+  assert.deepEqual([...read.query("select x from small").columns[0].values], [2 ** 40, 2 ** 41, 2 ** 42]);
+  const overlap = small.slice();
+  overlap.set(small.subarray(entry(1), entry(1) + 45), entry(0));
+  overlap.set(small.subarray(entry(0), entry(0) + 45), entry(1));
+  view(overlap).setBigUint64(entry(0), view(small).getBigUint64(entry(0), true), true);
+  view(overlap).setBigUint64(entry(1), view(small).getBigUint64(entry(0), true), true);
+  read.openImage("small", overlap);
+  assert.throws(() => read.query("select x from small"), /overlap/);
+  for (const at of [2n ** 64n - 8n, 2n ** 64n - 40n, 2n ** 63n]) {
+    const far = small.slice();
+    view(far).setBigUint64(entry(1), at, true);
+    assert.throws(() => read.openImage("small", far), DuckDBError, `a group at ${at}`);
+  }
+
+  // a header past the 64 KB read first
+  const wide = facetful.compileTable(2, Array.from({ length: 900 }, (_, i) => ({ name: `${"a rather long column name ".repeat(4)}${i}`, kind: "num", data: Float64Array.of(i, i + 1), isInt: true })));
+  read.openImage("wide", facetful.imageBytes(wide).slice());
+  assert.equal(read.query(`select sum("${"a rather long column name ".repeat(4)}899") from wide`).columns[0].values[0], 1799);
   console.log("reads and damage: OK");
 }
 

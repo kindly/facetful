@@ -73,7 +73,7 @@ export interface DuckDBOptions {
    *  Left out when the browser is set to save data. Default false. */
   preload?: boolean;
   /** Asked before a query downloads DuckDB; false leaves the query refused. */
-  confirm?: (query: { sql: string; reason?: string; started: boolean }) => boolean | Promise<boolean>;
+  confirm?: (query: { sql: string; reason?: string | undefined; started: boolean }) => boolean | Promise<boolean>;
 }
 
 /** What `query` rejects with. */
@@ -95,9 +95,10 @@ export interface DuckDBTable {
 export interface DuckDBTier {
   /** Load it now rather than on the first query that needs it. */
   start(): Promise<void>;
+  /** Close a file opened with `openDuckDB`; nothing when none is open as `name`. */
   closeFile(name: string): Promise<void>;
   /** The tables read from their images, the columns copied so far, by table, and its memory. */
-  status(): Promise<{ started: boolean; startMs?: number; copies: Record<string, string[]>; images: string[]; files: string[]; wasmBytes: number }>;
+  status(): Promise<{ started: boolean; startMs?: number | undefined; copies: Record<string, string[]>; images: string[]; files: string[]; wasmBytes: number }>;
 }
 
 export interface QueryStats {
@@ -514,7 +515,7 @@ export declare class Facetful {
    */
   prepare(sql: string, options?: { table?: string; dictText?: boolean | "all"; params?: Params }): Promise<ResultHandle>;
 
-  /** Terminate the worker. */
+  /** Terminate the workers. Calls still under way, and later ones, reject. */
   close(): void;
 }
 

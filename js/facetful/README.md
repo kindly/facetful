@@ -524,6 +524,8 @@ Known differences: decimals are held as doubles, so `0.1 + 0.2 = 0.3` is false
 here and true in DuckDB (a decimal turned into text is refused); an unnamed
 column is `count` where DuckDB says `count_star()`; whole numbers past 2^53 are
 rounded on their way to JavaScript; and timestamps are held to the millisecond.
+Where a query would need such a whole number, or more than 64 bits, facetful
+refuses it rather than round.
 
 ## Going up to DuckDB
 
@@ -569,6 +571,12 @@ DuckDB instead, and `r.copied` says which: `{ plants: ["name", "capacity"] }`.
   table.
 - `openDuckDB("db", buffer)` opens a `.duckdb` file as it is. Its tables join
   to facetful's, and `materialize("plants", "from big_table")` brings one over.
+  A name facetful has stays facetful's, and one two files have is the first's:
+  the other is `db.main.name`. `(await db.duckdb()).closeFile("db")` closes it.
+- Of an array of statements only those facetful refuses go up; the others are
+  not run again.
+- Should DuckDB's worker fail, the queries it had reject and the next one starts
+  it again. An open `.duckdb` file has to be opened again.
 
 Not there yet: `prepare` stays with facetful, DuckDB has none of `search()` or
 your registered functions, and a table that is not in OPFS is held twice, the

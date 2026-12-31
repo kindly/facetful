@@ -16,6 +16,8 @@ function prefetchSelection(value) {
   return value.length ? [...new Set(value)] : false;
 }
 
+const CLOSED = "facetful was closed";
+
 export class Facetful {
   /** Start the engine and wait for it: `start(options)` then `ready`. */
   static async open(options) {
@@ -110,6 +112,7 @@ export class Facetful {
   }
 
   _call(msg, transfer = []) {
+    if (this._closed) return Promise.reject(new Error(CLOSED));
     const id = this._nextId++;
     return new Promise((resolve, reject) => {
       this._pending.set(id, { resolve, reject, cmd: msg.cmd });
@@ -224,9 +227,8 @@ export class Facetful {
     try {
       return await this._call({ cmd: "materialize", name, sql, table, persist, params });
     } catch (e) {
-      const duckdb = e.unsupported && (await this.duckdb());
-      if (!duckdb) throw e;
-      const r = await duckdb.run(e.sql ?? (await this._bind(sql, params)), { table, refusal: e });
+      if (!e.unsupported) throw e;
+      const r = await this._up(e, sql, { table, params });
       const { rows, bytes } = await this._call({ cmd: "compile", name, persist, rows: r.rowCount, columns: r.columns });
       return { rows, bytes, elapsedMs: r.elapsedMs, engine: "duckdb" };
     }
@@ -240,8 +242,24 @@ export class Facetful {
    */
   async duckdb() {
     if (!this._duckdbOptions) return null;
-    this._duckdb ??= import("./duckdb.js").then(({ DuckDBTier }) => new DuckDBTier(this, this._duckdbOptions));
+    this._duckdb ??= import("./duckdb.js").then(({ DuckDBTier }) => {
+      const duckdb = new DuckDBTier(this, this._duckdbOptions);
+      if (this._closed) duckdb.close();
+      return duckdb;
+    }).catch((e) => {
+      this._duckdb = null; // a later use can try again
+      throw e;
+    });
     return this._duckdb;
+  }
+
+  // What facetful refused (`e`, its error), answered by DuckDB when the page
+  // has that tier. The worker says how the SQL reads with its parameters in,
+  // unless it was putting them in that failed.
+  async _up(e, sql, { table, params }) {
+    const duckdb = await this.duckdb();
+    if (!duckdb) throw e;
+    return duckdb.run(e.sql ?? (await this._bind(sql, params)), { table, refusal: e });
   }
 
   // `duckdb: { preload }`: once the page is idle, and not for a visitor who
@@ -399,13 +417,19 @@ export class Facetful {
   async query(sql, { table, dictText, params, engine } = {}) {
     if (engine && engine !== "facetful" && engine !== "duckdb") throw new TypeError(`engine: "facetful" or "duckdb", not ${JSON.stringify(engine)}`);
     if (Array.isArray(sql)) {
-      // a batch: one message, one engine call; facet-shaped statements fuse
+      // a batch: one message, one engine call; facet-shaped statements fuse.
+      // Of its statements only those facetful refuses go up; it is refused
+      // whole only before any of it has run.
       if (engine !== "duckdb") {
+        const partial = !engine && !!this._duckdbOptions;
+        let results;
         try {
-          const { results } = await this._call({ cmd: "queryBatch", sqls: sql, table, dictText, params });
-          return results.map((r) => new Result(r));
+          ({ results } = await this._call({ cmd: "queryBatch", sqls: sql, table, dictText, params, partial }));
         } catch (e) {
-          if (!e.unsupported || engine || !this._duckdbOptions) throw e;
+          if (!e.unsupported || !partial) throw e;
+        }
+        if (results) {
+          return Promise.all(results.map(async (r, i) => new Result(r.unsupported ? await this._up(Object.assign(new Error(r.message), { unsupported: true, sql: r.sql }), sql[i], { table, params }) : r)));
         }
       }
       return Promise.all(sql.map((q) => this.query(q, { table, dictText, params, engine })));
@@ -419,9 +443,8 @@ export class Facetful {
       const { result } = await this._call({ cmd: "query", sql, table, dictText, params });
       return new Result(result);
     } catch (e) {
-      const duckdb = e.unsupported && !engine && (await this.duckdb());
-      if (!duckdb) throw e;
-      return new Result(await duckdb.run(e.sql, { table, refusal: e }));
+      if (!e.unsupported || engine) throw e;
+      return new Result(await this._up(e, sql, { table, params }));
     }
   }
 
@@ -441,11 +464,15 @@ export class Facetful {
     return h;
   }
 
+  /** Stop the engine, and DuckDB. Calls still under way reject. */
   close() {
     this._closed = true;
     clearTimeout(this._prefetchTimer);
     this._worker.terminate();
-    this._duckdb?.then((d) => d.close());
+    this._duckdb?.then((d) => d.close(), () => {});
+    const pending = [...this._pending.values()];
+    this._pending.clear();
+    for (const p of pending) p.reject(new Error(CLOSED));
   }
 }
 
@@ -610,6 +637,20 @@ function dictStrings(c) {
   return strs;
 }
 
+// DuckDB's infinity in a lane of days or ms
+const infinite = (kind, v) => Math.abs(v) >= (kind === "date" ? 2 ** 31 - 1 : 9.2233720368547e15);
+const DAY = 86400000;
+const ERA = 146097; // the days in 400 years, after which the calendar repeats
+/** The day as DuckDB writes it, for those outside what a Date holds too. */
+function dateText(kind, value, day, time) {
+  if (infinite(kind, value)) return value < 0 ? "-infinity" : "infinity";
+  const eras = Math.floor(day / ERA);
+  const d = new Date((day - eras * ERA) * DAY);
+  const year = d.getUTCFullYear() + eras * 400;
+  const text = `${String(year > 0 ? year : 1 - year).padStart(4, "0")}${d.toISOString().slice(4, 10)}`;
+  return `${text}${year > 0 ? "" : " (BC)"}${time ? time(value - day * DAY) : ""}`;
+}
+
 function cellValue(c, i) {
   if ((c.validity[i >> 3] & (1 << (i & 7))) === 0) return null;
   switch (c.kind) {
@@ -620,9 +661,9 @@ function cellValue(c, i) {
     case "bool":
       return c.values[i] !== 0;
     case "date": // days since epoch -> "YYYY-MM-DD"
-      return new Date(c.values[i] * 86400000).toISOString().slice(0, 10);
+      return dateText(c.kind, c.values[i], c.values[i]);
     case "timestamp": // ms since epoch -> ISO, UTC
-      return new Date(c.values[i]).toISOString().replace("T", " ").slice(0, 19);
+      return dateText(c.kind, c.values[i], Math.floor(c.values[i] / DAY), (ms) => ` ${new Date(ms).toISOString().slice(11, 19)}`);
     default:
       if (c.codes) return dictValueAt(c, c.codes[i]);
       return dec.decode(c.bytes.subarray(c.offsets[i], c.offsets[i + 1]));

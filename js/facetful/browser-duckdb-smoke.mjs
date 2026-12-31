@@ -170,6 +170,13 @@ async function page(build, copy) {
     eq(rows(whole), want, "both parts");
     if (!whole.copied?.split) throw new Error("a table in parts must be copied");
 
+    // a name that only stands for the queried table, in either case, and then
+    // for a file's
+    at = "names";
+    for (const [name, table, n] of [["x", "t", 200000], ["X", "other", otherRows], ["x", "t", 200000], ["owners", "t", 200000]]) {
+      eq((await db.query(`select count(id) as n from ${name}`, { table, engine: "duckdb" })).column("n"), [n], `${name} for ${table}`);
+    }
+
     // a .duckdb file as it is
     const file = await (await fetch("/js/facetful/duckdb/smoke.duckdb")).arrayBuffer();
     const opened = await step("open a .duckdb file", () => db.openDuckDB("reg", file));
@@ -189,6 +196,8 @@ async function page(build, copy) {
       eq(mo.rows, 500, "materialize from the file");
       eq((await db.query("select region, count(*) as n from own group by all order by all", { table: "own" })).engine, "facetful", "then facetful's");
     }
+    eq((await db.query("select 'owners' as s from t limit 1", { table: "t" })).engine, "facetful", "a word that is no table");
+    await fails(() => db.prepare("select count(*) as n from owners"), /DuckDB file/, "prepare over a file's table");
     const nested = await db.query("select id, tags, pt, price from tags order by id limit 1");
     eq(nested.rowCount, 1, "nested types");
     const nestedRow = rows(nested)[0];

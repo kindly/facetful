@@ -8,6 +8,10 @@
 // empty tables of the same shapes and says which columns it reads; those not
 // there yet are copied from facetful's worker, and the SQL runs as written.
 
+const CLOSED = "facetful was closed";
+// names are the same in any case, as DuckDB folds them
+const fold = (name) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
 export class DuckDBTier {
   /** `options`: a function returning the worker, its URL, or
    *  { worker: either, wasmUrl, confirm, copy, keep, preload }. `copy` sends DuckDB copies of
@@ -27,43 +31,65 @@ export class DuckDBTier {
     this._keep = o.keep;
     this._pending = new Map();
     this._nextId = 1;
-    this._images = new Map(); // table read from its image -> its version
-    this._copies = new Map(); // table name -> { version, columns: Set }
-    this._files = new Map(); // .duckdb files: name -> [{ schema, name, columns }]
+    // by table name, folded:
+    this._images = new Map(); // read from its image -> its version
+    this._copies = new Map(); // copied -> { handle, version, columns: Set }
+    this._aliases = new Set(); // of those, names that only stand for the queried table
+    this._files = new Map(); // .duckdb files: name -> { tables, lost }
     this._queue = Promise.resolve();
     this.started = false;
   }
 
   /** Load DuckDB now rather than on the first query that needs it. */
   start() {
-    this._starting ??= new Promise((resolve, reject) => {
-      this._worker = this._make();
-      this._worker.onmessage = ({ data: { id, ...msg } }) => {
-        const p = this._pending.get(id);
-        this._pending.delete(id);
-        if (msg.error) p?.reject(Object.assign(new Error(msg.error), { isQueryError: msg.isQueryError }));
-        else p?.resolve(msg);
-      };
-      this._worker.onerror = (e) => {
-        const err = new Error(`the DuckDB worker failed: ${e.message ?? "it did not load"}`);
-        for (const p of this._pending.values()) p.reject(err);
-        this._pending.clear();
-        reject(err);
-      };
-      this._send({ cmd: "init", wasmUrl: this._wasmUrl }).then(({ startMs }) => {
-        this.started = true;
-        this.startMs = startMs;
-        resolve();
-      }, reject);
-    }).catch((e) => {
-      this._starting = null; // a later query can try again
-      this._worker?.terminate();
-      throw e;
-    });
+    if (this._closed) return Promise.reject(new Error(CLOSED));
+    this._starting ??= this._start();
     return this._starting;
   }
 
+  async _start() {
+    await null; // `_starting` is set before anything here can fail
+    if (this._closed) throw new Error(CLOSED);
+    let worker;
+    try {
+      worker = this._worker = this._make();
+      worker.onmessage = ({ data: { id, ...msg } }) => {
+        const p = this._pending.get(id);
+        this._pending.delete(id);
+        if (!msg.error) return p?.resolve(msg);
+        const err = Object.assign(new Error(msg.error), { isQueryError: msg.isQueryError });
+        p?.reject(err);
+        // the engine itself broke off: nothing it holds can be relied on
+        if (msg.fatal && this._worker === worker) this._stop(err);
+      };
+      worker.onerror = (e) => {
+        if (this._worker === worker) this._stop(new Error(`the DuckDB worker failed: ${e.message ?? "it did not load"}`));
+      };
+      const { startMs } = await this._send({ cmd: "init", wasmUrl: this._wasmUrl });
+      this.started = true;
+      this.startMs = startMs;
+    } catch (e) {
+      if (!worker || this._worker === worker) this._stop(e);
+      throw e;
+    }
+  }
+
+  // The worker is gone, and what it held; a later query starts another.
+  _stop(err) {
+    this._worker?.terminate();
+    this._worker = this._starting = null;
+    this.started = false;
+    this._images.clear();
+    this._copies.clear();
+    this._aliases.clear();
+    for (const f of this._files.values()) f.lost = true;
+    const pending = [...this._pending.values()];
+    this._pending.clear();
+    for (const p of pending) p.reject(err);
+  }
+
   _send(msg, transfer = []) {
+    if (!this._worker) return Promise.reject(new Error(this._closed ? CLOSED : "the DuckDB worker stopped"));
     const id = this._nextId++;
     return new Promise((resolve, reject) => {
       this._pending.set(id, { resolve, reject });
@@ -95,6 +121,8 @@ export class DuckDBTier {
       } catch (e) {
         // the dialect is DuckDB's, so its message is the one to act on
         if (e.isQueryError && reason) e.message += `\n(facetful: ${reason})`;
+        const lost = [...this._files].filter(([, f]) => f.lost).map(([name]) => name);
+        if (e.isQueryError && lost.length) e.message += `\n(the DuckDB worker failed and was started again: open ${lost.join(", ")} again)`;
         throw e;
       }
     });
@@ -102,21 +130,23 @@ export class DuckDBTier {
 
   /** Have DuckDB read table `s` from its image; false when it cannot. */
   async _image(s) {
-    if (this._images.get(s.name) === s.version) return true;
-    if (this._copies.get(s.name)?.version === s.version) return false;
+    if (this._images.get(s.key) === s.version) return true;
+    if (this._copies.get(s.key)?.version === s.version) return false;
     const { image } = await this._db._call({ cmd: "image", handle: s.handle });
-    this._images.delete(s.name);
+    this._images.delete(s.key);
     if (!image) return false;
     await this._send({ cmd: "openImage", name: s.name, source: image, options: { keep: this._keep } });
-    this._images.set(s.name, s.version);
-    this._copies.delete(s.name);
+    this._images.set(s.key, s.version);
+    this._copies.delete(s.key);
     return true;
   }
 
   async _copy(sql, table) {
     const { tables: names } = await this._send({ cmd: "tables", sql });
     if (!names.length) return null;
-    let { schemas } = await this._db._call({ cmd: "schemas", names, table });
+    const known = await this._db._call({ cmd: "schemas", names, table });
+    let schemas = [...new Map(known.schemas.map((s) => [fold(s.name), { ...s, key: fold(s.name) }])).values()];
+    for (const s of schemas) this._aliases[s.alias ? "add" : "delete"](s.key);
     if (!this._copyAll) {
       const parts = [];
       for (const s of schemas) if (!(await this._image(s))) parts.push(s);
@@ -126,10 +156,10 @@ export class DuckDBTier {
     const { read } = await this._send({ cmd: "columns", sql, schemas });
     const copied = {};
     for (const s of schemas) {
-      const held = this._copies.get(s.name);
+      const held = this._copies.get(s.key);
       // the same table: with more columns (attach), or as it was
       const have = held?.handle === s.handle ? held.columns : new Set();
-      const want = new Set([...have, ...(read[s.name] ?? [])]);
+      const want = new Set([...have, ...(read[s.key] ?? [])]);
       // only its rows are counted: the smallest column stands for them
       if (!want.size) want.add(s.columns.reduce((a, b) => (b.bytes < a.bytes ? b : a)).name);
       if (want.size === have.size && held.version === s.version) continue;
@@ -138,7 +168,8 @@ export class DuckDBTier {
       const { result } = await this._db._call({ cmd: "exportColumns", handle: s.handle, columns });
       const buffers = result.columns.flatMap((c) => [c.validity, c.values, c.offsets, c.bytes, c.codes, c.dict?.offsets, c.dict?.bytes].filter(Boolean).map((v) => v.buffer));
       await this._send({ cmd: "createTable", name: s.name, rows: result.rowCount, columns: result.columns, schema: s.columns }, buffers);
-      this._copies.set(s.name, { handle: s.handle, version: s.version, columns: want });
+      this._images.delete(s.key);
+      this._copies.set(s.key, { handle: s.handle, version: s.version, columns: want });
       copied[s.name] = columns.filter((c) => !have.has(c));
     }
     return Object.keys(copied).length ? copied : null;
@@ -147,8 +178,22 @@ export class DuckDBTier {
   openFile(name, buffer) {
     return this._next(async () => {
       await this.start();
-      const { tables } = await this._send({ cmd: "openFile", name, buffer }, [buffer]);
-      this._files.set(name, tables);
+      // a name that stood for the queried table may be one of the file's
+      for (const key of this._aliases) {
+        await this._send({ cmd: "dropTable", name: key });
+        this._images.delete(key);
+        this._copies.delete(key);
+      }
+      this._aliases.clear();
+      let tables;
+      try {
+        ({ tables } = await this._send({ cmd: "openFile", name, buffer }, [buffer]));
+      } catch (e) {
+        // the one that was open under the name is closed by now
+        if (this._files.delete(name)) await this._names();
+        throw e;
+      }
+      this._files.set(name, { tables });
       // DuckDB knows only the tables of facetful's that it has read
       const { taken } = await this._names();
       for (const t of tables) if (taken.includes(t.name.toLowerCase())) t.error ??= `facetful has a table called ${t.name}`;
@@ -156,9 +201,12 @@ export class DuckDBTier {
     });
   }
 
+  /** Close a file `openFile` opened; nothing when none is open as `name`. */
   closeFile(name) {
     return this._next(async () => {
-      await this._send({ cmd: "closeFile", name });
+      const file = this._files.get(name);
+      if (!file) return;
+      if (!file.lost) await this._send({ cmd: "closeFile", name });
       this._files.delete(name);
       await this._names();
     });
@@ -166,16 +214,17 @@ export class DuckDBTier {
 
   // facetful must not take a name in a file for its own queried table
   _names() {
-    return this._db._call({ cmd: "onlyDuckDB", names: [...this._files.values()].flat().map((t) => t.name) });
+    return this._db._call({ cmd: "onlyDuckDB", names: [...this._files.values()].flatMap((f) => f.tables.map((t) => t.name)) });
   }
 
   /** What is there: the engine, the columns copied so far, its memory. */
   async status() {
     const copies = Object.fromEntries([...this._copies].map(([t, c]) => [t, [...c.columns]]));
-    return { started: this.started, startMs: this.startMs, copies, images: [...this._images.keys()], files: [...this._files.keys()], wasmBytes: this.started ? (await this._send({ cmd: "memory" })).wasmBytes : 0 };
+    return { started: this.started, startMs: this.startMs, copies, images: [...this._images.keys()], files: [...this._files].filter(([, f]) => !f.lost).map(([name]) => name), wasmBytes: this.started ? (await this._send({ cmd: "memory" })).wasmBytes : 0 };
   }
 
   close() {
-    this._worker?.terminate();
+    this._closed = true;
+    this._stop(new Error(CLOSED));
   }
 }

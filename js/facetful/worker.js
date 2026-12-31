@@ -22,23 +22,38 @@ const loading = new Map();
 // register under a name for FROM / JOIN from other tables' queries
 const setTable = (name, handle) => { tables.set(name, handle); engine.catalogRegister(name, handle); };
 let lastTable = null;
-// tables only DuckDB has (of an open .duckdb file), lowercased: a query that
-// mentions one goes up before a FROM here can take it for the loaded table
-let onlyDuckDB = [];
+// names are the same in any case, as DuckDB folds them
+const fold = (name) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+// tables only DuckDB has (of an open .duckdb file), folded: a query that
+// names one goes up before a FROM here can take it for the loaded table
+let onlyDuckDB = new Set();
+const TOKENS = /\be'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|--[^\n]*|\/\*[^]*?\*\/|"((?:[^"]|"")*)"|[\p{L}_][\p{L}\p{M}\p{N}_$]*/giu;
 function notOnlyDuckDB(sql, table) {
-  if (!onlyDuckDB.length) return;
-  const text = sql.toLowerCase();
-  if (!table || onlyDuckDB.some((n) => text.includes(n) && !tables.has(n))) {
+  if (!onlyDuckDB.size) return;
+  const own = new Set([...tables.keys()].map(fold));
+  const names = (text) => {
+    for (const [word, quoted] of text.matchAll(TOKENS)) {
+      if (/^(e?'|--|\/\*)/i.test(word)) continue;
+      const name = fold(quoted?.replaceAll('""', '"') ?? word);
+      if (onlyDuckDB.has(name) && !own.has(name)) return true;
+    }
+    return false;
+  };
+  if (!table || names(sql)) {
     throw Object.assign(new QueryError("this query reads a table that is in a DuckDB file"), { unsupported: true });
   }
 }
+// DuckDB's infinity in a lane of days or ms (index.js has it too: that file
+// loads nothing else)
+const infinite = (kind, v) => Math.abs(v) >= (kind === "date" ? 2 ** 31 - 1 : 9.2233720368547e15);
 /** A result's columns as compileTable takes them. */
 const compilable = (rows, columns) =>
   columns.map((c) => {
     const validity = Uint8Array.from({ length: rows }, (_, i) => (c.validity[i >> 3] >> (i & 7)) & 1);
     if (c.kind === "text") return { name: c.name, kind: "text", offsets: c.offsets, bytes: c.bytes, validity };
     const temporal = c.kind === "date" || c.kind === "timestamp" ? c.kind : undefined;
-    return { name: c.name, kind: "num", data: Float64Array.from(c.values), isInt: c.kind === "int" || c.kind === "bool", temporal, validity };
+    if (temporal && c.values.some((v, i) => validity[i] && infinite(c.kind, v))) throw new Error(`column '${c.name}' has an infinite ${c.kind}, which a facetful table does not hold`);
+    return { name: c.name, kind: "num", data: Float64Array.from(c.values), isInt: c.kind === "int", isBool: c.kind === "bool", temporal, validity };
   });
 
 // Retained results (prepare): id -> { h, sql }. A pool of maxHandles (set at
@@ -525,20 +540,19 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
     } else if (cmd === "bind") {
       reply({ ok: true, sql: engine.bind(e.data.sql, e.data.params) });
     } else if (cmd === "onlyDuckDB") {
-      onlyDuckDB = e.data.names.map((n) => n.toLowerCase());
-      const own = new Set([...tables.keys()].map((t) => t.toLowerCase()));
-      reply({ ok: true, taken: onlyDuckDB.filter((n) => own.has(n)) });
+      onlyDuckDB = new Set(e.data.names.map(fold));
+      reply({ ok: true, taken: [...tables.keys()].map(fold).filter((n) => onlyDuckDB.has(n)) });
     } else if (cmd === "schemas") {
       // what the names in a FROM are here: a loaded table's, or (as a query
       // reads them) any other name for the queried table
       const queried = e.data.table ? tables.get(e.data.table) : lastTable;
       const schemas = [];
       for (const name of e.data.names) {
-        const own = [...tables.keys()].find((t) => t.toLowerCase() === name.toLowerCase());
-        if (own === undefined && (onlyDuckDB.includes(name.toLowerCase()) || strictTables || !queried)) continue;
+        const own = [...tables.keys()].find((t) => fold(t) === fold(name));
+        if (own === undefined && (onlyDuckDB.has(fold(name)) || strictTables || !queried)) continue;
         const handle = own === undefined ? queried : tables.get(own);
         const columns = engine.schema(handle);
-        schemas.push({ name, handle, version: `${handle}:${columns.length}`, columns });
+        schemas.push({ name, handle, alias: own === undefined, version: `${handle}:${columns.length}`, columns });
       }
       reply({ ok: true, schemas });
     } else if (cmd === "image") {
@@ -634,6 +648,7 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       const handle = e.data.table ? tables.get(e.data.table) : lastTable;
       if (!handle) throw new Error("no table loaded");
       const { columns, q, where, limit, didYouMean } = e.data;
+      if (where) notOnlyDuckDB(where, handle);
       reply({ ok: true, suggestions: engine.searchSuggest(handle, columns, q, { where, limit, didYouMean }) });
     } else if (cmd === "dropSearchIndex") {
       const handle = e.data.table ? tables.get(e.data.table) : lastTable;
@@ -667,6 +682,7 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       }
       const t0 = performance.now();
       const sql = engine.bind(e.data.sql, e.data.params);
+      notOnlyDuckDB(sql, table);
       const { handle: h, rows, columns, kind } = engine.prepare(table, sql);
       const elapsedMs = performance.now() - t0;
       const handle = nextHandle++;
@@ -698,7 +714,7 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       for (const s of sqls) notOnlyDuckDB(s, handle);
       if (!handle) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
       const t0 = performance.now();
-      const opts = { dictText: e.data.dictText ?? false };
+      const opts = { dictText: e.data.dictText ?? false, partial: batch && !!e.data.partial };
       let results;
       if (loadGeneral) {
         results = engine.queryBatch(handle, sqls, opts, cmd);
@@ -707,8 +723,8 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       results ??= batch ? engine.queryBatch(handle, sqls, opts) : [engine.query(handle, sqls[0], opts)];
       // The batch runs interleaved. Report its time on every result.
       const elapsedMs = performance.now() - t0;
-      for (const r of results) r.elapsedMs = elapsedMs;
-      if (batch) reply({ ok: true, results }, results.flatMap(transferables));
+      results.forEach((r, i) => (r.unsupported ? (r.sql = sqls[i]) : (r.elapsedMs = elapsedMs)));
+      if (batch) reply({ ok: true, results }, results.flatMap((r) => (r.unsupported ? [] : transferables(r))));
       else reply({ ok: true, result: results[0] }, transferables(results[0]));
     } else {
       throw new Error(`unknown command '${cmd}'`);

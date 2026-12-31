@@ -12,6 +12,9 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/query_node.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "facetful_scan.hpp"
@@ -238,6 +241,25 @@ static void names_in(QueryNode &node, unordered_set<string> &names) {
 	});
 }
 
+// Throws unless the statement only reads. What an EXPLAIN explains counts, as
+// ANALYZE runs it; and a PIVOT is several statements: its enums, then a query
+// (or a write, when it is within one).
+static void reads_only(SQLStatement &st) {
+	switch (st.type) {
+	case StatementType::SELECT_STATEMENT:
+		return;
+	case StatementType::EXPLAIN_STATEMENT:
+		return reads_only(*st.Cast<ExplainStatement>().stmt);
+	case StatementType::MULTI_STATEMENT:
+		for (auto &part : st.Cast<MultiStatement>().statements) {
+			if (part->type != StatementType::CREATE_STATEMENT || part->Cast<CreateStatement>().info->type != CatalogType::TYPE_ENTRY) reads_only(*part);
+		}
+		return;
+	default:
+		throw InvalidInputException("only queries run here, not %s", StatementTypeToString(st.type));
+	}
+}
+
 extern "C" {
 const char *fd_text() {
 	return text.c_str();
@@ -281,26 +303,22 @@ int fd_tables(const char *sql) {
 int fd_columns(const char *sql) {
 	return guarded([&] {
 		auto &c = connection();
-		auto &disabled = DBConfig::GetConfig(*c.context).options.disabled_optimizers;
-		disabled = {OptimizerType::STATISTICS_PROPAGATION, OptimizerType::EMPTY_RESULT_PULLUP};
 		auto statements = c.ExtractStatements(sql);
-		if (statements.size() != 1) {
-			disabled.clear();
-			throw InvalidInputException("not a single statement");
-		}
+		if (statements.size() != 1) throw InvalidInputException("not a single statement");
+		struct Without { // whatever way it ends
+			set<OptimizerType> &disabled;
+			~Without() {
+				disabled.clear();
+			}
+		} without {DBConfig::GetConfig(*c.context).options.disabled_optimizers};
+		without.disabled = {OptimizerType::STATISTICS_PROPAGATION, OptimizerType::EMPTY_RESULT_PULLUP};
 		text.clear();
-		try {
-			c.context->RunFunctionInTransaction([&] {
-				Planner planner(*c.context);
-				planner.CreatePlan(std::move(statements[0]));
-				Optimizer optimizer(*planner.binder, *c.context);
-				scans(*optimizer.Optimize(std::move(planner.plan)));
-			});
-		} catch (...) {
-			disabled.clear();
-			throw;
-		}
-		disabled.clear();
+		c.context->RunFunctionInTransaction([&] {
+			Planner planner(*c.context);
+			planner.CreatePlan(std::move(statements[0]));
+			Optimizer optimizer(*planner.binder, *c.context);
+			scans(*optimizer.Optimize(std::move(planner.plan)));
+		});
 	});
 }
 
@@ -369,10 +387,7 @@ int fd_query(const char *sql) {
 		Parser parser(c.context->GetParserOptions());
 		parser.ParseQuery(sql);
 		if (parser.statements.size() != 1) throw InvalidInputException("one statement at a time");
-		auto kind = parser.statements[0]->type; // MULTI is what a PIVOT is made of
-		if (kind != StatementType::SELECT_STATEMENT && kind != StatementType::EXPLAIN_STATEMENT && kind != StatementType::MULTI_STATEMENT) {
-			throw InvalidInputException("only queries run here, not %s", StatementTypeToString(kind));
-		}
+		reads_only(*parser.statements[0]);
 		unique_ptr<QueryResult> r = c.Query(sql);
 		if (r->HasError()) r->ThrowError();
 		while (r->statement_type != StatementType::SELECT_STATEMENT && r->statement_type != StatementType::EXPLAIN_STATEMENT && r->next) {

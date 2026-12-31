@@ -10,6 +10,8 @@ const STEP = 8; // u32 words per column: struct In in native/bridge.cpp
 const KIND = { int: 1, float: 2, bool: 3, text: 4, date: 5, timestamp: 6 };
 const KINDS = Object.keys(KIND);
 const TYPES = { int: "BIGINT", float: "DOUBLE", bool: "BOOLEAN", text: "VARCHAR", date: "DATE", timestamp: "TIMESTAMP" };
+// names are the same in any case, as DuckDB folds them
+const fold = (name) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
 const quote = (name) => `"${String(name).replaceAll('"', '""')}"`;
 
 const declare = (c) => `${quote(c.name)} ${TYPES[c.kind]}`;
@@ -26,10 +28,11 @@ export class DuckDB {
   constructor(m) {
     this.m = m;
     this.files = new Map(); // attached name -> its tables
-    this.views = new Set(); // the names of their tables on their own
-    this.shapes = new Map(); // table -> the version of its empty twin
+    // by table name, folded:
+    this.views = new Map(); // a file's table on its own -> the file
+    this.shapes = new Map(); // -> the version of its empty twin
     this.sources = new Map(); // number -> (offset, length) => Uint8Array
-    this.images = new Map(); // table read from its image, lowercased -> its source's number
+    this.images = new Map(); // read from its image -> its source's number
     this.nextSource = 1;
     m.fdRead = (source, at, n) => this.sources.get(source)(at, n);
   }
@@ -57,16 +60,23 @@ export class DuckDB {
     return this._text(this.m._fd_text()).split("\n").filter(Boolean);
   }
 
-  /** Which columns a query reads: { table: [column, …] } over `schemas`
+  /** Which columns a query reads: { table, folded: [column, …] } over `schemas`
    *  ([{ name, version, columns: [{ name, kind }] }]). DuckDB plans it over
    *  empty tables of those shapes, so the names, stars, USING and all are
    *  resolved by what will run it. */
   columns(sql, schemas) {
+    // (a twin left of a table that is not facetful's any more would hide one)
+    const now = new Set(schemas.map((s) => fold(s.name)));
+    for (const key of this.shapes.keys()) {
+      if (now.has(key)) continue;
+      this.exec(`drop table shadow.${quote(key)}`);
+      this.shapes.delete(key);
+    }
     for (const s of schemas) {
-      if (this.shapes.get(s.name) === s.version) continue;
+      if (this.shapes.get(fold(s.name)) === s.version) continue;
       this.exec("create schema if not exists shadow");
       this.exec(`create or replace table shadow.${quote(s.name)} (${s.columns.map(declare).join(", ")})`);
-      this.shapes.set(s.name, s.version);
+      this.shapes.set(fold(s.name), s.version);
     }
     if (!schemas.length) return {};
     this.exec("set search_path = 'shadow,main'");
@@ -75,7 +85,7 @@ export class DuckDB {
     } catch (e) {
       // PIVOT is several statements inside, which have no one plan
       if (!/single statement/.test(e.message)) throw e;
-      return Object.fromEntries(schemas.map((s) => [s.name, s.columns.map((c) => c.name)]));
+      return Object.fromEntries(schemas.map((s) => [fold(s.name), s.columns.map((c) => c.name)]));
     } finally {
       this.exec("set search_path = 'main'");
     }
@@ -83,7 +93,7 @@ export class DuckDB {
     for (const line of this._text(this.m._fd_text()).split("\n")) {
       const [table, column] = line.split("\t");
       if (!table) continue;
-      const cols = (read[table] ??= []);
+      const cols = (read[fold(table)] ??= []);
       if (column && !cols.includes(column)) cols.push(column);
     }
     return read;
@@ -157,10 +167,16 @@ export class DuckDB {
       throw e;
     }
     this._dropImage(name);
-    this.images.set(name.toLowerCase(), number);
+    this.images.set(fold(name), number);
     // a table or view of the name would be found before the image
     this._dropView(name);
     this.exec(`drop table if exists ${quote(name)}`);
+  }
+
+  /** Forget table `name`, copied or read from its image. */
+  dropTable(name) {
+    this.closeImage(name);
+    if (!this.views.has(fold(name))) this.exec(`drop table if exists ${quote(name)}`);
   }
 
   /** Bytes read of the image `name` so far. */
@@ -174,12 +190,12 @@ export class DuckDB {
   }
 
   _dropImage(name) {
-    this.sources.delete(this.images.get(name.toLowerCase()));
-    this.images.delete(name.toLowerCase());
+    this.sources.delete(this.images.get(fold(name)));
+    this.images.delete(fold(name));
   }
 
   closeImage(name) {
-    if (!this.images.has(name.toLowerCase())) return;
+    if (!this.images.has(fold(name))) return;
     this._dropImage(name);
     const p = this.m.stringToNewUTF8(name);
     this.m._fd_image_close(p);
@@ -223,7 +239,12 @@ export class DuckDB {
     const path = `/${encodeURIComponent(name)}.duckdb`;
     if (this.files.has(name)) this.closeFile(name);
     this.m.FS.writeFile(path, bytes);
-    this.exec(`attach '${path.replaceAll("'", "''")}' as ${quote(name)} (read_only)`);
+    try {
+      this.exec(`attach '${path.replaceAll("'", "''")}' as ${quote(name)} (read_only)`);
+    } catch (e) {
+      this.m.FS.unlink(path);
+      throw e;
+    }
     const r = this.query(
       `select schema_name, table_name, string_agg(column_name, chr(10) order by column_index) from duckdb_columns() where database_name = '${name.replaceAll("'", "''")}' and not internal group by all order by all`,
     );
@@ -232,9 +253,11 @@ export class DuckDB {
     const tables = Array.from({ length: r.rowCount }, (_, i) => ({ schema: cell(0, i), name: cell(1, i), columns: cell(2, i).split("\n") }));
     for (const t of tables) {
       try {
-        if (this.images.has(t.name.toLowerCase())) throw new DuckDBError(`facetful has a table called ${t.name}`);
-        this.exec(`create or replace view ${quote(t.name)} as select * from ${quote(name)}.${quote(t.schema)}.${quote(t.name)}`);
-        this.views.add(t.name);
+        const key = fold(t.name);
+        if (this.images.has(key)) throw new DuckDBError(`facetful has a table called ${t.name}`);
+        if (this.views.has(key)) throw new DuckDBError(`there is a table called ${t.name} in an open file already (${this.views.get(key)})`);
+        this.exec(`create view ${quote(t.name)} as select * from ${quote(name)}.${quote(t.schema)}.${quote(t.name)}`);
+        this.views.set(key, name);
       } catch (e) {
         // facetful has a table of that name, which stays what it means; or
         // it is a view that does not work here. By its full name it is still
@@ -248,11 +271,11 @@ export class DuckDB {
   }
 
   _dropView(name) {
-    if (this.views.delete(name)) this.exec(`drop view ${quote(name)}`);
+    if (this.views.delete(fold(name))) this.exec(`drop view ${quote(name)}`);
   }
 
   closeFile(name) {
-    for (const t of this.files.get(name) ?? []) this._dropView(t.name);
+    for (const [key, file] of this.views) if (file === name) this._dropView(key);
     this.exec(`detach ${quote(name)}`);
     this.m.FS.unlink(`/${encodeURIComponent(name)}.duckdb`);
     this.files.delete(name);
@@ -282,6 +305,7 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
         else if (cmd === "columns") out = { read: db.columns(data.sql, data.schemas) };
         else if (cmd === "createTable") db.createTable(data.name, data.rows, data.columns, data.schema);
         else if (cmd === "openImage") db.openImage(data.name, data.source, data.options);
+        else if (cmd === "dropTable") db.dropTable(data.name);
         else if (cmd === "openFile") out = { tables: db.openFile(data.name, new Uint8Array(data.buffer)) };
         else if (cmd === "closeFile") db.closeFile(data.name);
         else if (cmd === "memory") out = { wasmBytes: db.m.HEAPU8.byteLength };
@@ -291,7 +315,9 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
         } else throw new Error(`unknown command '${cmd}'`);
         postMessage({ id, ok: true, elapsedMs: performance.now() - t, ...out }, transfer);
       } catch (e) {
-        postMessage({ id, error: String(e?.message ?? e), isQueryError: e instanceof DuckDBError });
+        // a trap, or JavaScript's stack used up inside it: DuckDB was left half way
+        const fatal = e instanceof WebAssembly.RuntimeError || e instanceof RangeError;
+        postMessage({ id, error: String(e?.message ?? e), isQueryError: e instanceof DuckDBError, ...(fatal && { fatal }) });
       }
     });
   };

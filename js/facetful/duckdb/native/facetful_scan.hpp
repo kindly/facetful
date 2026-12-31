@@ -118,6 +118,10 @@ struct Image {
 		Cursor c {head->data(), head->data() + head->size()};
 		if (c.Text(4) != "FCT1") throw InvalidInputException("not a .facetful image");
 		idx_t header_len = c.Get<uint32_t>();
+		if (header_len > head->size()) { // many columns, or long names
+			head = Read(0, header_len);
+			c = {head->data() + 8, head->data() + head->size()};
+		}
 		auto version = c.Get<uint16_t>();
 		if (version != 1) throw InvalidInputException(version == 2 ? "a packed facetful image: unpack it first" : "facetful image: unknown version");
 		c.Get<uint16_t>();
@@ -160,7 +164,9 @@ struct Image {
 		idx_t group_header = Pad(4 + ncols * 16);
 		for (idx_t g = 0; g < ngroups; g++) {
 			Group group;
-			idx_t seg = f.Get<uint64_t>() + group_header;
+			idx_t seg = f.Get<uint64_t>();
+			if (seg > size) throw InvalidInputException("facetful image: truncated");
+			seg += group_header;
 			group.first_row = rows;
 			group.rows = f.Get<uint32_t>();
 			for (idx_t i = 0; i < ncols; i++) {
@@ -192,7 +198,7 @@ struct Image {
 	}
 
 	Bytes Read(idx_t at, idx_t len) {
-		if (at + len > source->Size()) throw InvalidInputException("facetful image: truncated");
+		if (at > source->Size() || len > source->Size() - at) throw InvalidInputException("facetful image: truncated");
 		auto b = make_shared_ptr<vector<data_t>>(len);
 		if (len) source->ReadAt(at, len, b->data());
 		bytes_read += len;
@@ -201,8 +207,11 @@ struct Image {
 	}
 
 	Bytes Segment(idx_t at, idx_t len) {
+		if (!len) return make_shared_ptr<vector<data_t>>();
 		auto have = segments.find(at);
 		if (have != segments.end()) {
+			// what a scan relies on is the length it asked for
+			if (have->second->second->size() != len) throw InvalidInputException("facetful image: two segments overlap");
 			recent.splice(recent.begin(), recent, have->second);
 			return have->second->second;
 		}
@@ -545,8 +554,7 @@ static void Next(ClientContext &, TableFunctionInput &in, DataChunk &out) {
 			if (IsVirtualColumn(s.columns[i])) continue;
 			auto &seg = g.cols[s.columns[i]];
 			s.held[i].a = image.Segment(seg.at, seg.len[0]);
-			if (seg.len[1]) s.held[i].b = image.Segment(seg.at + seg.len[0], seg.len[1]);
-			else s.held[i].b = make_shared_ptr<vector<data_t>>();
+			s.held[i].b = image.Segment(seg.at + seg.len[0], seg.len[1]);
 			if (seg.nulls) s.held[i].valid = image.Segment(seg.at + seg.len[0] + seg.len[1], seg.len[2]);
 		}
 		s.ready = true;

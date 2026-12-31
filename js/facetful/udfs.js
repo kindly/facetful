@@ -32,10 +32,11 @@ function duckRegExp(pattern, options, global = false) {
   let flags = "u";
   let dot = "[^\\n]";
   for (const o of options) {
-    if (o === "i") flags += "i";
+    if (o === "i") flags = flags.replace("i", "") + "i";
+    else if (o === "c") flags = flags.replace("i", ""); // of the two the last holds
     else if (o === "s") dot = "[^]";
     else if (o === "g" && global) flags += "g";
-    else if (o !== "c") pass(`the option '${o}'`);
+    else pass(`the option '${o}'`);
   }
   let out = "";
   let inClass = false;
@@ -120,9 +121,13 @@ export const udfs = [
       const [s, p, r, f] = args;
       for (let i = 0; i < len; i++) {
         const repl = at(r, i);
+        // (RE2 stops at such a one, with what it had until there)
+        if (/\\([^\d\\]|$)/.test(repl.replaceAll("\\\\", ""))) throw Object.assign(new Error(`the replacement '${repl}' is not supported`), { unsupported: true });
+        const refs = [...repl.replaceAll("\\\\", "").matchAll(/\\(\d)/g)].map((m) => +m[1]);
         let end = -1; // of the last match: RE2 takes no empty one right after it
-        out.values[i] = at(s, i).replace(duckRegExp(at(p, i), f ? at(f, i) : "", true), (m, ...groups) => {
-          const start = groups.find((x) => typeof x === "number");
+        out.values[i] = at(s, i).replace(duckRegExp(at(p, i), f ? at(f, i) : "", true), (m, ...rest) => {
+          const start = rest.at(-2), groups = rest.slice(0, -2); // then the whole text
+          if (refs.some((k) => k > groups.length)) return m; // no such group: nothing is replaced
           if (m === "" && start === end) return "";
           end = start + m.length;
           return repl.replace(/\\(\d|\\)/g, (_, d) => (d === "\\" ? d : d === "0" ? m : (groups[d - 1] ?? "")));
@@ -151,7 +156,7 @@ export const udfs = [
         for (let i = 0; i < len; i++) {
           const keys = parsePath(at(path, i));
           let v;
-          try { v = JSON.parse(doc.values[i]); } catch { out.values[i] = null; continue; }
+          try { v = JSON.parse(at(doc, i)); } catch { out.values[i] = null; continue; }
           for (const k of keys) { if (v == null) break; v = v[k]; }
           out.values[i] = v == null ? null : typeof v === "object" ? JSON.stringify(v) : String(v);
         }
@@ -217,7 +222,7 @@ export const udfs = [
         const zone = literal(tz);
         let f = fmts.get(zone);
         if (!f) fmts.set(zone, (f = new Intl.DateTimeFormat("sv-SE", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })));
-        for (let i = 0; i < len; i++) out.values[i] = f.format(ts.values[i]);
+        for (let i = 0; i < len; i++) out.values[i] = f.format(at(ts, i));
       };
     })(),
   },
@@ -252,7 +257,7 @@ export const udfs = [
         let dn = names.get(locale);
         if (!dn) names.set(locale, (dn = new Intl.DisplayNames([locale], { type: "region" })));
         for (let i = 0; i < len; i++) {
-          const code = args[0].values[i].toUpperCase();
+          const code = at(args[0], i).toUpperCase();
           try { out.values[i] = /^[A-Z]{2}$/.test(code) ? dn.of(code) : null; } catch { out.values[i] = null; }
         }
       };
@@ -271,13 +276,13 @@ export const udfs = [
           const [locale, style] = spec.split(":");
           fmts.set(spec, (f = new Intl.NumberFormat(locale, style === "compact" ? { notation: "compact", maximumFractionDigits: 1 } : { maximumFractionDigits: 1 })));
         }
-        for (let i = 0; i < len; i++) out.values[i] = f.format(args[0].values[i]);
+        for (let i = 0; i < len; i++) out.values[i] = f.format(at(args[0], i));
       };
     })(),
   },
   // --- Unicode and URLs -------------------------------------------------------
   // unaccent('Zürich') -> 'Zurich' : NFD then strip combining marks (\p{M} — the regex class wasm can't afford)
-  { name: "unaccent", signature: { params: ["text"], returns: "text" }, fn: (args, len, out) => { for (let i = 0; i < len; i++) out.values[i] = args[0].values[i].normalize("NFD").replace(/\p{M}+/gu, ""); } },
+  { name: "unaccent", signature: { params: ["text"], returns: "text" }, fn: (args, len, out) => { for (let i = 0; i < len; i++) out.values[i] = at(args[0], i).normalize("NFD").replace(/\p{M}+/gu, ""); } },
   // url_host('https://www.eia.gov/x?y') -> 'www.eia.gov' (null when not a URL)
   { name: "url_host", signature: { params: ["text"], returns: "text", perRow: true }, fn: (s) => { try { return new URL(s).hostname; } catch { return null; } } },
   // --- geography ---------------------------------------------------------------

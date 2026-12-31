@@ -770,8 +770,9 @@ export class Engine {
    *  one dictionary GROUP BY key, count/sum items, any WHERE) run fused —
    *  masks and lanes shared, one lean pass each — and the rest run in order.
    *  Returns one result per statement; a failing statement throws a
-   *  QueryError naming its index. */
-  queryBatch(tableHandle, sqls, { dictText = false } = {}, probe) {
+   *  QueryError naming its index. With `partial` one that is only not
+   *  supported does not: its place holds { unsupported, message }. */
+  queryBatch(tableHandle, sqls, { dictText = false, partial = false } = {}, probe) {
     if (dictText !== false && dictText !== true && dictText !== "all") throw new Error(`dictText: expected true, false or "all", got ${JSON.stringify(dictText)}`);
     const bytes = this.enc.encode(sqls.join("\0"));
     const p = u32(this.w.alloc(bytes.byteLength));
@@ -792,6 +793,10 @@ export class Engine {
       try {
         out.push(this._readOutcome(handles[i]));
       } catch (e) {
+        if (partial && e.unsupported) {
+          out.push({ unsupported: true, message: e.message });
+          continue;
+        }
         failed = new QueryError(`statement ${i}: ${e.message}`);
         failed.unsupported = !!e.unsupported;
         for (let j = i + 1; j < n; j++) this.w.outcome_free(handles[j]); // free the rest, then fail

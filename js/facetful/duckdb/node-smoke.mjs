@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { instantiate } from "../core.js";
+import { udfs } from "../udfs.js";
 import { DuckDB, DuckDBError } from "./worker.js";
 
 const root = new URL("../../../", import.meta.url);
@@ -64,6 +65,25 @@ for (const sql of [
 }
 console.log(`${n} queries, the same in both`);
 
+// the ready-made functions of DuckDB's names, over a column and over a
+// literal; one the browser would read otherwise is left to DuckDB
+for (const u of udfs) facetful.registerFunction(u.name, u.signature, u.fn);
+let left = 0;
+for (const f of [
+  ...["'\\1'", "'[\\1]'", "'[\\2]'", "'\\0\\0'", "'\\\\1'", "'x'", "''", "'\\'", "'\\q'"].flatMap((r) => ["'(_)'", "'_'", "'(_)(z)?'", "'(?:_)'"].flatMap((p) => ["", ", 'g'"].map((g) => `regexp_replace(#, ${p}, ${r}${g})`))),
+  ...["", "i", "c", "ic", "ci", "ici", "s", "x"].map((o) => `regexp_matches(#, 'COUNTRY', '${o}')`),
+  "regexp_extract(#, '_(1)(z)?', 1)", "regexp_extract(#, '_(1)(z)?', 2)", "regexp_extract(#, '_(1)')", "regexp_extract(#, 'z')",
+]) for (const x of ["country", "'country_1_1'"]) {
+  const sql = `select id, ${f.replace("#", x)} as v from t where id < 40 order by id`;
+  let own;
+  try { own = facetful.query(handle, sql); } catch (e) { assert.ok(e.unsupported, `${sql}: ${e.message}`); left++; continue; }
+  assert.deepEqual(rows(own), rows(duckdb.query(sql)), sql);
+}
+assert.ok(left > 0 && left < 60, `${left} left to DuckDB`);
+for (const [f, want] of [["unaccent('Zürich')", "Zurich"], ["country_name('de')", "Germany"], ["format_number(1234.5, 'en-US')", "1,234.5"], ["json_extract_string('{\"a\": 1}', '$.a')", "1"], ["to_tz(timestamp '2020-01-01 00:00:00', 'UTC')", "2020-01-01 00:00:00"]]) {
+  assert.deepEqual(rows(facetful.query(handle, `select id, ${f} as v from t where id < 3 order by id`)), [[0, want], [1, want], [2, want]], f);
+}
+
 // what DuckDB has and facetful does not, and how its types leave
 const r = duckdb.query(`select 1::hugeint as h, 1.5::decimal(9, 2) as d, [1, 2] as l, {'a': 1} as s, interval 1 day as i, time '10:00' as t,
   timestamp '1969-12-31 23:59:59.9995' as ts, timestamptz '2020-01-01 00:00:00+00' as tz, date '2020-01-01' as dd, true as b, null as n, sum(9007199254740993) as big, 'a'::enum('a') as e`);
@@ -74,7 +94,7 @@ assert.equal(duckdb.query("select * from (values ('a', 1), ('b', 2)) v(k, n) uni
 assert.equal(duckdb.query("pivot t on fuel using count(*) group by status").rowCount, duckdb.query("select count(distinct status) from t").columns[0].values[0]);
 
 // only queries: the copy stays what facetful holds
-for (const sql of ["delete from t", "drop table t", "create table x as select 1", "update t set id = 0", "select 1; select 2", "attach 'x' as y", "copy t to '/x.csv'", "set threads = 1"]) {
+for (const sql of ["create table z as pivot t on fuel using count(*)", "explain analyze create table z as pivot t on fuel using count(*)", "copy (pivot t on fuel using count(*)) to '/x'", "explain analyze delete from t", "explain delete from t", "delete from t", "drop table t", "create table x as select 1", "update t set id = 0", "select 1; select 2", "attach 'x' as y", "copy t to '/x.csv'", "set threads = 1"]) {
   assert.throws(() => duckdb.query(sql), DuckDBError, sql);
 }
 assert.equal(duckdb.query("select count(*) from t").columns[0].values[0], 200000);

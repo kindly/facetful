@@ -30,6 +30,7 @@ node js/facetful/modules-smoke.mjs       # the auto build against full and lite,
 # together in the browser, reading images and with copies
 node js/facetful/duckdb/node-smoke.mjs
 node js/facetful/duckdb/image-smoke.mjs
+node js/facetful/tier-smoke.mjs          # the two workers: what goes where, and when one stops
 for build in full sql lite auto; do node js/facetful/browser-duckdb-smoke.mjs $build; done
 node js/facetful/browser-duckdb-smoke.mjs auto copy
 
