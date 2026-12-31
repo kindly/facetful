@@ -7,6 +7,7 @@ After that `./link.sh <work dir>` relinks without compiling DuckDB again.
 
 | file | |
 |---|---|
+| `versions.sh` | the DuckDB and compiler versions, and the hash of each download |
 | `cuts.patch` | what is taken out of DuckDB to make it small |
 | `ext.cmake` | the extensions built in: core functions and Parquet |
 | `bridge.cpp` | the C functions `../worker.js` calls |

@@ -174,6 +174,13 @@ async function main() {
       assert.deepEqual(rows(await db.query("select count(*) from owners")), [[500]]);
       return db;
     },
+    "DuckDB fails inside": async () => {
+      const db = await open({ one: { a: [1], b: [0] } });
+      // a bug of DuckDB's (1.5.5 has it too), after which it answers nothing
+      await rejects(db.query("select (0, 0) < any(select a, b from one)", up), /INTERNAL/, "its bug");
+      assert.deepEqual(rows(await db.query("select [a] from one")), [["[1]"]], "the next query");
+      return db;
+    },
     "a worker that does not start, then one that does": async () => {
       let n = 0;
       const real = new URL("./duckdb/worker.js", import.meta.url);

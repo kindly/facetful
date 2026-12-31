@@ -6,12 +6,11 @@ cd "$(dirname "$0")/.."
 
 TESTS=target/duckdb-build/src/test
 if [ ! -d $TESTS/sql ]; then
-  VERSION=$(sed -n 's/^DUCKDB=\(v[0-9.]*\);.*/\1/p' js/facetful/duckdb/native/build.sh)
-  TESTS=target/duckdb-tests-$VERSION/test
+  source js/facetful/duckdb/native/versions.sh
+  TESTS=target/duckdb-tests-$DUCKDB/test
   if [ ! -d $TESTS/sql ]; then
     rm -rf "${TESTS%/test}" && mkdir -p "${TESTS%/test}"
-    curl -fsSL "https://github.com/duckdb/duckdb/archive/refs/tags/$VERSION.tar.gz" |
-      tar xz -C "${TESTS%/test}" --strip-components=1 "duckdb-${VERSION#v}/test"
+    fetch_duckdb "${TESTS%/test}" "duckdb-${DUCKDB#v}/test"
   fi
 fi
 node tests/duckdb-suite/run.mjs $TESTS

@@ -315,8 +315,9 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
         } else throw new Error(`unknown command '${cmd}'`);
         postMessage({ id, ok: true, elapsedMs: performance.now() - t, ...out }, transfer);
       } catch (e) {
-        // a trap, or JavaScript's stack used up inside it: DuckDB was left half way
-        const fatal = e instanceof WebAssembly.RuntimeError || e instanceof RangeError;
+        // a trap, or JavaScript's stack used up inside it, leaves DuckDB half
+        // way; after an internal error it refuses every query itself
+        const fatal = e instanceof WebAssembly.RuntimeError || e instanceof RangeError || /^(INTERNAL|FATAL) Error/.test(e?.message);
         postMessage({ id, error: String(e?.message ?? e), isQueryError: e instanceof DuckDBError, ...(fatal && { fatal }) });
       }
     });

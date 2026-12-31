@@ -23,7 +23,7 @@ function cell(c, i) {
 }
 const iso = (ms, n) => { const d = new Date(ms); return Number.isNaN(+d) ? `time ${ms}` : d.toISOString().slice(0, d.getUTCFullYear() > 9999 ? 30 : n).replace("T", " "); };
 const table = (r) => Array.from({ length: r.rowCount }, (_, i) => r.columns.map((c) => cell(c, i)));
-const near = (a, b) => Object.is(a, b) || a === b || (typeof a === "number" && typeof b === "number" && Math.abs(a - b) <= 1e-11 * Math.max(Math.abs(a), Math.abs(b)));
+const near = (a, b) => Object.is(a, b) || a === b || (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-11 * Math.max(Math.abs(a), Math.abs(b)));
 const same = (a, b) => a.length === b.length && a.every((r, i) => r.length === b[i].length && r.every((v, j) => near(v, b[i][j])));
 const key = (r) => JSON.stringify(r.map((v) => (typeof v === "number" ? (Number.isFinite(v) ? +v.toPrecision(10) : String(v)) : v)));
 const sorted = (rows) => rows.map((r) => [key(r), r]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map((x) => x[1]);
@@ -170,17 +170,17 @@ function asExpected(got, r) {
   const text = (v) => (v === null ? "NULL" : v === "" ? "(empty)" : v === true ? "true" : v === false ? "false" : String(v).replaceAll("\0", "\\0"));
   // 0044-03-15 (BC) is the year -43
   const bc = (w) => w.replace(/^(\d+)(-\d\d-\d\d) \(BC\)( .*)?$/, (_, y, md, t) => `-${String(y - 1).padStart(6, "0")}${md}${t ?? ""}`);
-  const eq = (v, w) => {
+  const eq = (v, w, j) => {
     if (/\(BC\)/.test(w) && typeof v === "string" && bc(w).startsWith(v.replace(/\.0*$/, ""))) return true;
     if (/^-?infinity$/.test(w) && /^time /.test(v)) return true;
     const t = text(v);
     if (t === w || t.replaceAll("\n", "\\n") === w) return true;
     if (typeof v === "boolean") return w === String(+v) || w.toLowerCase() === t;
-    if (typeof v === "number") { const n = w === "true" ? 1 : w === "false" ? 0 : Number(w); return n === v || (Number.isNaN(v) && /^-?nan$/i.test(w)) || Math.abs(n - v) <= 0.011 * Math.abs(n) * (r.types.includes("R") ? 1 : 1e-4) + 1e-12 || (/^-?inf/i.test(w) && !Number.isFinite(v)); }
+    if (typeof v === "number") { const n = w === "true" ? 1 : w === "false" ? 0 : Number(w); return n === v || (Number.isNaN(v) && /^-?nan$/i.test(w)) || (Number.isFinite(n) && Math.abs(n - v) <= 0.011 * Math.abs(n) * (r.types[j] === "R" ? 1 : 1e-4) + 1e-12) || (/^-?inf/i.test(w) && v === (w[0] === "-" ? -Infinity : Infinity)); }
     if (/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}$/.test(t)) return Math.abs(Date.parse(t.replace(" ", "T") + "Z") - Date.parse(w.replace(/[+-]\d\d$/, "").replace(" ", "T").replace(/(\.\d{3})\d+/, "$1") + (w.includes(":") ? "Z" : ""))) < 2;
     return /^time /.test(t) || v !== null && typeof v === "string" && Number.isFinite(+v) && v.trim() !== "" && +v === +w;
   };
-  const all = (a, b) => a.length === b.length && a.every((x, i) => x.length === b[i].length && x.every((v, j) => eq(v, b[i][j])));
+  const all = (a, b) => a.length === b.length && a.every((x, i) => x.length === b[i].length && x.every((v, j) => eq(v, b[i][j], j)));
   if (all(got, want)) return ["match"];
   if (got.length === want.length) {
     want = want.map((r) => r.map((w, j) => (typeof got[0][j] === "boolean" && /^[01]$/.test(w) ? (w === "1" ? "true" : "false") : w)));

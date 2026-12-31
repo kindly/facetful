@@ -428,6 +428,8 @@ select kind, n from t group by *
 select typeof(1::tinyint + 1)
 select timestamp '2020-01-01 00:00:00.123456'
 -- refused, and wrong in DuckDB too
+select -d from t
+select -ts from t
 select 1::tinyint + 127::tinyint
 select 2147483647 + 1
 select 100000 * 100000

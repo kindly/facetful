@@ -6,7 +6,8 @@
 //     --out FILE   every result, a JSON line each
 //     --update     rewrite known.txt (or known-small.txt) from this run
 //
-// Exits 1 for a wrong answer that is not in known.txt.
+// Exits 1 for a wrong answer or a stopped file that is not in known.txt, and
+// when far fewer queries match than should: a run that tested nothing is no pass.
 import { fork } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -27,6 +28,7 @@ const files = (given.length ? given : RELEVANT).map((d) => join(root, d)).filter
 const results = [], skipped = [], broken = [];
 let next = 0;
 const LIMIT = 60_000;
+const LEAST = small ? 20000 : 2800; // queries that match, over the default folders
 await Promise.all(Array.from({ length: Math.min(12, availableParallelism(), files.length) }, async () => {
   while (next < files.length) {
     const child = fork(fileURLToPath(new URL("./worker.mjs", import.meta.url)), [small ? "small" : "facetful"], { stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: ["--max-old-space-size=4096"] });
@@ -64,10 +66,16 @@ console.log(`${files.length} files (${skipped.length} need what is not here, ${b
 for (const [k, n] of count(results, (r) => r.result)) console.log(`${String(n).padStart(7)}  ${k}`);
 const wrong = results.filter((r) => r.result === "wrong");
 const fresh = wrong.filter((r) => !known.has(id(r)));
+const stopped = (b) => `${b.path}\tstopped`;
+const freshBroken = broken.filter((b) => !known.has(stopped(b)));
+const matched = results.filter((r) => r.result === "match").length;
+const few = !given.length && matched < LEAST;
 if (update) {
-  writeFileSync(knownFile, "# Wrong answers known and accepted: file, hash of the query, why\n" + [...new Map(wrong.map((r) => [id(r), `${id(r)}\t${known.get(id(r)) || "?"}`])).values()].join("\n") + "\n");
+  writeFileSync(knownFile, "# Wrong answers known and accepted: file, hash of the query, why\n" + [...new Map([...wrong.map(id), ...broken.map(stopped)].map((k) => [k, `${k}\t${known.get(k) || "?"}`])).values()].join("\n") + "\n");
 }
 for (const b of broken.slice(0, 15)) console.log(`stopped: ${b.path}: ${b.why.split("\n")[0]}`);
 if (!update) for (const r of fresh.slice(0, 40)) console.log(`\n${r.path}:${r.line} ${r.why}\n  ${r.sql.replace(/\s+/g, " ").slice(0, 300)}\n  got  ${r.got ?? ""}\n  want ${r.want ?? ""}`);
 console.log(`\n${wrong.length} wrong, ${wrong.length - fresh.length} of them known`);
-process.exit(!update && fresh.length ? 1 : 0);
+if (freshBroken.length) console.log(`${freshBroken.length} files stopped that did not before`);
+if (few) console.log(`only ${matched} match, of ${LEAST} or more`);
+process.exit((!update && (fresh.length || freshBroken.length)) || few ? 1 : 0);

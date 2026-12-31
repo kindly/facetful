@@ -694,7 +694,7 @@ impl<'a> Binder<'a> {
                 }
                 let ty = match op {
                     UnOp::Neg => {
-                        if !b.ty().numeric() {
+                        if !b.ty().numeric() || matches!(b.ty(), Ty::Date | Ty::Timestamp) {
                             return Err(Diagnostic::new(
                                 format!("'-' needs a number, this is {}", b.ty().name()),
                                 *span,

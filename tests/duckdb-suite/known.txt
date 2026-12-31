@@ -1,2 +1,3 @@
 # Differences known and accepted: file, hash of the query, why
 sql/function/string/regex_extract.test	e64df59214	a NULL group is '' in DuckDB; a function with a NULL argument is NULL here
+sql/subquery/any_all/test_row_comparison_any_all.test	stopped	an internal error of DuckDB's own on BIGINT columns, which ends that database (1.5.5 has it too)

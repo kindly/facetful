@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 BUDGET_BR=${BUDGET_BR:-3500000} # 3.5 MB brotli: what a page downloads
 DIR=js/facetful/duckdb
 
-sources() { (cd $DIR/native && sha256sum build.sh link.sh bridge.cpp facetful_scan.hpp cuts.patch ext.cmake); }
+sources() { (cd $DIR/native && sha256sum versions.sh build.sh link.sh bridge.cpp facetful_scan.hpp cuts.patch ext.cmake); }
 outputs() { (cd $DIR && sha256sum duckdb.wasm duckdb.mjs); }
 state() { sources; outputs; }
 

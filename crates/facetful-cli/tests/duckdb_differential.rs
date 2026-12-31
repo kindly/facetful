@@ -180,11 +180,16 @@ const QUERIES: &[&str] = &[
 ];
 
 fn no_duckdb() -> bool {
-    let none = Command::new("duckdb").arg("--version").output().is_err();
-    if none {
+    let Ok(out) = Command::new("duckdb").arg("--version").output() else {
+        // (a job that compares nothing must not pass)
+        assert!(std::env::var_os("CI").is_none(), "duckdb is not on PATH: scripts/duckdb-cli.sh fetches it");
         eprintln!("skipping: duckdb not on PATH");
-    }
-    none
+        return true;
+    };
+    // other versions answer some of these otherwise (x // 0, round)
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(version.starts_with("v1.5."), "these tests need DuckDB 1.5, not {version}: scripts/duckdb-cli.sh fetches it");
+    false
 }
 
 fn scratch(name: &str) -> PathBuf {
