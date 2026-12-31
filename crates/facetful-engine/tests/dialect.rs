@@ -345,3 +345,26 @@ fn refusals() {
         assert!(!d.unsupported, "{}", d.render(sql));
     }
 }
+
+/// The first value in row order that is not NULL, exactly: whole numbers do
+/// not go through a double, and booleans are allowed.
+#[test]
+fn any_value_is_the_first_that_is_not_null() {
+    let run = |sql: &str| {
+        let mut r = run_query(&mut table(), sql).unwrap_or_else(|d| panic!("{}", d.render(sql)));
+        r.ensure_rows();
+        r.rows
+    };
+    assert_eq!(
+        run("select region, any_value(year), any_value(capacity) from t group by region order by region"),
+        [
+            vec![Val::text("asia"), Val::Int(2003), Val::Float(4.0)],
+            vec![Val::text("eu"), Val::Int(2000), Val::Float(1.0)],
+            vec![Val::text("us"), Val::Int(2001), Val::Float(2.0)],
+        ]
+    );
+    // the first row left has no capacity; the next is in another row group
+    assert_eq!(run("select any_value(capacity), any_value(region) from t where year = 2004"), [[Val::Float(10.0), Val::text("us")]]);
+    assert_eq!(run("select any_value(9007199254740992 + year - 2000), any_value(year > 2001) from t where year = 2001"), [[Val::Int(9007199254740993), Val::Bool(false)]]);
+    assert_eq!(run("select any_value(year) from t where year < 0"), [[Val::Null]]);
+}

@@ -47,6 +47,8 @@ const QUERIES: &[&str] = &[
     "select count(*) as n from t where country in (select country from dim where country_rows > 500) or id in (select id from t where capacity > 290)",
     "select count(*) as n from t where upper(country) in (select upper(country) from dim where country_rows > 500)",
     "select count(*) as n from t f where f.id in (select id from t where capacity > 290) and f.fuel <> 'fuel_0'",
+    // any_value of what is one value in each group (DuckDB's threads may each see another first)
+    "select t.country, any_value(d.country_rows) as r, any_value(d.country_mw) as mw, any_value(t.country) as c from t join dim d on t.country = d.country group by t.country order by t.country",
     // empty subqueries: IN / EXISTS are FALSE, NOT IN / NOT EXISTS TRUE
     "select count(*) as n from t where country in (select country from t where id < 0)",
     "select count(*) as n from t where country not in (select country from t where id < 0)",

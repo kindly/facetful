@@ -37,6 +37,8 @@ pub(super) enum AggAcc {
     Avg { sum: Vec<f64>, n: Vec<i64> },
     MinMaxNum { v: Vec<f64>, seen: Vec<bool>, is_min: bool, int: bool },
     MinMaxStr { v: Vec<Option<VStr>>, is_min: bool },
+    /// The first value of each group that is not NULL, in row order.
+    First(Vec<Val>),
     /// keeps every value; finish() selects — memory is O(group rows)
     Median(Vec<Vec<f64>>),
     /// sample stddev via (n, Σx, Σx²)
@@ -79,6 +81,7 @@ impl AggAcc {
                 }
             }
             "avg" => AggAcc::Avg { sum: Vec::new(), n: Vec::new() },
+            "any_value" => AggAcc::First(Vec::new()),
             "median" => AggAcc::Median(Vec::new()),
             "stddev" => AggAcc::Stddev { n: Vec::new(), sum: Vec::new(), sumsq: Vec::new() },
             "group_concat" | "string_agg" => {
@@ -155,6 +158,7 @@ impl AggAcc {
                 seen.resize(n, false);
             }
             AggAcc::MinMaxStr { v, .. } => v.resize(n, None),
+            AggAcc::First(v) => v.resize(n, Val::Null),
             AggAcc::Median(v) => v.resize_with(n, Default::default),
             AggAcc::Stddev { n: c, sum, sumsq } => {
                 c.resize(n, 0);
@@ -356,6 +360,11 @@ impl AggAcc {
                     sets[g].insert(t);
                 }
             }),
+            (AggAcc::First(v), _) => for_kept!(|i, g| {
+                if v[g].is_null() {
+                    v[g] = lane_val(arg, i);
+                }
+            }),
             (AggAcc::Median(vs), _) => for_kept!(|i, g| {
                 if arg.is_valid(i) {
                     vs[g].push(arg.f64_at(i));
@@ -451,6 +460,7 @@ impl AggAcc {
                         // these have shape-generic arms above the fallback
                         AggAcc::DistinctCodes { .. }
                         | AggAcc::DistinctStr { .. }
+                        | AggAcc::First(_)
                         | AggAcc::Median(_)
                         | AggAcc::Stddev { .. }
                         | AggAcc::GroupConcat { .. } => unreachable!(),
@@ -515,7 +525,7 @@ impl AggAcc {
                     VV { data: Data::F64(Rc::new(v)), valid }
                 }
             }
-            other @ (AggAcc::MinMaxStr { .. } | AggAcc::Median(_) | AggAcc::Stddev { .. } | AggAcc::GroupConcat { .. }) => {
+            other @ (AggAcc::MinMaxStr { .. } | AggAcc::First(_) | AggAcc::Median(_) | AggAcc::Stddev { .. } | AggAcc::GroupConcat { .. }) => {
                 lanes_to_vv(n, ty, &mut |g| other.finish(g))
             }
         }
@@ -551,6 +561,7 @@ impl AggAcc {
             AggAcc::MinMaxStr { v, .. } => {
                 v[gid].as_ref().map(|s| Val::Text(s.clone())).unwrap_or(Val::Null)
             }
+            AggAcc::First(v) => v[gid].clone(),
             AggAcc::Median(vs) => {
                 let src = &vs[gid];
                 if src.is_empty() {

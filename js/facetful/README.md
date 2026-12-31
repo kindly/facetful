@@ -515,7 +515,7 @@ answer a few things DuckDB would call an error.)
   not; `rowid` starts at 0; a bad `CAST` is an error and `TRY_CAST` gives NULL;
   `"double quotes"` are names and `'single quotes'` text.
 - **Aggregates**: count, count(distinct), sum, avg, min, max, median, stddev,
-  string_agg / group_concat.
+  any_value (the first that is not NULL), string_agg / group_concat.
 - **Joins, CTEs, subqueries and user-defined functions** as above.
 - **Parameters**: `:name`, `@name`, `$name`, `?`, `?NNN`, passed as `params`.
   Each becomes the literal written in its place.

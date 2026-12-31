@@ -262,7 +262,22 @@ select id as x, mw as x from t where x < 5 order by id
 select id as x, mw as x, x + 100 as y from t order by id
 select id as x, count(*) as x from t group by id having x > 1
 select kind as k, count(*) as c from t group by k order by case when c > 1 then 0 else 1 end, k
+select any_value(kind) from t where kind = 'wind'
+select any_value(name), any_value(kind), any_value(mw), any_value(n), any_value(d), any_value(ts), any_value(n > 2) from t
+select kind, any_value(name), any_value(kind), any_value(mw), any_value(n), any_value(d), any_value(ts), any_value(n > 2) from t group by kind order by kind
+select n, any_value(name), any_value(mw) from t group by n order by n
+select kind, any_value(name) filter (where n > 2) as x, any_value(name || '!') from t where id > 5 group by all having any_value(id) > 6 order by any_value(id)
+select any_value(n), any_value(name) from t where id < 0
+select any_value(5), any_value('x'), any_value(null), any_value(1.5) from t
+select any_value(n * 9007199254740991) from t
+select any_value(9007199254740993 + id) from t where id = 1
+select kind, any_value(x) from (select kind, name as x from t order by id desc) group by kind order by kind
+select round(any_value(mw), 1), upper(any_value(name)), any_value(n) + 1 from t where mw < 1e9
 -- refused
+select typeof(any_value(n)), typeof(any_value(mw)), typeof(any_value(d)), typeof(any_value(n > 1)) from t
+select a.kind, any_value(b.name), any_value(a.name) from t a join t b on a.id = b.id group by a.kind order by a.kind
+select any_value(distinct kind) from t
+select kind, any_value(name order by id desc) from t group by kind order by kind
 select substr(name, 40, -39) from t
 select 'NaN'::double > 5, 'NaN'::double = 'NaN'::double, -0.0::double = 0.0
 select 1e15::double::text, 1e16::double::text, 123456789012345678::double::text, 1e-4::double::text, 1e-5::double::text, 1.5e-7::double::text, (1/3)::text, 1e300::double::text, (1/0)::text, (0/0)::text, (-0.0::double)::text, 1e17::double::text
@@ -288,7 +303,6 @@ select t.* from t order by id limit 2
 select id, substring(name, 1, 3), left(name, 2), right(name, 2) from t order by id
 select id, left(name, -1), right(name, -2), left(name, 0) from t order by id
 select median(n), stddev(n), variance(n), median(mw), stddev(mw) from t where mw < 1e9
-select any_value(kind) from t where kind = 'wind'
 select 9223372036854775807 from t limit 1
 select sum(id * 9007199254740991) from t
 select n from t union all select id from t
@@ -337,6 +351,7 @@ select kind, n from t group by *
 select typeof(1::tinyint + 1)
 select timestamp '2020-01-01 00:00:00.123456'
 -- refused, and wrong in DuckDB too
+select any_value(min(n)) from t
 select kind, sum(mw) as s from t group by kind order by sum(s)
 select sqrt(-1)
 select ln(0)
