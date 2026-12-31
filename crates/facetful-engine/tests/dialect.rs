@@ -267,6 +267,18 @@ fn aliases_in_where() {
     assert!(d.render(sql).contains("not allowed in WHERE"), "{}", d.render(sql));
 }
 
+/// The same inside an ORDER BY expression, not only as a whole key.
+#[test]
+fn aliases_in_order_by_expressions() {
+    assert_eq!(col("select region, count(*) as n from t group by region order by -n limit 2"), ["eu,5", "us,3"]);
+    assert_eq!(col("select region, count(*) as n, sum(capacity) as mw from t group by all order by coalesce(n, 0) * 1000 + mw desc limit 1").len(), 1);
+    // `year` is a column: inside an expression the alias does not hide it
+    assert_eq!(
+        col("select capacity as year from t order by year + 0"),
+        col("select capacity from t order by t.year"),
+    );
+}
+
 /// Column names match whatever their case, quoted or not, and the
 /// output takes the table's spelling (`select type` reads column `Type`).
 #[test]

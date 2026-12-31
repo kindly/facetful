@@ -247,6 +247,21 @@ select round(42.5, -1000), round(mw, -400) from t limit 1
 select id from t order by id offset 42949672960
 select kind from t where kind in (select kind from t) order by all
 select n, n % 3 as n from t where n is not null order by n, id
+select kind, sum(mw) as s from t group by kind order by -s, kind
+select kind, sum(mw) as s, count(*) as c from t group by all order by coalesce(s, 0) + c desc, kind
+select kind, sum(mw) filter (where id > 3) as s from t group by all order by coalesce(s, 0) desc, kind
+select id, mw as m, m * 2 as dbl from t order by coalesce(dbl, 0) + 1 desc, id
+select id, -mw as mw from t order by coalesce(mw, 0) + 0, id
+select -id as id from t order by id + 0
+select -id as id from t order by id
+select id as k, count(*) as id from t group by k order by k + 0
+select kind as k, count(*) as c from t group by k order by lower(k) nulls last, c
+select kind, max(mw) as s from t group by kind order by coalesce(sum(mw), 0) + coalesce(s, 0), kind
+select id as x, mw as x from t order by x + 0, id
+select id as x, mw as x from t where x < 5 order by id
+select id as x, mw as x, x + 100 as y from t order by id
+select id as x, count(*) as x from t group by id having x > 1
+select kind as k, count(*) as c from t group by k order by case when c > 1 then 0 else 1 end, k
 -- refused
 select substr(name, 40, -39) from t
 select 'NaN'::double > 5, 'NaN'::double = 'NaN'::double, -0.0::double = 0.0
@@ -322,6 +337,7 @@ select kind, n from t group by *
 select typeof(1::tinyint + 1)
 select timestamp '2020-01-01 00:00:00.123456'
 -- refused, and wrong in DuckDB too
+select kind, sum(mw) as s from t group by kind order by sum(s)
 select sqrt(-1)
 select ln(0)
 select ln(-1)

@@ -567,7 +567,8 @@ impl<'a> Binder<'a> {
                     }
                     select[idx - 1].expr.clone()
                 }
-                e => self.bind(e, true)?,
+                // inside an expression a column comes before an alias of its name
+                e => self.bind(&self.where_aliases(e, &q.select), true)?,
             };
             if is_aggregate && !of_groups(&b, &group_by) {
                 // which DuckDB allows after DISTINCT
@@ -719,7 +720,8 @@ impl<'a> Binder<'a> {
             Expr::Column(name, _)
                 if !self.schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)) && name != "rowid" =>
             {
-                match select.iter().position(|i| i.alias.as_ref() == Some(name)) {
+                // of two alike, the last
+                match select.iter().rposition(|i| i.alias.as_ref() == Some(name)) {
                     // which may read the aliases before it in turn
                     Some(i) => self.where_aliases(&select[i].expr, &select[..i]),
                     None => e.clone(),
@@ -1293,7 +1295,7 @@ fn having_aliases(e: &Expr, select: &[crate::sql::ast::SelectItem], grouped: &dy
     match e {
         Expr::Column(name, _) if !grouped(name) => select
             .iter()
-            .find(|i| i.alias.as_ref() == Some(name))
+            .rfind(|i| i.alias.as_ref() == Some(name))
             .map_or_else(|| e.clone(), |i| i.expr.clone()),
         Expr::Call { name, .. } if FUNCS.iter().any(|f| f.name == name && f.kind == FuncKind::Aggregate) => e.clone(),
         Expr::Call { name, args, span } => Expr::Call { name: name.clone(), args: args.iter().map(map).collect(), span: *span },
