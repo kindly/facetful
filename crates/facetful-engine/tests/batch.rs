@@ -267,16 +267,20 @@ fn facet_binding_matches_general_and_defers_coercions() {
         let expected = run_query(&mut table(), sql).unwrap();
         assert_eq!(rows_of(result), rows_of(expected), "{sql}");
     }
-    for predicate in [
-        "year = '2003'",
-        "region = 1",
-        "region in ('eu', 1)",
-        "year between '2001' and '2002'",
-        "upper(region) = 'US'",
-        "region in ('a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p')",
+    // (predicate, whether the general binder runs it: text beside a number is DuckDB's)
+    for (predicate, runs) in [
+        ("year = '2003'", true),
+        ("region = 1", false),
+        ("region in ('eu', 1)", false),
+        ("year between '2001' and '2002'", true),
+        ("upper(region) = 'US'", true),
+        ("region in ('a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p')", true),
     ] {
         let sql = format!("select count(*) from t where {predicate}");
         assert!(try_facets(&mut t, &[&sql], &mut NoCatalog, true).is_none(), "{sql}");
-        assert!(run_query(&mut table(), &sql).is_ok(), "{sql}");
+        match run_query(&mut table(), &sql) {
+            Ok(_) => assert!(runs, "{sql}"),
+            Err(d) => assert!(!runs && d.unsupported, "{}", d.render(&sql)),
+        }
     }
 }
