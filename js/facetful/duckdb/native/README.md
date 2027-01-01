@@ -9,7 +9,7 @@ After that `./link.sh <work dir>` relinks without compiling DuckDB again.
 |---|---|
 | `versions.sh` | the DuckDB and compiler versions, and the hash of each download |
 | `cuts.patch` | what is taken out of DuckDB to make it small |
-| `ext.cmake` | the extensions built in: core functions and Parquet |
+| `ext.cmake` | the extensions built in: core functions, Parquet and JSON |
 | `bridge.cpp` | the C functions `../worker.js` calls |
 | `facetful_scan.hpp` | reads `.facetful` images in place; knows nothing of the browser |
 | `size-by-function.py` | `<work dir>/build/duckdb.wasm`: where the bytes go |

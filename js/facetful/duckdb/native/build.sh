@@ -43,5 +43,5 @@ emcmake cmake ../src -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
   -DSMALLER_BINARY=1 -DDISABLE_THREADS=1 -DDISABLE_EXTENSION_LOAD=1 -DDISABLE_BUILTIN_HTTPLIB=1 \
   -DBUILD_SHELL=0 -DBUILD_UNITTESTS=0 -DENABLE_SANITIZER=0 -DENABLE_UBSAN=0 \
   -DDUCKDB_EXPLICIT_PLATFORM=wasm_eh -DOVERRIDE_GIT_DESCRIBE=$DUCKDB-0-g0000000000 -DDUCKDB_EXTENSION_CONFIGS="$HERE/ext.cmake" > cmake.log 2>&1 || { tail -40 cmake.log >&2; exit 1; }
-make -j"$(( $(nproc) > 12 ? 12 : $(nproc) ))" duckdb_static duckdb_generated_extension_loader core_functions_extension parquet_extension > make.log 2>&1 || { tail -40 make.log >&2; exit 1; }
+make -j"$(( $(nproc) > 12 ? 12 : $(nproc) ))" duckdb_static duckdb_generated_extension_loader core_functions_extension parquet_extension json_extension > make.log 2>&1 || { tail -40 make.log >&2; exit 1; }
 exec "$HERE/link.sh" "$W"

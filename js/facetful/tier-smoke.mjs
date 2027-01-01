@@ -4,7 +4,7 @@
 //
 //   node js/facetful/tier-smoke.mjs [name of a check]
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Worker as Thread, isMainThread, parentPort, workerData } from "node:worker_threads";
 
@@ -154,6 +154,167 @@ async function main() {
       }
       assert.deepEqual(rows(await db.query("select count(*) from one", up)), [[2]]);
       assert.equal((await db.query("explain analyze select count(*) from one", up)).rowCount, 1);
+      return db;
+    },
+    "tables made in SQL": async () => {
+      for (const build of ["full", "auto"]) {
+        const db = await open({ one: { x: [1, 2, 3] } }, { build });
+        const made = await db.query("-- big ones\ncreate table Big as select x, x * 10 as y from one where x > ? order by x;", { params: [1] });
+        assert.deepEqual([rows(made), made.engine, made.columns[0].name], [[[2]], "facetful", "Count"]);
+        const r = await db.query("select sum(y) as s from big", { engine: "facetful" });
+        assert.deepEqual(rows(r), [[50]], "in the other case, asked of the first table");
+        assert.deepEqual(rows(await db.query("select sum(y) from big", up)), [[50]], "read by DuckDB");
+        // one facetful cannot work out, from one that was made
+        const w = await db.query('create table "a b" as(select x, row_number() over (order by x desc) as rn, x, [x] as l from big)');
+        assert.equal(w.engine, "duckdb");
+        assert.match(w.reason, /./);
+        assert.deepEqual(rows(await db.query('select x, rn, x_1, l from "a b" order by x', { engine: "facetful" })), [[2, 2, 2, "[2]"], [3, 1, 3, "[3]"]]);
+        // what there is, and where it came from
+        const list = await db.tables();
+        assert.deepEqual(list.map((t) => [t.name, t.rows, t.engine]), [["one", 3, undefined], ["Big", 2, "facetful"], ["a b", 2, "duckdb"]]);
+        assert.equal(list[1].sql, "select x, x * 10 as y from one where x > 1 order by x;");
+        // replaced in another case, out of itself, with DuckDB's image of it
+        await rejects(db.query("create table BIG as select 1 as z"), /already.*REPLACE/, "a second of the name");
+        assert.equal((await db.query("create table if not exists big as select 1 as z")).rowCount, 0);
+        await db.query("create or replace temp table BIG as select y + 1 as y from big");
+        assert.deepEqual(rows(await db.query("select sum(y) from big")), [[52]]);
+        assert.deepEqual(rows(await db.query("select sum(y) from big", up)), [[52]]);
+        assert.deepEqual((await db.tables()).map((t) => t.name).sort(), ["BIG", "a b", "one"]);
+        // held to an engine
+        assert.equal((await db.query("create table d as select x from one", up)).engine, "duckdb");
+        await rejects(db.query("create table e as select [x] as l from one", { engine: "facetful" }), /./, "held to facetful");
+        await rejects(db.query("create table e as select 9007199254740993::hugeint as big"), /past 2\^53/, "one it would have to round");
+        await rejects(db.query("create table e as select nope from one"), /nope/, "a mistake");
+        assert.ok(!(await db.tables()).some((t) => t.name === "e"));
+        db.close();
+      }
+    },
+    "a table dropped is no name for another": async () => {
+      for (const strictTables of [false, true]) {
+        const db = await Facetful.open({ duckdb: { copy: true }, strictTables });
+        await db.load("one", image({ x: [1, 2, 3] }));
+        await db.query("create table Gone as select x from one where x = 1");
+        assert.deepEqual(rows(await db.query("select count(x) from gone", up)), [[1]]);
+        const h = await db.prepare("select x from gone", { table: "Gone" });
+        await db.query("drop table gone");
+        await rejects(db.query("select count(x) from gone"), /gone/, "facetful");
+        await rejects(db.query("select count(*) from one join GONE using (x)"), /gone/i, "a join");
+        await rejects(db.query("select count(x) from gone", up), /gone/, "DuckDB");
+        await rejects(db.query("select [x] from Gone"), /gone/i, "either");
+        await rejects(h.page(0, 1), /stale/, "a prepared result over it");
+        await h.close();
+        assert.equal((await db.query("select x as gone from one")).engine, "facetful", "a column of the name");
+        await rejects(db.query("drop table gone"), /no table/, "twice");
+        await db.query("drop table if exists gone; -- twice");
+        await db.query("create table GONE as select x from one where x > 1");
+        for (const engine of ["facetful", "duckdb"]) assert.deepEqual(rows(await db.query("select count(x) from Gone", { engine })), [[2]], "made again");
+        db.close();
+      }
+    },
+    "what SQL may not change": async () => {
+      const db = await open({ One: { x: [1, 2] } });
+      await db.openDuckDB("f", file());
+      for (const engine of [undefined, "duckdb"]) {
+        await rejects(db.query("create table one as select 1 as z", { engine }), /already/, "the page's");
+        await rejects(db.query("create or replace table one as select 1 as z", { engine }), /loaded by the page/, "the page's, replaced");
+        await rejects(db.query("create table t as select 1 as z", { engine }), /stands for/, "t");
+        await rejects(db.query("create table owners as select 1 as z", { engine }), /file/, "a file's");
+      }
+      await rejects(db.query("drop table one"), /loaded by the page/, "the page's, dropped");
+      await rejects(db.query("drop table owners"), /read only/, "a file's, dropped");
+      for (const sql of ["create table z (a int)", "create view v as select 1", "drop view v", "create or replace table if not exists z as select 1", "drop table a, b", "create table m.z as select 1", "drop table one cascade"]) {
+        await rejects(db.query(sql), /these run here/, sql);
+      }
+      await rejects(db.query("create table z as delete from one", up), /only queries/, "a write inside");
+      await rejects(db.query("create table z as select 1; drop table one", up), /one statement|single/i, "two at once");
+      assert.deepEqual(rows(await db.query("select count(x) from one")), [[2]]);
+      // the page may, and then it is a table a query made
+      await db.materialize("One", "select x from one where x = 1");
+      assert.deepEqual(rows(await db.query("select count(x) from one", { table: "One" })), [[1]]);
+      await db.load("One", image({ x: [7] }));
+      await rejects(db.query("drop table one"), /loaded by the page/, "loaded again");
+      assert.deepEqual(rows(await db.query("select x from one")), [[7]]);
+      return db;
+    },
+    "in order, in a batch and without waiting": async () => {
+      const db = await open({ one: { x: [1, 2, 3] } });
+      const [, , a, , b] = await db.query(["create table s as select x from one where x > 1", "create table s2 as select [x] as l from s", "select count(*) from s2", "create or replace table s as select x from s where x > 2", "select count(x) from s"]);
+      assert.deepEqual([rows(a), rows(b)], [[[2]], [[1]]]);
+      const all = [db.query("create table late as select [x] as l, x from one"), db.query("select count(x) from late where x > 2"), db.query("create table never as select nope from one").catch(() => "failed"), db.query("drop table late"), db.query("select count(x) from late").catch((e) => e.message)];
+      const [, n, failed, , gone] = await Promise.all(all);
+      assert.deepEqual([rows(n), failed], [[[1]], "failed"]);
+      assert.match(gone, /late/);
+      return db;
+    },
+    "memory of tables replaced and dropped": async () => {
+      const db = await open({ one: { x: Array.from({ length: 200_000 }, (_, i) => i * 7919 % 1000003) } });
+      const sql = "create or replace table r as select x, x + 1 as y, x + 2 as z from one";
+      for (let i = 0; i < 5; i++) await db.query(sql);
+      const { wasmBytes } = await db.memoryStats();
+      for (let i = 0; i < 40; i++) await db.query(i % 5 ? sql : "drop table r");
+      assert.equal((await db.memoryStats()).wasmBytes, wasmBytes);
+      assert.deepEqual(rows(await db.query("select count(y) from r")), [[200000]]);
+      return db;
+    },
+    "exports": async () => {
+      const db = await open({ one: { x: [1, 2] } });
+      const text = async (blob) => blob.text();
+      const odd = `select * from (values (1, 'a,b', 1.5::double, date '2020-01-02', timestamp '2020-01-02 03:04:05.678', true), (2, 'say "hi"' || chr(10) || 'é', 'nan', null, timestamp '1969-12-31 23:59:59.5', false), (null, '', 1e300, date '0044-03-15 (BC)', null, null), (4, null, -0.1, null, timestamp '2020-01-01', null)) v(n, "t ""x"", y", f, d, ts, b)`;
+      assert.equal(await text(await db.export(odd)), 'n,"t ""x"", y",f,d,ts,b\n1,"a,b",1.5,2020-01-02,2020-01-02 03:04:05.678,true\n2,"say ""hi""\né",NaN,,1969-12-31 23:59:59.500,false\n,"",1e+300,0044-03-15 (BC),,\n4,,-0.1,,2020-01-01 00:00:00,\n');
+      // DuckDB reads it as it was
+      await db.addFile("odd.csv", await (await db.export(odd)).arrayBuffer());
+      assert.deepEqual(rows(await db.query("from read_csv('odd.csv', allow_quoted_nulls = false)")), rows(await db.query(odd)));
+      await rejects(db.export("select 9007199254740993::hugeint as big", { format: "csv" }), /cast it to text/, "rounded");
+      const alone = await Facetful.open({ build: "lite" });
+      await alone.load("one", image({ x: [1, 2] }));
+      assert.equal(await text(await alone.export("select x from one where x > $n", { params: { n: 1 } })), "x\n2\n", "without DuckDB");
+      await rejects(alone.export("from one", { format: "json" }), /needs the DuckDB tier/, "json without it");
+      alone.close();
+
+      const nested = "select x, [x, 2] as l, {'a': x} as s, '{\"k\": [1]}'::json as j, null as n from one order by x";
+      assert.deepEqual(JSON.parse(await text(await db.export(nested, { format: "json" })))[1], { x: 2, l: [2, 2], s: { a: 2 }, j: { k: [1] }, n: null });
+      assert.equal((await text(await db.export(nested, { format: "ndjson" }))).trim().split("\n").length, 2);
+      assert.equal(await text(await db.export("select 1 as a where false", { format: "json" })).then((t) => JSON.parse(t).length), 0);
+      for (const sql of ["select 1) to '/x'; select (1", "drop table one", "select 1; select 2"]) await rejects(db.export(sql, { format: "json" }), /./, sql);
+      await rejects(db.export("from one", { format: "xlsx" }), /format/, "a format there is not");
+
+      // a .duckdb file, opened again beside what it came from
+      await db.query("create table \"it's\" as select x, x > 1 as big, 'it''s' as s from one");
+      await db.query("create table l as select [x] as l from one");
+      const all = await db.exportDuckDB();
+      const bytes = await all.arrayBuffer();
+      if (process.env.FACETFUL_KEEP) writeFileSync(process.env.FACETFUL_KEEP, new Uint8Array(bytes));
+      const { tables } = await db.openDuckDB("out", bytes);
+      assert.deepEqual(tables.map((t) => t.name).sort(), ["it's", "l", "one"]);
+      assert.deepEqual(rows(await db.query(`select * from out.main."it's" order by x`)), [[1, false, "it's"], [2, true, "it's"]]);
+      assert.deepEqual(rows(await db.query("select table_name, comment from duckdb_tables() where database_name = 'out' order by all", up)), [["it's", "select x, x > 1 as big, 'it''s' as s from one"], ["l", "select [x] as l from one"], ["one", null]]);
+      await (await db.duckdb()).closeFile("out");
+      assert.equal((await db.openDuckDB("few", await (await db.exportDuckDB({ tables: ["ONE"] })).arrayBuffer())).tables.length, 1);
+      await rejects(db.exportDuckDB({ tables: ["nope"] }), /no table called 'nope'/, "a name there is not");
+      return db;
+    },
+    "files of other kinds": async () => {
+      const db = await open({ one: { x: [1, 2] } });
+      const bytes = (s) => new TextEncoder().encode(s).buffer;
+      await db.addFile("sales.csv", bytes("region,n\nnorth,1\nsouth,2\nnorth,5\n"));
+      await db.addFile("x.json", bytes('[{"a": 1, "b": {"c": [1, 2]}}, {"a": 2}]'));
+      assert.deepEqual(rows(await db.query("select region, sum(n) from 'sales.csv' group by all order by all")), [["north", 6], ["south", 2]]);
+      const made = await db.query("create table sales as from 'sales.csv'");
+      assert.deepEqual([rows(made), made.engine], [[[3]], "duckdb"]);
+      assert.equal((await db.query("select region, count(*) as n from sales group by region", { table: "sales" })).engine, "facetful");
+      assert.deepEqual(rows(await db.query("select a, b.c[2], b->>'$.c[0]' from read_json('x.json') order by a")), [[1, 2, "1"], [2, null, null]]);
+      assert.deepEqual((await (await db.duckdb()).status()).files, ["sales.csv", "x.json"]);
+      await db.addFile("sales.csv", bytes("region,n\neast,1\n"));
+      assert.equal((await db.query("from 'sales.csv'")).rowCount, 1, "given again");
+      await (await db.duckdb()).closeFile("sales.csv");
+      await rejects(db.query("from read_csv('sales.csv')"), /sales.csv/, "taken away");
+      await rejects(db.addFile("../x", bytes("a")), /name/, "a path");
+      // the first thing there is
+      const empty = await open({});
+      await empty.addFile("n.csv", bytes("v\n3\n4\n"));
+      await empty.query("create table n as from 'n.csv'");
+      assert.deepEqual(rows(await empty.query("select sum(v) from n")), [[7]]);
+      empty.close();
       return db;
     },
     "the worker dies": async () => {

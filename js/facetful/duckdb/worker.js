@@ -270,6 +270,56 @@ export class DuckDB {
     return tables;
   }
 
+  /** A file of any kind, which a query reads by its name. */
+  addFile(name, bytes) {
+    this.m.FS.writeFile(`/${name}`, bytes);
+  }
+
+  removeFile(name) {
+    this.m.FS.unlink(`/${name}`);
+  }
+
+  // What `write` leaves in the file at `path`, and not the file.
+  _written(path, write) {
+    const { FS } = this.m;
+    try {
+      write();
+      return FS.readFile(path);
+    } finally {
+      for (const p of [path, `${path}.wal`]) if (FS.analyzePath(p).exists) FS.unlink(p);
+    }
+  }
+
+  /** The answer of one SELECT as JSON: an array, or with `lines` an object a
+   *  line. Lists, structs and JSON stay what they are. */
+  exportJson(sql, { lines = false } = {}) {
+    const path = "/facetful-export.json";
+    return this._written(path, () => {
+      const p = this.m.stringToNewUTF8(path);
+      try {
+        this._call((s) => this.m._fd_export_json(s, p, lines ? 0 : 1), sql);
+      } finally {
+        this.m._free(p);
+      }
+    });
+  }
+
+  /** Tables as a .duckdb file, each with `sql` (if any) as its comment. */
+  exportFile(tables) {
+    const path = "/facetful-export.duckdb", db = quote("facetful export");
+    return this._written(path, () => {
+      this.exec(`attach '${path}' as ${db}`);
+      try {
+        for (const { name, sql } of tables) {
+          this.exec(`create table ${db}.main.${quote(name)} as from ${quote(name)}`);
+          if (sql) this.exec(`comment on table ${db}.main.${quote(name)} is '${sql.replaceAll("'", "''")}'`);
+        }
+      } finally {
+        this.exec(`detach ${db}`);
+      }
+    });
+  }
+
   _dropView(name) {
     if (this.views.delete(fold(name))) this.exec(`drop view ${quote(name)}`);
   }
@@ -308,7 +358,12 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
         else if (cmd === "dropTable") db.dropTable(data.name);
         else if (cmd === "openFile") out = { tables: db.openFile(data.name, new Uint8Array(data.buffer)) };
         else if (cmd === "closeFile") db.closeFile(data.name);
-        else if (cmd === "memory") out = { wasmBytes: db.m.HEAPU8.byteLength };
+        else if (cmd === "addFile") db.addFile(data.name, new Uint8Array(data.buffer));
+        else if (cmd === "removeFile") db.removeFile(data.name);
+        else if (cmd === "exportJson" || cmd === "exportFile") {
+          out = { bytes: cmd === "exportJson" ? db.exportJson(data.sql, data) : db.exportFile(data.tables) };
+          transfer.push(out.bytes.buffer);
+        } else if (cmd === "memory") out = { wasmBytes: db.m.HEAPU8.byteLength };
         else if (cmd === "query") {
           out = { result: db.query(data.sql) };
           for (const c of out.result.columns) for (const v of [c.validity, c.values, c.offsets, c.bytes]) if (v) transfer.push(v.buffer);

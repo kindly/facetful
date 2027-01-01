@@ -224,14 +224,102 @@ export class Facetful {
    * persisted table is `materialize("x", "select … from t join dims d using (k)")`.
    */
   async materialize(name, sql, { table, persist, params } = {}) {
-    try {
-      return await this._call({ cmd: "materialize", name, sql, table, persist, params });
-    } catch (e) {
-      if (!e.unsupported) throw e;
-      const r = await this._up(e, sql, { table, params });
-      const { rows, bytes } = await this._call({ cmd: "compile", name, persist, rows: r.rowCount, columns: r.columns });
-      return { rows, bytes, elapsedMs: r.elapsedMs, engine: "duckdb" };
+    if (this._changes) await this._changes;
+    const { reason, ...made } = await this._make(name, sql, { table, persist, params });
+    return made;
+  }
+
+  // `create`: for SQL, which may not take just any name ("new", "replace" or "if")
+  async _make(name, sql, { table, persist, params, create, engine }) {
+    let r;
+    if (engine === "duckdb") {
+      if ((await this._call({ cmd: "mayCreate", name, create })).exists) return { exists: true };
+      sql = await this._bind(sql, params);
+      r = await (await this._tier('engine: "duckdb"')).run(sql, { table });
+    } else {
+      try {
+        return await this._call({ cmd: "materialize", name, sql, table, persist, params, create });
+      } catch (e) {
+        if (!e.unsupported || engine) throw e;
+        sql = e.sql ?? sql;
+        r = await this._up(e, sql, { table, params });
+      }
     }
+    const { rows, bytes } = await this._call({ cmd: "compile", name, sql, persist, create, rows: r.rowCount, columns: r.columns });
+    return { rows, bytes, elapsedMs: r.elapsedMs, engine: "duckdb", ...(r.reason && { reason: r.reason }) };
+  }
+
+  // CREATE TABLE … AS and DROP TABLE (`change`, from tableChange). Later calls
+  // wait for it, since what a name means depends on it.
+  _change(change, options) {
+    const p = (this._changes ?? Promise.resolve()).then(async () => {
+      const t0 = performance.now();
+      if (change.drop) {
+        await this._call({ cmd: "drop", ...change });
+        await (await this._duckdb?.catch(() => null))?.forget(change.name);
+        return new Result({ columns: [], rowCount: 0, stats: null, elapsedMs: performance.now() - t0 });
+      }
+      const { rows, exists, engine, reason } = await this._make(change.name, change.sql, { ...options, create: change.create });
+      const count = { name: "Count", kind: "int", values: Float64Array.of(rows ?? 0), validity: Uint8Array.of(1) };
+      return new Result({ columns: [count], rowCount: exists ? 0 : 1, stats: null, engine, reason, elapsedMs: performance.now() - t0 });
+    });
+    const settled = p.then(() => {}, () => {}).then(() => {
+      if (this._changes === settled) this._changes = null;
+    });
+    this._changes = settled;
+    return p;
+  }
+
+  /** The tables there are: [{ name, rows, columns: [{ name, kind }] }], and of
+   *  those a query made (materialize, CREATE TABLE … AS) its `sql`, with the
+   *  parameters in it, and the `engine` that answered. */
+  async tables() {
+    await this._changes;
+    return (await this._call({ cmd: "tables" })).tables;
+  }
+
+  /**
+   * The answer of a query as a file, in a Blob: `format` "csv" (no DuckDB
+   * needed), "json" (an array of objects) or "ndjson" (an object a line), which
+   * DuckDB writes. The other options are `query`'s.
+   */
+  async export(sql, { format = "csv", table, params, engine } = {}) {
+    await this._changes;
+    if (format === "csv") return (await import("./export.js")).csv(await this.query(sql, { table, params, engine }));
+    if (format !== "json" && format !== "ndjson") throw new TypeError(`format: "csv", "json" or "ndjson", not ${JSON.stringify(format)}`);
+    const duckdb = await this._tier(`an export as ${format}`);
+    const bytes = await duckdb.exportJson(await this._bind(sql, params), { table, lines: format === "ndjson" });
+    return new Blob([bytes], { type: format === "json" ? "application/json" : "application/x-ndjson" });
+  }
+
+  /**
+   * Tables as a .duckdb file, in a Blob, for DuckDB anywhere else to open:
+   * all there are, or those named. A table a query made has its SQL as its
+   * comment.
+   */
+  async exportDuckDB({ tables } = {}) {
+    const duckdb = await this._tier("exportDuckDB");
+    const all = await this.tables();
+    const which = tables ? tables.map((name) => all.find((t) => t.name === name) ?? all.find((t) => t.name.toLowerCase() === name.toLowerCase()) ?? name) : all;
+    const missing = which.find((t) => typeof t === "string");
+    if (missing !== undefined) throw new Error(`exportDuckDB: there is no table called '${missing}'`);
+    if (!which.length) throw new Error("exportDuckDB: there are no tables");
+    return new Blob([await duckdb.exportFile(which.map(({ name, sql }) => ({ name, sql })))], { type: "application/vnd.duckdb" });
+  }
+
+  /**
+   * Give DuckDB a CSV, Parquet or JSON file (ArrayBuffer), to read by its name:
+   * `create table sales as from 'sales.csv'`, `from read_json('x.json')`.
+   * `(await db.duckdb()).closeFile(name)` takes it away.
+   */
+  async addFile(name, buffer) {
+    return (await this._tier("addFile")).addFile(name, buffer);
+  }
+
+  async _tier(what) {
+    const duckdb = await this.duckdb();
+    if (!duckdb) throw new Error(`${what} needs the DuckDB tier: Facetful.start({ duckdb: … })`);
+    return duckdb;
   }
 
   /**
@@ -278,9 +366,7 @@ export class Facetful {
    * file_table")` makes one a facetful table, for facets and search.
    */
   async openDuckDB(name, buffer) {
-    const duckdb = await this.duckdb();
-    if (!duckdb) throw new Error("openDuckDB needs the DuckDB tier: Facetful.start({ duckdb: … })");
-    return duckdb.openFile(name, buffer);
+    return (await this._tier("openDuckDB")).openFile(name, buffer);
   }
 
   async _bind(sql, params) {
@@ -413,10 +499,23 @@ export class Facetful {
    *  for any text column where that pays (a hash pass); rows()/column() still
    *  return strings. A query past facetful goes to DuckDB when the page
    *  has that tier (`duckdb` in start's options); `engine` holds it to one of
-   *  the two, and `result.engine` says which answered. */
+   *  the two, and `result.engine` says which answered.
+   *
+   *  `create [or replace] table [if not exists] name as select …` makes a
+   *  table of the answer, as `materialize` does, and `drop table [if exists]
+   *  name` takes it away. Neither touches a table the page loaded. */
   async query(sql, { table, dictText, params, engine } = {}) {
     if (engine && engine !== "facetful" && engine !== "duckdb") throw new TypeError(`engine: "facetful" or "duckdb", not ${JSON.stringify(engine)}`);
-    if (Array.isArray(sql)) {
+    const batch = Array.isArray(sql);
+    if (batch ? sql.some(tableChange) : tableChange(sql)) {
+      if (!batch) return this._change(tableChange(sql), { table, params, engine });
+      // in order, as each may read what one before it made
+      const results = [];
+      for (const q of sql) results.push(await this.query(q, { table, dictText, params, engine }));
+      return results;
+    }
+    if (this._changes) await this._changes;
+    if (batch) {
       // a batch: one message, one engine call; facet-shaped statements fuse.
       // Of its statements only those facetful refuses go up; it is refused
       // whole only before any of it has run.
@@ -435,8 +534,7 @@ export class Facetful {
       return Promise.all(sql.map((q) => this.query(q, { table, dictText, params, engine })));
     }
     if (engine === "duckdb") {
-      const duckdb = await this.duckdb();
-      if (!duckdb) throw new Error('engine: "duckdb" needs the DuckDB tier: Facetful.start({ duckdb: … })');
+      const duckdb = await this._tier('engine: "duckdb"');
       return new Result(await duckdb.run(await this._bind(sql, params), { table }));
     }
     try {
@@ -458,6 +556,7 @@ export class Facetful {
    * whole. `dictText` is the default for its pages. See ResultHandle.
    */
   async prepare(sql, { table, dictText, params } = {}) {
+    if (this._changes) await this._changes;
     const { handle, rows, columns, kind, elapsedMs } = await this._call({ cmd: "prepare", sql, table, params });
     const h = new ResultHandle(this, { handle, rows, columns, kind, elapsedMs, dictText });
     forgotten?.register(h, { db: this, handle, sql }, h);
@@ -541,6 +640,23 @@ export class ResultHandle {
 function defaultCacheBudget() {
   const gb = (typeof navigator !== "undefined" && navigator.deviceMemory) || 4;
   return Math.min((gb / 4) * 1024 ** 3, 1024 ** 3);
+}
+
+const GAP = String.raw`(?:\s|--[^\n]*(?:\n|$)|/\*[^]*?\*/)`;
+const NAME = String.raw`("(?:[^"]|"")+"|[\p{L}_][\p{L}\p{M}\p{N}_$]*)`;
+const words = (s) => s.replaceAll(" ", `${GAP}+`);
+const CHANGE = new RegExp(`^${GAP}*(create|drop)\\b`, "i");
+const CREATE = new RegExp(`^${GAP}*${words("create ")}(${words("or replace ")})?(?:temp(?:orary)?${GAP}+)?${words("table ")}(${words("if not exists ")})?${NAME}${GAP}*\\bas\\b`, "iu");
+const DROP = new RegExp(`^${GAP}*${words("drop table ")}(${words("if exists ")})?${NAME}${GAP}*;?${GAP}*$`, "iu");
+/** What CREATE TABLE … AS or DROP TABLE asks for; null for any other SQL. */
+function tableChange(sql) {
+  if (!CHANGE.test(sql)) return null;
+  const named = (s) => (s[0] === '"' ? s.slice(1, -1).replaceAll('""', '"') : s);
+  const c = CREATE.exec(sql);
+  if (c && !(c[1] && c[2])) return { name: named(c[3]), create: c[1] ? "replace" : c[2] ? "if" : "new", sql: sql.slice(c[0].length).trim() };
+  const d = DROP.exec(sql);
+  if (d) return { drop: true, name: named(d[2]), ifExists: !!d[1] };
+  throw new Error("of CREATE and DROP, these run here: create [or replace] table name as select …; create table if not exists name as select …; drop table [if exists] name");
 }
 
 const dec = new TextDecoder();

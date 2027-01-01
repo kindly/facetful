@@ -79,6 +79,17 @@ for (const f of [
   try { own = facetful.query(handle, sql); } catch (e) { assert.ok(e.unsupported, `${sql}: ${e.message}`); left++; continue; }
   assert.deepEqual(rows(own), rows(duckdb.query(sql)), sql);
 }
+// JSON, which both read
+for (const doc of ["{\"a\": 1, \"b\": [true, null, \"x\"], \"c\": {\"d\": 1.50}}", "[1, -2, 3.0]", "\"s\"", "null", "{}", " 12 ", "{\"a\": \"q\\\"\\u00e9\"}", "{\"a\": 1e3}", "{\"a.b\": 1}"]) {
+  for (const path of ["$", "$.a", "$.b", "$.b[0]", "$.b[1]", "$.b[2]", "$.c", "$.c.d", "$[0]", "$[1]", "$[2]", "$[9]", "$.zz"]) {
+    for (const f of ["json_extract_string", "json_type"]) {
+      const sql = `select id, ${f}('${doc}', '${path}') as v from t where id < 2 order by id`;
+      let own;
+      try { own = facetful.query(handle, sql); } catch (e) { assert.ok(e.unsupported, `${sql}: ${e.message}`); left++; continue; }
+      assert.deepEqual(rows(own), rows(duckdb.query(sql)), sql);
+    }
+  }
+}
 assert.ok(left > 0 && left < 60, `${left} left to DuckDB`);
 for (const [f, want] of [["unaccent('Zürich')", "Zurich"], ["country_name('de')", "Germany"], ["format_number(1234.5, 'en-US')", "1,234.5"], ["json_extract_string('{\"a\": 1}', '$.a')", "1"], ["to_tz(timestamp '2020-01-01 00:00:00', 'UTC')", "2020-01-01 00:00:00"]]) {
   assert.deepEqual(rows(facetful.query(handle, `select id, ${f} as v from t where id < 3 order by id`)), [[0, want], [1, want], [2, want]], f);

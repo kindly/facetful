@@ -20,7 +20,75 @@ const tables = new Map(); // name -> handle
 // loads under way (loadUrl, by name): attach to a table waits for its load
 const loading = new Map();
 // register under a name for FROM / JOIN from other tables' queries
-const setTable = (name, handle) => { tables.set(name, handle); engine.catalogRegister(name, handle); };
+const setTable = (name, handle, origin) => {
+  const old = loadedName(name);
+  if (made.delete(old)) {
+    retire(tables.get(old), handle);
+    // one made in another case is the same table
+    if (old !== name) tables.delete(old), engine.catalogRegister(old, 0);
+  }
+  dropped.delete(fold(name));
+  tables.set(name, handle);
+  serials.set(handle, ++lastSerial);
+  engine.catalogRegister(name, handle);
+  if (origin) made.set(name, origin);
+};
+// A handle is an address, and another table may have it later: what the DuckDB
+// tier keeps hold of is a table's serial.
+const serials = new Map(); // handle -> serial
+let lastSerial = 0;
+const bySerial = (serial) => [...tables].find(([, h]) => serials.get(h) === serial);
+// tables that are the answer of a query (materialize, CREATE TABLE … AS), by
+// name: { sql, engine }. These SQL may replace and drop; the page's
+// own it may not.
+const made = new Map();
+// Names whose table was dropped: not another spelling of the queried table.
+const dropped = new Set();
+// Dropped and replaced tables, freed once no call is under way that may hold
+// the handle.
+const retired = [];
+let active = 0;
+function retire(handle, by = null) {
+  if (lastTable === handle) lastTable = by;
+  builds.delete(handle);
+  serials.delete(handle);
+  retired.push(handle);
+}
+/** The name a table has here, whatever case it is asked for in. */
+const loadedName = (name) => (tables.has(name) ? name : [...tables.keys()].find((t) => fold(t) === fold(name)));
+/** Whether SQL may make a table called `name`; false when there is one and
+ *  that is fine (IF NOT EXISTS). `create`: "new", "replace" or "if". */
+function mayCreate(name, create) {
+  const no = (why) => { throw new QueryError(why); };
+  const key = fold(name), own = loadedName(name);
+  if (own === undefined && !loading.has(name)) {
+    if (onlyDuckDB.has(key)) no(`'${name}' is in a file DuckDB has open: give the new table another name`);
+    // FROM t is how any query may name the table it is asked of
+    if (key === "t") no("'t' stands for the table a query is asked of: give the new table another name");
+    return true;
+  }
+  if (create === "if") return false;
+  if (create === "new") no(`there is a table called '${own ?? name}' already${made.has(own) ? " (CREATE OR REPLACE TABLE replaces it)" : ""}`);
+  if (!made.has(own)) no(`'${own ?? name}' was loaded by the page, and a query cannot replace it: give the new table another name`);
+  return true;
+}
+/** An image as the table `name`, in place of any made before. */
+function makeTable({ name, create }, img, origin) {
+  // (looked at again: a load may have taken the name meanwhile)
+  if (create && !mayCreate(name, create)) throw new QueryError(`there is a table called '${name}' already`);
+  const { handle, rows } = engine.openImage(img);
+  setTable(name, handle, origin);
+  lastTable ??= handle;
+  return rows;
+}
+function dropTable(name) {
+  const handle = tables.get(name);
+  tables.delete(name);
+  made.delete(name);
+  dropped.add(fold(name));
+  engine.catalogRegister(name, 0);
+  retire(handle);
+}
 let lastTable = null;
 // names are the same in any case, as DuckDB folds them
 const fold = (name) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -47,14 +115,23 @@ function notOnlyDuckDB(sql, table) {
 // loads nothing else)
 const infinite = (kind, v) => Math.abs(v) >= (kind === "date" ? 2 ** 31 - 1 : 9.2233720368547e15);
 /** A result's columns as compileTable takes them. */
-const compilable = (rows, columns) =>
-  columns.map((c) => {
+const compilable = (rows, columns) => {
+  // two of one name: a, a_1, as DuckDB names them in a table
+  const names = new Set();
+  return columns.map((c) => {
+    if (c.inexact) throw new QueryError(`column '${c.name}' has whole numbers past 2^53, which a facetful table does not hold: cast it to text or double in the query`);
+    let name = c.name;
+    for (let n = 1; names.has(fold(name)); n++) name = `${c.name}_${n}`;
+    names.add(fold(name));
+    return { ...c, name };
+  }).map((c) => {
     const validity = Uint8Array.from({ length: rows }, (_, i) => (c.validity[i >> 3] >> (i & 7)) & 1);
     if (c.kind === "text") return { name: c.name, kind: "text", offsets: c.offsets, bytes: c.bytes, validity };
     const temporal = c.kind === "date" || c.kind === "timestamp" ? c.kind : undefined;
     if (temporal && c.values.some((v, i) => validity[i] && infinite(c.kind, v))) throw new Error(`column '${c.name}' has an infinite ${c.kind}, which a facetful table does not hold`);
     return { name: c.name, kind: "num", data: Float64Array.from(c.values), isInt: c.kind === "int", isBool: c.kind === "bool", temporal, validity };
   });
+};
 
 // Retained results (prepare): id -> { h, sql }. A pool of maxHandles (set at
 // init): when it is full prepare is refused, naming the open statements, so
@@ -376,6 +453,7 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
   const { id, cmd } = e.data;
   const reply = (msg, transfer = []) => postMessage({ id, ...msg }, transfer);
   let bound; // the SQL with its parameters in it, for DuckDB
+  active++;
   try {
     if (cmd === "init") {
       if (initSent) throw new Error("the engine is already started: one init per worker");
@@ -511,6 +589,7 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
     } else if (cmd === "materialize") {
       // derived table: run the query on the source table, compile its result
       // into a new in-memory table under `name`; optionally persist the image
+      if (e.data.create && !mayCreate(e.data.name, e.data.create)) return reply({ ok: true, exists: true });
       const src = e.data.table ? tables.get(e.data.table) : lastTable;
       notOnlyDuckDB(e.data.sql, src);
       if (!src) throw new Error(`no table loaded${e.data.table ? `: '${e.data.table}'` : ""}`);
@@ -522,8 +601,7 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
         bytes = image.byteLength;
         await opfsWrite(e.data.persist, image);
       }
-      const { handle, rows } = engine.openImage(img);
-      setTable(e.data.name, handle);
+      const rows = makeTable(e.data, img, { sql: bound, engine: "facetful" });
       reply({ ok: true, rows, bytes, elapsedMs: performance.now() - t0 });
     } else if (cmd === "compile") {
       // a result from elsewhere (DuckDB) as a table here
@@ -534,9 +612,19 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
         bytes = image.byteLength;
         await opfsWrite(e.data.persist, image);
       }
-      const { handle, rows } = engine.openImage(img);
-      setTable(e.data.name, handle);
-      reply({ ok: true, rows, bytes });
+      reply({ ok: true, rows: makeTable(e.data, img, { sql: e.data.sql, engine: "duckdb" }), bytes });
+    } else if (cmd === "mayCreate") {
+      reply({ ok: true, exists: !mayCreate(e.data.name, e.data.create) });
+    } else if (cmd === "drop") {
+      const { name, ifExists } = e.data, own = loadedName(name);
+      if (own === undefined) {
+        if (!ifExists) throw new QueryError(onlyDuckDB.has(fold(name)) ? `'${name}' is in a file DuckDB has open, which is read only` : `there is no table called '${name}'`);
+      } else if (!made.has(own)) throw new QueryError(`'${own}' was loaded by the page, and a query cannot drop it`);
+      else dropTable(own);
+      reply({ ok: true });
+    } else if (cmd === "tables") {
+      const list = [...tables].map(([name, handle]) => ({ name, rows: engine.describe(handle).rows, columns: engine.schema(handle).map(({ name, kind }) => ({ name, kind })), ...made.get(name) }));
+      reply({ ok: true, tables: list });
     } else if (cmd === "bind") {
       reply({ ok: true, sql: engine.bind(e.data.sql, e.data.params) });
     } else if (cmd === "onlyDuckDB") {
@@ -548,18 +636,19 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       const queried = e.data.table ? tables.get(e.data.table) : lastTable;
       const schemas = [];
       for (const name of e.data.names) {
-        const own = [...tables.keys()].find((t) => fold(t) === fold(name));
-        if (own === undefined && (onlyDuckDB.has(fold(name)) || strictTables || !queried)) continue;
+        const own = loadedName(name);
+        if (own === undefined && (dropped.has(fold(name)) || onlyDuckDB.has(fold(name)) || strictTables || !queried)) continue;
         const handle = own === undefined ? queried : tables.get(own);
         const columns = engine.schema(handle);
-        schemas.push({ name, handle, alias: own === undefined, version: `${handle}:${columns.length}`, columns });
+        schemas.push({ name, serial: serials.get(handle), alias: own === undefined, version: `${serials.get(handle)}:${columns.length}`, columns });
       }
       reply({ ok: true, schemas });
     } else if (cmd === "image") {
       // a table's image as a Blob or File, which another worker can read
       // without a copy; none when it is in parts, or its file cannot be had
-      if (![...tables.values()].includes(e.data.handle)) throw new Error("the table was replaced while DuckDB was opening it");
-      const at = engine.tableImage(e.data.handle);
+      const handle = bySerial(e.data.serial)?.[1];
+      if (handle === undefined) throw new Error("the table was replaced while DuckDB was opening it");
+      const at = engine.tableImage(handle);
       let image = null;
       if (at?.bytes) image = new Blob([at.bytes]);
       else if (at && opfsFiles.has(at.fileId)) {
@@ -572,9 +661,9 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
     } else if (cmd === "exportColumns") {
       const list = e.data.columns.map((n) => `"${n.replaceAll('"', '""')}"`).join(", ");
       // by its own name: any other could be some other loaded table's
-      const name = [...tables].find(([, h]) => h === e.data.handle)?.[0];
+      const [name, handle] = bySerial(e.data.serial) ?? [];
       if (name === undefined) throw new Error("the table was replaced while DuckDB was copying it");
-      const result = engine.query(e.data.handle, `select ${list} from "${name.replaceAll('"', '""')}"`, { dictText: true });
+      const result = engine.query(handle, `select ${list} from "${name.replaceAll('"', '""')}"`, { dictText: true });
       reply({ ok: true, result }, transferables(result));
     } else if (cmd === "registerFunction") {
       // functions don't cross postMessage: `source` is the function's text (an
@@ -735,6 +824,8 @@ async function handleMessage(e, { startEngine = instantiate, indexReady, loadGen
       isQueryError: err instanceof QueryError,
       ...(err?.unsupported && { unsupported: true, sql: bound }),
     });
+  } finally {
+    if (!--active) for (const handle of retired.splice(0)) engine.freeTable(handle);
   }
 }
 let route;

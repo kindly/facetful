@@ -1,2 +1,3 @@
 duckdb_extension_load(core_functions)
 duckdb_extension_load(parquet)
+duckdb_extension_load(json)

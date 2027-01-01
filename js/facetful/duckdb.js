@@ -33,9 +33,9 @@ export class DuckDBTier {
     this._nextId = 1;
     // by table name, folded:
     this._images = new Map(); // read from its image -> its version
-    this._copies = new Map(); // copied -> { handle, version, columns: Set }
+    this._copies = new Map(); // copied -> { serial, version, columns: Set }
     this._aliases = new Set(); // of those, names that only stand for the queried table
-    this._files = new Map(); // .duckdb files: name -> { tables, lost }
+    this._files = new Map(); // files: name -> { tables, lost, plain: not a .duckdb one }
     this._queue = Promise.resolve();
     this.started = false;
   }
@@ -108,16 +108,41 @@ export class DuckDBTier {
    *  is why the query is here. Resolves to a result as facetful's worker
    *  gives one, with `engine`, `reason` and `copied`. */
   run(sql, { table, refusal } = {}) {
+    return this._run(sql, { table, refusal }, { cmd: "query", sql }, ({ result }, { reason, copied, elapsedMs }) => {
+      return { ...result, stats: null, elapsedMs, engine: "duckdb", ...(reason && { reason }), ...(copied && { copied }) };
+    });
+  }
+
+  /** The answer of `sql` as JSON, in bytes: an array, or with `lines` an
+   *  object a line. */
+  exportJson(sql, { table, lines }) {
+    return this._run(sql, { table }, { cmd: "exportJson", sql, lines }, ({ bytes }) => bytes);
+  }
+
+  /** Tables of facetful's as a .duckdb file, in bytes; those a query made
+   *  have it as their comment. `tables`: [{ name, sql }]. */
+  exportFile(tables) {
+    return this._next(async () => {
+      await this._ask({ reason: "a .duckdb file is DuckDB's to write" });
+      for (const t of tables) await this._copy(`from "${t.name.replaceAll('"', '""')}"`);
+      return (await this._send({ cmd: "exportFile", tables })).bytes;
+    });
+  }
+
+  async _ask({ sql, reason, refusal }) {
+    if (this._confirm && !this._starting && !(await this._confirm({ sql, reason, started: this.started }))) throw refusal ?? new Error("DuckDB was declined");
+    await this.start();
+  }
+
+  _run(sql, { table, refusal }, command, done) {
     return this._next(async () => {
       const t0 = performance.now();
       const reason = refusal && refusal.message.split("\n")[0].replace(/^error: /, "");
-      if (this._confirm && !this._starting && !(await this._confirm({ sql, reason, started: this.started }))) throw refusal ?? new Error("DuckDB was declined");
-      await this.start();
+      await this._ask({ sql, reason, refusal });
       try {
         const copied = await this._copy(sql, table);
-        const { result } = await this._send({ cmd: "query", sql });
-        const elapsedMs = performance.now() - t0;
-        return { ...result, stats: null, elapsedMs, engine: "duckdb", ...(reason && { reason }), ...(copied && { copied }) };
+        const answer = await this._send(command);
+        return done(answer, { reason, copied, elapsedMs: performance.now() - t0 });
       } catch (e) {
         // the dialect is DuckDB's, so its message is the one to act on
         if (e.isQueryError && reason) e.message += `\n(facetful: ${reason})`;
@@ -132,7 +157,7 @@ export class DuckDBTier {
   async _image(s) {
     if (this._images.get(s.key) === s.version) return true;
     if (this._copies.get(s.key)?.version === s.version) return false;
-    const { image } = await this._db._call({ cmd: "image", handle: s.handle });
+    const { image } = await this._db._call({ cmd: "image", serial: s.serial });
     this._images.delete(s.key);
     if (!image) return false;
     await this._send({ cmd: "openImage", name: s.name, source: image, options: { keep: this._keep } });
@@ -158,18 +183,18 @@ export class DuckDBTier {
     for (const s of schemas) {
       const held = this._copies.get(s.key);
       // the same table: with more columns (attach), or as it was
-      const have = held?.handle === s.handle ? held.columns : new Set();
+      const have = held?.serial === s.serial ? held.columns : new Set();
       const want = new Set([...have, ...(read[s.key] ?? [])]);
       // only its rows are counted: the smallest column stands for them
       if (!want.size) want.add(s.columns.reduce((a, b) => (b.bytes < a.bytes ? b : a)).name);
       if (want.size === have.size && held.version === s.version) continue;
       // in the table's own order, for a star
       const columns = s.columns.map((c) => c.name).filter((n) => want.has(n));
-      const { result } = await this._db._call({ cmd: "exportColumns", handle: s.handle, columns });
+      const { result } = await this._db._call({ cmd: "exportColumns", serial: s.serial, columns });
       const buffers = result.columns.flatMap((c) => [c.validity, c.values, c.offsets, c.bytes, c.codes, c.dict?.offsets, c.dict?.bytes].filter(Boolean).map((v) => v.buffer));
       await this._send({ cmd: "createTable", name: s.name, rows: result.rowCount, columns: result.columns, schema: s.columns }, buffers);
       this._images.delete(s.key);
-      this._copies.set(s.key, { handle: s.handle, version: s.version, columns: want });
+      this._copies.set(s.key, { serial: s.serial, version: s.version, columns: want });
       copied[s.name] = columns.filter((c) => !have.has(c));
     }
     return Object.keys(copied).length ? copied : null;
@@ -177,6 +202,7 @@ export class DuckDBTier {
 
   openFile(name, buffer) {
     return this._next(async () => {
+      if (this._files.get(name)?.plain) throw new Error(`there is a file called '${name}' already`);
       await this.start();
       // a name that stood for the queried table may be one of the file's
       for (const key of this._aliases) {
@@ -201,12 +227,33 @@ export class DuckDBTier {
     });
   }
 
-  /** Close a file `openFile` opened; nothing when none is open as `name`. */
+  /** A CSV, Parquet or JSON file, for a query to read by its name. */
+  addFile(name, buffer) {
+    if (!/^[^/\0]+$/.test(name) || /^\.\.?$/.test(name)) throw new TypeError(`addFile: a name without "/", not ${JSON.stringify(name)}`);
+    return this._next(async () => {
+      if (this._files.has(name) && !this._files.get(name).plain) throw new Error(`a .duckdb file is open as '${name}'`);
+      await this.start();
+      await this._send({ cmd: "addFile", name, buffer }, [buffer]);
+      // FROM 'name' is a name like any other, and no spelling of the queried table
+      this._files.set(name, { tables: [{ name }], plain: true });
+      await this._names();
+    });
+  }
+
+  /** Facetful's table `name` was dropped. */
+  forget(name) {
+    return this._next(async () => {
+      const key = fold(name);
+      if (this._images.delete(key) | this._copies.delete(key)) await this._send({ cmd: "dropTable", name });
+    });
+  }
+
+  /** Close a file `openFile` opened or `addFile` added; nothing when none is open as `name`. */
   closeFile(name) {
     return this._next(async () => {
       const file = this._files.get(name);
       if (!file) return;
-      if (!file.lost) await this._send({ cmd: "closeFile", name });
+      if (!file.lost) await this._send({ cmd: file.plain ? "removeFile" : "closeFile", name });
       this._files.delete(name);
       await this._names();
     });

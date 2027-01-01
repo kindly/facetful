@@ -12,6 +12,7 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/query_node.hpp"
+#include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/multi_statement.hpp"
@@ -412,6 +413,29 @@ int fd_query(const char *sql) {
 	});
 	if (failed) fd_free();
 	return failed;
+}
+
+// The rows of one SELECT as JSON in the file `path`: an array of objects, or
+// an object a line.
+int fd_export_json(const char *sql, const char *path, int array) {
+	return guarded([&] {
+		auto &c = connection();
+		Parser parser(c.context->GetParserOptions());
+		parser.ParseQuery(sql);
+		if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+			throw InvalidInputException("an export takes one SELECT (a PIVOT whose columns DuckDB has to look up is more than one: create a table from it first)");
+		}
+		auto copy = make_uniq<CopyStatement>();
+		auto &info = *copy->info;
+		info.is_from = false;
+		info.file_path = path;
+		info.format = "json";
+		info.is_format_auto_detected = false;
+		info.options["array"] = {Value::BOOLEAN(array != 0)};
+		info.select_statement = std::move(parser.statements[0]->Cast<SelectStatement>().node);
+		auto r = c.Query(std::move(copy));
+		if (r->HasError()) r->ThrowError();
+	});
 }
 
 uint32_t fd_rows() { return result_rows; }

@@ -28,6 +28,7 @@
     "index.d.ts",
     "core.js",
     "duckdb.js",
+    "export.js",
     "duckdb/worker.js",
     "duckdb/duckdb.mjs",
     "duckdb/duckdb.wasm",

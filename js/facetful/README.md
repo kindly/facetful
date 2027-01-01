@@ -13,7 +13,7 @@ browser** — facet counts, pivots, top-k, filters — at interaction speed.
   183K×52 dataset: facet queries 1–4 ms.
 - **Parquet when you need it.** `openParquet` converts in the browser on the
   first visit and caches the compiled image in OPFS for later visits.
-- **SELECT-only SQL** in DuckDB's dialect, verified cell-for-cell against
+- **SQL queries** in DuckDB's dialect, verified cell-for-cell against
   DuckDB by a differential test suite. What it does not run it refuses, or
   passes to a small DuckDB if the page asks for one. Friendly errors with carets and
   did-you-mean hints.
@@ -406,6 +406,38 @@ against the rollup; every SELECT item needs a distinct name. Row order is the
 query's output order, so a materialized `ORDER BY` is recorded as the table's
 sort. The CLI has the same verb: `facetful materialize in.facetful "select …" out.facetful`.
 
+In SQL it is `create table`:
+
+```js
+await db.query("create table fuel_state as select fuel, state, count(*) as n from t group by all");
+await db.query("create or replace table fuel_state as select …"); // or: create table if not exists
+await db.query("drop table fuel_state");
+(await db.tables()).map((t) => [t.name, t.rows, t.sql]); // sql: how each of them was made
+```
+
+These are the only statements that change anything, and only for tables a
+query made: a query cannot replace or drop a table the page loaded, nor take
+the name `t`. Each is the answer of one query and stays as it was made (there
+is no `insert` or `update`), so the `sql` in `tables()` is the whole of how it
+came about. In an array of statements they run in order. A dropped name is an
+error in a later `FROM`, not the queried table. Lists, structs and JSON are kept
+as text, and a whole number past 2^53 is refused rather than rounded.
+
+## Files out: `export`
+
+```js
+const blob = await db.export("select * from fuel_state order by n desc"); // CSV
+await db.export(sql, { format: "json" });  // or "ndjson": DuckDB writes these
+await db.exportDuckDB();                   // every table, as one .duckdb file
+a.href = URL.createObjectURL(blob); a.download = "fuel_state.csv"; a.click();
+```
+
+CSV needs no DuckDB unless the query does. In the `.duckdb` file each table a
+query made has its SQL as its comment (`select table_name, comment from
+duckdb_tables()`), so the work can go on in Python or the DuckDB command line.
+A whole number past 2^53 is refused in CSV rather than written rounded; cast it
+to text.
+
 ## Joins, CTEs, subqueries
 
 Every table the worker holds — loaded, opened from Parquet, or materialized —
@@ -502,7 +534,7 @@ hex. Integers beyond 2^53 and decimals beyond 15 digits lose precision.
 
 ## SQL dialect
 
-SELECT-only, in DuckDB's dialect. The rule is that facetful gives DuckDB's
+Queries, and `create table … as`, in DuckDB's dialect. The rule is that facetful gives DuckDB's
 answer or refuses; the differential tests and
 [DuckDB's own test files](../../tests/duckdb-suite) hold it to that. (It may also
 answer a few things DuckDB would call an error.)
@@ -548,7 +580,7 @@ stay with facetful.
 
 It is in this package, in `duckdb/`. A bundler that follows
 `new Worker(new URL(…, import.meta.url))` takes it along; without one, serve
-that folder with the rest. Send `duckdb/duckdb.wasm` compressed: it is 17.7 MB
+that folder with the rest. Send `duckdb/duckdb.wasm` compressed: it is 18.1 MB
 as it is, and a bundler writes it out whether or not the page turns the option
 on, though no page downloads it until then. If it lives elsewhere, `duckdb: { worker, wasmUrl }` say where.
 
@@ -573,10 +605,14 @@ DuckDB instead, and `r.copied` says which: `{ plants: ["name", "capacity"] }`.
   to facetful's, and `materialize("plants", "from big_table")` brings one over.
   A name facetful has stays facetful's, and one two files have is the first's:
   the other is `db.main.name`. `(await db.duckdb()).closeFile("db")` closes it.
+- `addFile("sales.csv", buffer)` gives DuckDB a CSV, Parquet or JSON file to read
+  by its name: `create table sales as from 'sales.csv'` makes a facetful table
+  of it. `closeFile` takes it away.
+- It has DuckDB's JSON: `doc->>'$.a.b'`, `json_each`, `read_json`.
 - Of an array of statements only those facetful refuses go up; the others are
   not run again.
 - Should DuckDB's worker fail, the queries it had reject and the next one starts
-  it again. An open `.duckdb` file has to be opened again.
+  it again. An open `.duckdb` file, or one added, has to be given again.
 
 Not there yet: `prepare` stays with facetful, DuckDB has none of `search()` or
 your registered functions, and a table that is not in OPFS is held twice, the

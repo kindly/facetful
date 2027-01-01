@@ -196,6 +196,28 @@ async function page(build, copy) {
       eq(mo.rows, 500, "materialize from the file");
       eq((await db.query("select region, count(*) as n from own group by all order by all", { table: "own" })).engine, "facetful", "then facetful's");
     }
+    if (build !== "lite") {
+      // tables made in SQL, one in each engine and read by both, and files of them
+      await step("create table, facetful", () => db.query("create table by_fuel as select fuel, count(*) as n from t group by fuel", { table: "t" }));
+      const made = await step("create table, DuckDB", () => db.query("create table top as select fuel, n, rank() over (order by n desc) as r from by_fuel"));
+      eq(made.engine, "duckdb", "made by");
+      const top3 = rows(await db.query("select fuel from top where r <= 3 order by r", { engine: "facetful" }));
+      eq(rows(await db.query("select fuel from top where r <= 3 order by r", { engine: "duckdb" })), top3, "the two read it alike");
+      await db.query("create or replace table top as select fuel from top where r <= 3 order by r");
+      eq(rows(await db.query("from top", { engine: "duckdb" })), top3, "replaced, out of itself");
+      const csv = await step("export csv", () => db.export("from t", { table: "t" }));
+      eq((await csv.text()).split("\n").length, 200002, "csv lines");
+      eq(JSON.parse(await (await db.export("from top", { format: "json" })).text()), top3, "json");
+      const out = await step("export .duckdb", () => db.exportDuckDB({ tables: ["t", "top"] }));
+      await db.openDuckDB("out", await out.arrayBuffer());
+      const sum = "select count(*) as n, round(sum(capacity), 3) as mw, count(distinct owner) as o from ";
+      eq(rows(await db.query(`${sum} out.main.t`, { engine: "duckdb" })), rows(await db.query(`${sum} t`, { table: "t" })), "the file's rows");
+      await (await db.duckdb()).closeFile("out");
+      await db.query("drop table top");
+      await fails(() => db.query("from top"), /top/, "dropped");
+      await db.addFile("s.csv", csv.size && (await csv.arrayBuffer()));
+      eq((await step("create table from a csv", () => db.query("create table s as from 's.csv'"))).column("Count"), [200000], "from a csv");
+    }
     eq((await db.query("select 'owners' as s from t limit 1", { table: "t" })).engine, "facetful", "a word that is no table");
     await fails(() => db.prepare("select count(*) as n from owners"), /DuckDB file/, "prepare over a file's table");
     const nested = await db.query("select id, tags, pt, price from tags order by id limit 1");

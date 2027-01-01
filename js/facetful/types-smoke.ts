@@ -48,6 +48,12 @@ export async function duckdb(file: ArrayBuffer): Promise<void> {
   await tier?.closeFile("reg");
   const made = await db.materialize("own", "from owners", { params: [1, "two", null, new Date()] });
   if (made.engine === "duckdb") return;
+  await db.addFile("sales.csv", file);
+  const source: string | undefined = (await db.tables())[0]?.sql;
+  const files: Blob[] = [await db.export("from own"), await db.export("from own", { format: "ndjson", params: [1] }), await db.exportDuckDB({ tables: ["own"] })];
+  void [source, files];
+  // @ts-expect-error not a format
+  await db.export("from own", { format: "xlsx" });
   try {
     await db.query("select 1");
   } catch (e) {

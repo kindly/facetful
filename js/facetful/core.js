@@ -729,13 +729,20 @@ export class Engine {
     if (!this.w.image_pack) throw new Error(`${what} needs the facetful command's build (facetful_cli.wasm): the builds for pages leave the publishing commands and CSV conversion out`);
   }
 
-  /** Make `handle` reachable by `name` from other tables' queries (FROM / JOIN). */
+  /** Make `handle` reachable by `name` from other tables' queries (FROM / JOIN).
+   *  0: the name was dropped, and is an error until it is a table's again. */
   catalogRegister(name, handle) {
     const b = this.enc.encode(name);
     const p = u32(this.w.alloc(b.byteLength));
     new Uint8Array(this.mem(), p, b.byteLength).set(b);
     this.w.catalog_register(p, b.byteLength, handle);
     this.w.dealloc(p, b.byteLength);
+  }
+
+  /** Give a table's memory back. Its handle means nothing afterwards, or
+   *  another table. */
+  freeTable(handle) {
+    this.w.table_free(handle);
   }
 
   /** With `on`, a FROM or JOIN name that is no CTE and no registered table

@@ -116,12 +116,12 @@ pub trait Catalog<S: ReadAt> {
     fn is_self(&self, _name: &str) -> bool {
         false
     }
-    /// Whether the query's own table is in the catalog under a name. Then
-    /// every FROM and JOIN name must be a CTE or a catalog table, and any
-    /// other name is an error; otherwise an unknown name is taken to be
+    /// Whether `name`, which is no table here, is an error in a FROM or JOIN:
+    /// it was dropped, or the query's own table is in the catalog under a
+    /// name and names are strict. Otherwise an unknown name is taken to be
     /// another spelling of the query's own table.
     #[cfg_attr(feature = "small", optimize(size))]
-    fn names_self(&self) -> bool {
+    fn is_none(&self, _name: &str) -> bool {
         false
     }
 }
@@ -633,7 +633,7 @@ impl Prepared {
 /// A FROM / JOIN name: a CTE in scope first, then another loaded table, else
 /// the query's own table (whatever it is called).
 /// What a FROM or JOIN name reads; None for a name the catalog says is no
-/// table (see `Catalog::names_self`).
+/// table (see `Catalog::is_none`).
 #[cfg_attr(feature = "small", optimize(size))]
 fn resolve_name<S: ReadAt>(name: &str, scope: &Scope, cat: &mut dyn Catalog<S>) -> Option<Target> {
     if let Some((_, k)) = scope.iter().rev().find(|(n, _)| n == name) {
@@ -646,7 +646,7 @@ fn resolve_name<S: ReadAt>(name: &str, scope: &Scope, cat: &mut dyn Catalog<S>) 
     if cat.table(name).is_some() {
         return Some(Target::Catalog(name.to_string()));
     }
-    (!cat.names_self()).then_some(Target::Base)
+    (!cat.is_none(name)).then_some(Target::Base)
 }
 
 #[cfg_attr(feature = "small", optimize(size))]

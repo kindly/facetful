@@ -787,7 +787,8 @@ pub extern "C" fn set_strict_tables(on: u32) {
     unsafe { STRICT_TABLES = on != 0 }
 }
 
-/// Register (or re-register) `handle` under `name`.
+/// Register (or re-register) `handle` under `name`. Handle 0: the table of
+/// that name was dropped, and the name is an error until it is a table's again.
 #[no_mangle]
 #[cfg_attr(feature = "small", optimize(size))]
 pub extern "C" fn catalog_register(name_ptr: *const u8, name_len: usize, handle: usize) {
@@ -795,20 +796,22 @@ pub extern "C" fn catalog_register(name_ptr: *const u8, name_len: usize, handle:
     let Ok(name) = core::str::from_utf8(name) else { return };
     unsafe {
         let cat = &mut *core::ptr::addr_of_mut!(CATALOG);
-        cat.retain(|(n, _, _)| n != name);
+        cat.retain(|(n, h, _)| n != name && (*h != 0 || !n.eq_ignore_ascii_case(name)));
         let id = NEXT_ID;
         NEXT_ID += 1;
         cat.push((name.to_string(), handle, id));
     }
 }
 
-/// Forget every name bound to `handle` (before the table is freed).
+/// Free a table, and forget every name bound to it. (A prepared result over
+/// it finds its registration gone and does not touch it.)
 #[no_mangle]
 #[cfg_attr(feature = "small", optimize(size))]
-pub extern "C" fn catalog_unregister(handle: usize) {
+pub extern "C" fn table_free(handle: usize) {
     unsafe {
         let cat = &mut *core::ptr::addr_of_mut!(CATALOG);
         cat.retain(|(_, h, _)| *h != handle);
+        drop(Box::from_raw(handle as *mut T));
     }
 }
 
@@ -834,7 +837,7 @@ impl WasmCatalog {
 impl Catalog<Src> for WasmCatalog {
     #[cfg_attr(feature = "small", optimize(size))]
     fn table(&mut self, name: &str) -> Option<(&mut T, u64)> {
-        let (_, h, id) = Self::find(name).filter(|(_, h, _)| *h != self.base)?;
+        let (_, h, id) = Self::find(name).filter(|(_, h, _)| *h != self.base && *h != 0)?;
         Some((unsafe { &mut *(*h as *mut T) }, *id))
     }
     #[cfg_attr(feature = "small", optimize(size))]
@@ -842,10 +845,10 @@ impl Catalog<Src> for WasmCatalog {
         Self::find(name).is_some_and(|(_, h, _)| *h == self.base)
     }
     #[cfg_attr(feature = "small", optimize(size))]
-    fn names_self(&self) -> bool {
+    fn is_none(&self, name: &str) -> bool {
         let cat = unsafe { &*core::ptr::addr_of!(CATALOG) };
         let strict = unsafe { STRICT_TABLES };
-        strict && cat.iter().any(|(_, h, _)| *h == self.base)
+        (strict && cat.iter().any(|(_, h, _)| *h == self.base)) || Self::find(name).is_some_and(|(_, h, _)| *h == 0)
     }
 }
 

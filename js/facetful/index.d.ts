@@ -92,10 +92,20 @@ export interface DuckDBTable {
   error?: string;
 }
 
+export interface TableEntry {
+  name: string;
+  rows: number;
+  columns: { name: string; kind: ColumnKind }[];
+  /** Of a table a query made (`materialize`, `create table … as`): the query,
+   *  with its parameters in it, and which engine answered it. */
+  sql?: string;
+  engine?: "facetful" | "duckdb";
+}
+
 export interface DuckDBTier {
   /** Load it now rather than on the first query that needs it. */
   start(): Promise<void>;
-  /** Close a file opened with `openDuckDB`; nothing when none is open as `name`. */
+  /** Close a file opened with `openDuckDB` or `addFile`; nothing when none is open as `name`. */
   closeFile(name: string): Promise<void>;
   /** The tables read from their images, the columns copied so far, by table, and its memory. */
   status(): Promise<{ started: boolean; startMs?: number | undefined; copies: Record<string, string[]>; images: string[]; files: string[]; wasmBytes: number }>;
@@ -342,6 +352,27 @@ export declare class Facetful {
    * `materialize("plants", "from file_table")` makes one a facetful table.
    */
   openDuckDB(name: string, buffer: ArrayBuffer): Promise<{ name: string; tables: DuckDBTable[] }>;
+  /**
+   * Give DuckDB a CSV, Parquet or JSON file, to read by its name: `create
+   * table sales as from 'sales.csv'`, `from read_json('x.json')`. Needs the
+   * `duckdb` option; the tier's `closeFile(name)` takes it away.
+   */
+  addFile(name: string, buffer: ArrayBuffer): Promise<void>;
+  /** The tables there are, and the SQL of those a query made. */
+  tables(): Promise<TableEntry[]>;
+  /**
+   * The answer of a query as a file: `format` "csv" (the default, which needs no
+   * DuckDB), "json" (an array of objects) or "ndjson" (an object a line).
+   */
+  export(
+    sql: string,
+    options?: { format?: "csv" | "json" | "ndjson"; table?: string; params?: Params; engine?: "facetful" | "duckdb" },
+  ): Promise<Blob>;
+  /**
+   * Tables as a .duckdb file (needs the `duckdb` option): all there are, or those
+   * named. A table a query made has its SQL as its comment.
+   */
+  exportDuckDB(options?: { tables?: string[] }): Promise<Blob>;
   /** The DuckDB tier; null without the `duckdb` option. */
   duckdb(): Promise<DuckDBTier | null>;
   storeOpfs(path: string, buffer: ArrayBuffer): Promise<{ bytes: number }>;

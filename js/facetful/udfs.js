@@ -69,6 +69,35 @@ function duckRegExp(pattern, options, global = false) {
   return re;
 }
 
+const jsonPaths = new Map();
+/** The keys and indexes of a JSON path; what else DuckDB's may hold is left to it. */
+function jsonPath(path) {
+  let keys = jsonPaths.get(path);
+  if (!keys) {
+    if (!/^(\$(\.[\w-]+|\[\d+\])*|[\p{L}_][\p{L}\p{N}_]*)$/u.test(path)) throw Object.assign(new Error(`the JSON path '${path}' is not supported`), { unsupported: true });
+    keys = path[0] === "$" ? [...path.matchAll(/\.([\w-]+)|\[(\d+)\]/g)].map((m) => m[1] ?? Number(m[2])) : [path];
+    jsonPaths.set(path, keys);
+  }
+  return keys;
+}
+/** What is at `keys` in the JSON `text`; undefined when nothing is. A number, or
+ *  what may hold one, only if it is written as JavaScript writes it: DuckDB
+ *  keeps 1.50 and 3.0 as they are, and JSON.parse does not. */
+function jsonAt(text, keys) {
+  let v;
+  try { v = JSON.parse(text); } catch { throw new Error("malformed JSON"); }
+  const all = v;
+  for (const k of keys) {
+    const there = v !== null && typeof v === "object" && Array.isArray(v) === (typeof k === "number") && Object.hasOwn(v, k);
+    if (!there) return undefined;
+    v = v[k];
+  }
+  if (v !== null && (typeof v === "object" || (typeof v === "number" && keys.length)) && JSON.stringify(all) !== text && JSON.stringify(all) !== text.replace(/("(?:[^"\\]|\\.)*")|\s+/g, "$1")) {
+    throw Object.assign(new Error("JSON with numbers, keys or escapes written otherwise than JavaScript writes them is not supported"), { unsupported: true });
+  }
+  return v;
+}
+
 export const udfs = [
   // --- regular expressions ---------------------------------------------------
   // regexp(s, pattern[, flags]) -> bool, the browser's RegExp (JIT-compiled, cached per
@@ -140,47 +169,21 @@ export const udfs = [
   {
     name: "json_extract_string",
     signature: { params: ["text", "text"], returns: "text" },
-    fn: (() => {
-      const paths = new Map();
-      const parsePath = (p) => {
-        let keys = paths.get(p);
-        if (!keys) {
-          keys = [];
-          for (const m of p.replace(/^\$\.?/, "").matchAll(/([^.[\]]+)|\[(\d+)\]/g)) keys.push(m[2] !== undefined ? Number(m[2]) : m[1]);
-          paths.set(p, keys);
-        }
-        return keys;
-      };
-      return (args, len, out) => {
-        const [doc, path] = args;
-        for (let i = 0; i < len; i++) {
-          const keys = parsePath(at(path, i));
-          let v;
-          try { v = JSON.parse(at(doc, i)); } catch { out.values[i] = null; continue; }
-          for (const k of keys) { if (v == null) break; v = v[k]; }
-          out.values[i] = v == null ? null : typeof v === "object" ? JSON.stringify(v) : String(v);
-        }
-      };
-    })(),
+    fn: (args, len, out) => {
+      const [doc, path] = args;
+      for (let i = 0; i < len; i++) {
+        const v = jsonAt(at(doc, i), jsonPath(at(path, i)));
+        out.values[i] = v == null ? null : typeof v === "object" ? JSON.stringify(v) : String(v);
+      }
+    },
   },
   // json_type(x[, path]) -> text, DuckDB's: 'NULL' 'BOOLEAN' 'UBIGINT' 'BIGINT' (below 0)
   // 'DOUBLE' 'VARCHAR' 'ARRAY' 'OBJECT'; NULL where the path is not there. Malformed JSON is
-  // an error. A nested number is whole when it is so: JSON.parse does not keep '1.0' apart from '1'.
+  // an error.
   {
     name: "json_type",
     signature: { params: ["any", "text"], returns: "text", optional: 1 },
     fn: (() => {
-      const paths = new Map();
-      const parsePath = (p) => {
-        let keys = paths.get(p);
-        if (!keys) {
-          if (!/^\$/.test(p)) throw new Error(`bad JSON path: ${p}`);
-          keys = [];
-          for (const m of p.replace(/^\$\.?/, "").matchAll(/([^.[\]]+)|\[(\d+)\]/g)) keys.push(m[2] !== undefined ? Number(m[2]) : m[1]);
-          paths.set(p, keys);
-        }
-        return keys;
-      };
       const whole = (v) => (v < 0 ? "BIGINT" : "UBIGINT");
       const typeOf = (v, raw) =>
         v === null ? "NULL"
@@ -188,11 +191,11 @@ export const udfs = [
         : Array.isArray(v) ? "ARRAY"
         : typeof v === "object" ? "OBJECT"
         : typeof v === "string" ? "VARCHAR"
-        : (raw !== undefined ? /^\s*-?\d+\s*$/.test(raw) : Number.isInteger(v)) ? whole(v)
+        : /^\s*-?\d+\s*$/.test(raw) ? whole(v)
         : "DOUBLE";
       return (args, len, out) => {
         const [x, path] = args;
-        const keys = path ? parsePath(literal(path)) : [];
+        const keys = path ? jsonPath(literal(path)) : [];
         for (let i = 0; i < len; i++) {
           const j = x.broadcast ? 0 : i;
           if (x.valid && !((x.valid[j >> 3] >> (j & 7)) & 1)) { out.values[i] = null; continue; }
@@ -202,10 +205,8 @@ export const udfs = [
             continue;
           }
           if (x.kind !== "text") throw new Error("malformed JSON");
-          let v;
-          try { v = JSON.parse(s); } catch { throw new Error("malformed JSON"); }
-          for (const k of keys) { v = v !== null && typeof v === "object" && Object.hasOwn(v, k) ? v[k] : undefined; if (v === undefined) break; }
-          out.values[i] = v === undefined ? null : typeOf(v, keys.length ? undefined : s);
+          const v = jsonAt(s, keys);
+          out.values[i] = v === undefined ? null : typeOf(v, keys.length ? String(v) : s);
         }
       };
     })(),
