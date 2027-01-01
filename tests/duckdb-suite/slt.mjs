@@ -13,8 +13,8 @@ const HAVE = /^(parquet|core_functions|skip_reload|notwindows|notmingw|notmusl|6
 export class Skip extends Error {}
 
 /** Records of one file: { kind: "ok" | "error" | "maybe" | "query", sql,
- *  line, types, sort, label, expected }. Throws Skip for a file that needs what
- *  is not here. */
+ *  line, types, sort, label, expected } or { kind: "sleep", ms }. Throws Skip
+ *  for a file that needs what is not here. */
 export function parse(text) {
   const lines = text.split(/\r?\n/);
   const out = [];
@@ -45,6 +45,10 @@ export function parse(text) {
       } else if (w[0] === "mode") {
         if (w[1] === "skip") skipping = true;
         else if (w[1] === "unskip") skipping = false;
+      } else if (w[0] === "sleep") {
+        const ms = +w[1] * { second: 1000, millisecond: 1, microsecond: 1e-3, nanosecond: 1e-6 }[(w[2] ?? "").replace(/s$/, "")];
+        if (!(ms >= 0)) throw new Error(`line ${at + 1}: ${line}`);
+        if (!skipping) out.push({ kind: "sleep", ms: Math.ceil(ms), line: at + 1 });
       } else if (w[0] === "halt") {
         i = to;
       } else if (w[0] === "skipif" || w[0] === "onlyif") {

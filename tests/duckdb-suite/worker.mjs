@@ -101,6 +101,7 @@ async function runFile(path) {
   };
 
   for (const r of records) {
+    if (r.kind === "sleep") { await new Promise((done) => setTimeout(done, r.ms)); continue; }
     const report = (result, more) => send({ path, line: r.line, sql: r.sql, result, ...more });
     if (r.connection) { if (r.kind !== "query") try { db.exec(r.sql); } catch {} report("skipped", { why: "several connections" }); continue; }
     const reads = READS.test(r.sql) && !/\b(insert|update|delete)\b[\s\S]*\b(into|set|from|returning)\b/i.test(r.sql);
